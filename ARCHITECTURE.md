@@ -1,0 +1,61 @@
+# Architecture
+
+```
+ client machine                       Cloudflare                                   server machine
+┌──────────────────┐  wss (HTTPS)  ┌────────────────────────┐   HTTP/2 (QUIC later)  ┌──────────────────────────┐
+│ ssh ─stdin/out─► │ ───────────►  │ relay Worker (phase 3) │                        │ flareway connector       │
+│ flareway proxy   │               │ <name>.<sub>.workers   │  fetch(TARGET)         │  flareway-edge           │
+│ (phase 2)        │               │ .dev ─────────────────►│ quick tunnel ────────► │  /.flareway/ssh ─► sshd  │
+└──────────────────┘               └────────────────────────┘ <x>.trycloudflare.com  │  /*  ─► localhost:HTTP   │
+                                                                                     └──────────────────────────┘
+```
+
+## Crates
+
+| Crate | Role |
+|---|---|
+| `flareway-proto` | Code generated from `proto/*.capnp` (the `cloudflared` tunnel RPC and Cap'n Proto `rpc.capnp`). Committed; regenerate with `scripts/gen-proto.sh`. |
+| `flareway-edge` | The connector library. It has no CLI, config files or global state, so it runs the same in a daemon, a test or another program. |
+| `flareway` | The binary: argument parsing, logging, provisioning, and later the relay deploy and the SSH client. |
+
+## `flareway-edge` modules
+
+| Module | Responsibility | cloudflared counterpart |
+|---|---|---|
+| `quick` | `POST api.trycloudflare.com/tunnel` returns a hostname and credentials | `cmd/cloudflared/tunnel/quick_tunnel.go` |
+| `discovery` | SRV `_v2-origintunneld._tcp.argotunnel.com`, then the region addresses; picks one address per HA connection and rotates it on retry | `edgediscovery/` |
+| `tls` | rustls config with the Cloudflare Origin CA roots plus the Mozilla roots, SNI `h2.cftunnel.com` | `tlsconfig/` |
+| `connection` | One edge connection: dial, TLS, HTTP/2 **server** handshake, stream dispatch, registration and graceful drain | `connection/http2.go`, `connection/control.go` |
+| `rpc` | A sequential Cap'n Proto RPC client (bootstrap, call, return, finish). It refuses the edge's own calls. Frame decoding is cancel-safe. | go-capnp `rpc` |
+| `registration` | `RegistrationServer.registerConnection` and `unregisterConnection` | `tunnelrpc/registration_client.go` |
+| `request` | Classifies each edge stream (control, configuration push, WebSocket, TCP, HTTP) from its internal headers | `determineHTTP2Type` |
+| `headers` | Serialized response headers (`cf-cloudflared-response-headers`) and the response meta header | `connection/header.go` |
+| `h2io` | `AsyncRead`/`AsyncWrite` and `http_body` adapters over h2 streams, with flow control at the boundary | `http2RespWriter` |
+| `ingress` | Routes by path prefix on whole segments; the longest prefix wins; with a fallback service | `ingress/` |
+| `service` | Origin services: the HTTP reverse proxy (with WebSocket upgrade), TCP-over-WebSocket (SSH), and a fixed status | `proxy/`, `ingress/origin_service.go` |
+| `tunnel` | The supervisor: N HA connections (default 4) with backoff, a typed `TunnelEvent` stream, and a fatal-error exit | `supervisor/` |
+
+## Key protocol facts (verified live)
+
+- **Role inversion:** the connector dials TLS out but plays the HTTP/2 server. The edge opens the control stream
+  first. The connector answers it with `200`, then runs Cap'n Proto RPC in the stream body.
+- **Stream types:** the `cf-cloudflared-proxy-connection-upgrade` header marks the control stream, WebSockets and
+  configuration pushes. A `cf-cloudflared-proxy-src` header marks WARP TCP flows, which get a 502 because private
+  routing isn't offered.
+- **Response headers:** all origin headers travel base64-encoded (no padding) in one header,
+  `cf-cloudflared-response-headers`. `content-length` is also sent as a real header. A 101 status is sent as 200.
+- **Configuration pushes** are acknowledged with `{"lastAppliedVersion":v,"err":null}` and otherwise ignored:
+  ingress is always local.
+- **Advertised features:** `allow_remote_config` and `serialized_headers` only. The datagram and QUIC features stay
+  off until those transports exist.
+
+For the full reverse-engineered reference (Cap'n Proto layouts, quick-tunnel limits, the relay design, the OTP
+bridge), see [docs/research/feasibility.md](docs/research/feasibility.md).
+
+## Concurrency model
+
+- Each HA connection is one task that owns its h2 `Connection`. The `accept()` loop drives all I/O.
+- Stream handlers run in a `JoinSet` owned by that task, so dropping the connection aborts them.
+- The control stream runs as its own handler. It reports the registration result over a `oneshot` channel, then
+  waits for the shared `CancellationToken` and unregisters.
+- There is no shared mutable state. The credentials, identity and ingress sit behind `Arc` and are immutable.
