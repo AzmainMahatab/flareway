@@ -4,6 +4,7 @@
 //! roots, the HTTP/2 transport in which the connector plays the server role, the Cap'n Proto registration RPC on the
 //! control stream, and proxying of edge streams to local origin services.
 
+pub mod carrier;
 mod connection;
 pub mod credentials;
 pub mod discovery;

@@ -5,7 +5,7 @@
 ┌──────────────────┐  wss (HTTPS)  ┌────────────────────────┐   HTTP/2 (QUIC later)  ┌──────────────────────────┐
 │ ssh ─stdin/out─► │ ───────────►  │ relay Worker (phase 3) │                        │ flareway connector       │
 │ flareway proxy   │               │ <name>.<sub>.workers   │  fetch(TARGET)         │  flareway-edge           │
-│ (phase 2)        │               │ .dev ─────────────────►│ quick tunnel ────────► │  /.flareway/ssh ─► sshd  │
+│                  │               │ .dev ─────────────────►│ quick tunnel ────────► │  /.flareway/ssh ─► sshd  │
 └──────────────────┘               └────────────────────────┘ <x>.trycloudflare.com  │  /*  ─► localhost:HTTP   │
                                                                                      └──────────────────────────┘
 ```
@@ -32,6 +32,7 @@
 | `headers` | Serialized response headers (`cf-cloudflared-response-headers`) and the response meta header | `connection/header.go` |
 | `h2io` | `AsyncRead`/`AsyncWrite` and `http_body` adapters over h2 streams, with flow control at the boundary | `http2RespWriter` |
 | `ingress` | Routes by path prefix on whole segments; the longest prefix wins; with a fallback service | `ingress/` |
+| `carrier` | TCP-over-WebSocket, shared by the TCP origin and `flareway proxy`: independent inbound and outbound halves, a flush after every message, close replies, pings every 54 s, and an explicit transport shutdown so the final frames aren't lost to an HTTP/2 reset | `carrier/`, `websocket/` |
 | `service` | Origin services: the HTTP reverse proxy (with WebSocket upgrade), TCP-over-WebSocket (SSH), and a fixed status | `proxy/`, `ingress/origin_service.go` |
 | `tunnel` | The supervisor: N HA connections (default 4) with backoff, a typed `TunnelEvent` stream, and a fatal-error exit | `supervisor/` |
 

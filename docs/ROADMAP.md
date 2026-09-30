@@ -6,8 +6,8 @@ Each phase ends with a live test against the real Cloudflare edge.
 |---|---|---|
 | 0 | Workspace, vendored schemas and CA roots, generated bindings, docs and ADRs | done |
 | 1 | Native HTTP/2 connector: discovery, TLS, registration RPC, 4 HA connections with backoff, HTTP and WebSocket proxy, TCP-over-WebSocket, `flareway quick` | done: live HTTP served; 50 MiB byte-identical at 3.4 MiB/s |
-| 2 | `flareway proxy` SSH client (stdin/stdout ⇄ WebSocket); live SSH and SFTP through `quick` | next |
-| 3 | Relay Worker deploy: Cloudflare REST client, token config, `workers.dev` enablement, readiness polling, re-pointing, fixed URL (`flareway serve`) | |
+| 2 | `flareway proxy` SSH client (stdin/stdout ⇄ WebSocket); live SSH and SFTP through `quick` | done: OpenSSH login and exec in 1.7 s; SFTP 100 MiB both ways byte-identical at about 3 MiB/s; a 150 s idle session reused |
+| 3 | Relay Worker deploy: Cloudflare REST client, token config, `workers.dev` enablement, readiness polling, re-pointing, fixed URL (`flareway serve`) | next |
 | 4 | Resilience: persist and reuse quick credentials, re-provision on "Tunnel not found", edge rediscovery, graceful-shutdown test | |
 | 5 | Client UX: `~/.ssh/config` upsert with safe permissions, cleanup of our own resources | |
 | 6 | Email-OTP protected HTTP through the relay (bridge proven in feasibility §8.2); optional relay shared secret for SSH | |

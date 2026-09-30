@@ -31,6 +31,20 @@ account, and only for the fixed URL. Quick tunnels need no account at all.
   - When the edge permanently refuses the credentials: a non-zero status with the edge's cause.
 - **Logging:** logs go to stderr. The `FLAREWAY_LOG` environment variable takes `tracing` filter directives.
 
+### `flareway proxy`
+
+`flareway proxy TARGET` bridges stdin and stdout to a carrier WebSocket.
+
+- **`TARGET`** is either a hostname, meaning `https://HOST/.flareway/ssh`, or an `https://` URL. A URL with no path,
+  or with just `/`, gets the SSH path; a URL with any other path is used as given. Any other scheme is an error.
+- **Carrier:** each chunk of stdin becomes one binary WebSocket message, and each received message is written to
+  stdout and flushed.
+- **Keepalive:** it sends a ping every 54 s and answers the peer's pings.
+- **Exit:**
+  - 0 once the session ends cleanly, whichever side closes first.
+  - Non-zero if the connection fails, is reset, or hits a protocol error.
+- **Logging:** logs go to stderr at `warn` level unless `FLAREWAY_LOG` says otherwise.
+
 ## Wire contract with the edge
 
 The connector follows `cloudflared` 2026.9.3 behaviour for the HTTP/2 transport, with the exceptions listed below.

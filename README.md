@@ -8,8 +8,11 @@ flareway is a single Rust binary:
 - On the machine you connect from, it is the SSH `ProxyCommand` that carries SSH over HTTPS WebSockets.
 
 > Status: pre-release, built in phases (see [docs/ROADMAP.md](docs/ROADMAP.md)).
-> Today, `flareway quick` exposes a local HTTP and/or SSH server on a random `*.trycloudflare.com` URL.
-> The fixed `*.workers.dev` URL and the client `proxy` are the next phases.
+> Today:
+> - `flareway quick` exposes a local HTTP and/or SSH server on a random `*.trycloudflare.com` URL.
+> - `flareway proxy` connects `ssh`, `scp` and `sftp` to that URL.
+>
+> The fixed `*.workers.dev` URL is the next phase.
 
 ## Quick start
 
@@ -23,6 +26,14 @@ The command prints:
 - `SSH:  https://<random>.trycloudflare.com/.flareway/ssh`
 
 Stop it with Ctrl-C, which unregisters the tunnel from the edge.
+
+On the machine you connect from, use flareway as the SSH `ProxyCommand` and point `ssh` at the hostname:
+
+```sh
+ssh -o ProxyCommand="flareway proxy %h" user@<random>.trycloudflare.com
+```
+
+This works the same way for `scp`, `sftp`, and `git` over SSH. A bare hostname implies the `/.flareway/ssh` path.
 
 Set the `FLAREWAY_LOG` environment variable to choose the log verbosity. It takes `tracing` directives, for example
 `flareway_edge=debug`.

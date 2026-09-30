@@ -6,6 +6,8 @@
 - **Quick tunnels:** `flareway quick --http <addr> --ssh <addr>` gives a random `*.trycloudflare.com` URL.
 - **One hostname for SSH and HTTP.** `/.flareway/ssh` carries SSH as TCP-over-WebSocket, and every other path goes
   to the HTTP origin.
+- **SSH client:** `flareway proxy <host>` is an SSH `ProxyCommand` that bridges stdin/stdout to the carrier
+  WebSocket. It flushes every message, answers pings and closes, and pings every 54 s so idle sessions stay open.
 - **HTTP reverse proxy:**
   - streaming bodies both ways, and trailers;
   - WebSocket upgrades passed through to the origin;
@@ -19,7 +21,6 @@
 
 See [docs/ROADMAP.md](docs/ROADMAP.md):
 - the fixed `*.workers.dev` URL;
-- the `flareway proxy` SSH client;
 - SSH config management;
 - email-OTP protection;
 - the QUIC transport.
