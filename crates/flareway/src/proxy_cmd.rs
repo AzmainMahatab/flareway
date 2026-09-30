@@ -6,7 +6,7 @@ use flareway_edge::carrier;
 use http::Uri;
 use http::uri::{Authority, PathAndQuery, Scheme};
 
-use crate::SSH_PATH;
+use crate::expose::SSH_PATH;
 
 #[derive(Args)]
 pub struct ProxyArgs {

@@ -1,0 +1,176 @@
+//! Deploying the relay Worker that gives a tunnel its fixed `workers.dev` URL.
+
+use std::str::FromStr;
+
+use http::Uri;
+use reqwest::Method;
+use reqwest::multipart::{Form, Part};
+use serde::{Deserialize, Serialize};
+
+use crate::api::{ApiError, CloudflareApi};
+
+pub const RELAY_SCRIPT: &str = include_str!("relay.js");
+const MAIN_MODULE: &str = "relay.js";
+// Why: pins the Workers runtime behaviour the relay was verified against (live tests, 2026-09).
+const COMPATIBILITY_DATE: &str = "2026-09-01";
+/// Tag on every Worker flareway uploads, so cleanup never touches anything else in the account.
+pub const WORKER_TAG: &str = "flareway";
+// Why: Workers script names are DNS labels on workers.dev, limited to 63 characters.
+const MAX_WORKER_NAME: usize = 63;
+
+/// A Workers script name, which also becomes the first label of the `workers.dev` hostname.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerName(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0:?} is not a valid Worker name: use 1-63 lowercase letters, digits and inner hyphens")]
+pub struct InvalidWorkerName(String);
+
+impl FromStr for WorkerName {
+    type Err = InvalidWorkerName;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+        let valid = !input.is_empty()
+            && input.len() <= MAX_WORKER_NAME
+            && input.chars().all(allowed)
+            && !input.starts_with('-')
+            && !input.ends_with('-');
+        if !valid {
+            return Err(InvalidWorkerName(input.to_owned()));
+        }
+        Ok(Self(input.to_owned()))
+    }
+}
+
+impl WorkerName {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for WorkerName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Serialize)]
+struct Metadata<'a> {
+    main_module: &'a str,
+    compatibility_date: &'a str,
+    bindings: [Binding<'a>; 1],
+    tags: [&'a str; 1],
+}
+
+#[derive(Serialize)]
+struct Binding<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    name: &'a str,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct SubdomainToggle {
+    enabled: bool,
+    previews_enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct AccountSubdomain {
+    subdomain: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Relay {
+    api: CloudflareApi,
+}
+
+impl Relay {
+    #[must_use]
+    pub fn new(api: CloudflareApi) -> Self {
+        Self { api }
+    }
+
+    /// The account's `<subdomain>.workers.dev`; an account gets one when Workers is first opened in the dashboard.
+    pub async fn account_subdomain(&self) -> Result<String, ApiError> {
+        let request = self.api.account_request(Method::GET, "workers/subdomain");
+        let found: AccountSubdomain = self.api.send("read the workers.dev subdomain", request).await?;
+        Ok(found.subdomain)
+    }
+
+    /// Uploads (or replaces) the relay Worker pointing at `target`, and serves it on `workers.dev`.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: the only `expect` serializes a struct of plain strings to JSON.
+    pub async fn deploy(&self, name: &WorkerName, target: &Uri) -> Result<(), ApiError> {
+        let target = target.to_string();
+        let metadata = Metadata {
+            main_module: MAIN_MODULE,
+            compatibility_date: COMPATIBILITY_DATE,
+            bindings: [Binding { kind: "plain_text", name: "TARGET", text: target.trim_end_matches('/') }],
+            tags: [WORKER_TAG],
+        };
+        let metadata = serde_json::to_string(&metadata).expect("invariant: metadata is plain serializable data");
+        let form = Form::new().part("metadata", Part::text(metadata).mime_str("application/json")?).part(
+            MAIN_MODULE,
+            Part::text(RELAY_SCRIPT).file_name(MAIN_MODULE).mime_str("application/javascript+module")?,
+        );
+        let upload = self.api.account_request(Method::PUT, &format!("workers/scripts/{name}")).multipart(form);
+        self.api.send_unit("upload the relay Worker", upload).await?;
+
+        let toggle = SubdomainToggle { enabled: true, previews_enabled: false };
+        let enable = self.api.account_request(Method::POST, &format!("workers/scripts/{name}/subdomain")).json(&toggle);
+        self.api.send_unit("enable the workers.dev route", enable).await
+    }
+
+    pub async fn delete(&self, name: &WorkerName) -> Result<(), ApiError> {
+        let request =
+            self.api.account_request(Method::DELETE, &format!("workers/scripts/{name}")).query(&[("force", "true")]);
+        self.api.send_unit("delete the relay Worker", request).await
+    }
+}
+
+/// `https://<name>.<subdomain>.workers.dev`.
+#[must_use]
+pub fn relay_url(name: &WorkerName, account_subdomain: &str) -> String {
+    format!("https://{name}.{account_subdomain}.workers.dev")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_worker_names() {
+        assert!("box-1".parse::<WorkerName>().is_ok());
+        assert!("a".parse::<WorkerName>().is_ok());
+        for bad in ["", "-box", "box-", "Box", "my_box", "b.x", &"a".repeat(64)] {
+            assert!(bad.parse::<WorkerName>().is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn builds_the_workers_dev_url() {
+        let name: WorkerName = "box".parse().expect("valid");
+        assert_eq!(relay_url(&name, "alice"), "https://box.alice.workers.dev");
+    }
+
+    #[test]
+    fn metadata_matches_the_upload_format() {
+        let metadata = Metadata {
+            main_module: MAIN_MODULE,
+            compatibility_date: COMPATIBILITY_DATE,
+            bindings: [Binding { kind: "plain_text", name: "TARGET", text: "https://x.trycloudflare.com" }],
+            tags: [WORKER_TAG],
+        };
+        let json: serde_json::Value = serde_json::to_value(&metadata).expect("serializable");
+        assert_eq!(json["main_module"], "relay.js");
+        assert_eq!(json["bindings"][0]["type"], "plain_text");
+        assert_eq!(json["bindings"][0]["name"], "TARGET");
+        assert_eq!(json["tags"][0], "flareway");
+    }
+}

@@ -3,7 +3,16 @@
 ## Available
 
 - **Native Cloudflare Tunnel connector.** There is no `cloudflared` binary, subprocess or log scraping.
-- **Quick tunnels:** `flareway quick --http <addr> --ssh <addr>` gives a random `*.trycloudflare.com` URL.
+- **Fixed free URL:** `flareway serve --name N` gives `https://N.<account>.workers.dev`:
+  - A relay Worker is deployed and re-pointed on every run through the REST API. It needs only a free account and a
+    token with Workers Scripts: Edit.
+  - The Worker forwards `X-Forwarded-Host` and `X-Forwarded-Proto`, and the client IP as `X-Flareway-Client-IP`.
+  - It rewrites redirects that point at the tunnel hostname onto the fixed host.
+  - WebSockets (and so SSH) pass through untouched.
+  - When no connector answers, it serves a "Tunnel offline" page, with the cause in `X-Flareway-Offline-Reason`.
+  - The URL is announced only after 15 s of uninterrupted successful probes of `/.flareway/ready`.
+- **Quick tunnels:** `flareway quick --http <addr> --ssh <addr>` gives a random `*.trycloudflare.com` URL. Its
+  readiness probes resolve through Cloudflare DNS, so Windows' negative DNS cache can't poison the new name.
 - **One hostname for SSH and HTTP.** `/.flareway/ssh` carries SSH as TCP-over-WebSocket, and every other path goes
   to the HTTP origin.
 - **SSH client:** `flareway proxy <host>` is an SSH `ProxyCommand` that bridges stdin/stdout to the carrier
@@ -20,7 +29,6 @@
 ## Planned
 
 See [docs/ROADMAP.md](docs/ROADMAP.md):
-- the fixed `*.workers.dev` URL;
 - SSH config management;
 - email-OTP protection;
 - the QUIC transport.

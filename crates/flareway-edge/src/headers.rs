@@ -27,21 +27,36 @@ fn is_origin_hop_header(name: &str) -> bool {
     name == "transfer-encoding" || name == "keep-alive"
 }
 
+/// Marks every response this connector produces, so a relay in front of the tunnel can tell a real answer from
+/// Cloudflare's own error page for a disconnected tunnel (which uses ordinary statuses such as 502 or 530).
+pub const CONNECTOR_MARKER: &str = "x-flareway-connector";
+const CONNECTOR_MARKER_VALUE: &str = "1";
+
+fn push_pair(out: &mut String, name: &str, value: &[u8]) {
+    if !out.is_empty() {
+        out.push(';');
+    }
+    STANDARD_NO_PAD.encode_string(name, out);
+    out.push(':');
+    STANDARD_NO_PAD.encode_string(value, out);
+}
+
 fn serialize(headers: &HeaderMap) -> String {
     let mut out = String::new();
     for (name, value) in headers {
         let name = name.as_str();
-        if is_control_header(name) || is_origin_hop_header(name) {
+        if is_control_header(name) || is_origin_hop_header(name) || name == CONNECTOR_MARKER {
             continue;
         }
-        if !out.is_empty() {
-            out.push(';');
-        }
-        STANDARD_NO_PAD.encode_string(name, &mut out);
-        out.push(':');
-        STANDARD_NO_PAD.encode_string(value.as_bytes(), &mut out);
+        push_pair(&mut out, name, value.as_bytes());
     }
+    push_pair(&mut out, CONNECTOR_MARKER, CONNECTOR_MARKER_VALUE.as_bytes());
     out
+}
+
+fn serialized_header(headers: &HeaderMap) -> HeaderValue {
+    HeaderValue::try_from(serialize(headers))
+        .expect("invariant: base64 and ';' ':' separators are valid header characters")
 }
 
 /// The response head sent to the edge for an origin response.
@@ -54,9 +69,7 @@ pub fn origin_response(status: StatusCode, origin_headers: &HeaderMap) -> Respon
     if let Some(length) = origin_headers.get(header::CONTENT_LENGTH) {
         head.insert(header::CONTENT_LENGTH, length.clone());
     }
-    let serialized = HeaderValue::try_from(serialize(origin_headers))
-        .expect("invariant: base64 and ';' ':' separators are valid header characters");
-    head.insert(RESPONSE_USER_HEADERS, serialized);
+    head.insert(RESPONSE_USER_HEADERS, serialized_header(origin_headers));
     head.insert(RESPONSE_META, HeaderValue::from_static(META_FROM_ORIGIN));
     response
 }
@@ -65,7 +78,9 @@ pub fn origin_response(status: StatusCode, origin_headers: &HeaderMap) -> Respon
 pub fn connector_response(status: StatusCode) -> Response<()> {
     let mut response = Response::new(());
     *response.status_mut() = status;
-    response.headers_mut().insert(RESPONSE_META, HeaderValue::from_static(META_FROM_CONNECTOR));
+    let head = response.headers_mut();
+    head.insert(RESPONSE_USER_HEADERS, serialized_header(&HeaderMap::new()));
+    head.insert(RESPONSE_META, HeaderValue::from_static(META_FROM_CONNECTOR));
     response
 }
 
@@ -105,6 +120,7 @@ mod tests {
                 ("content-type".to_owned(), "text/plain".to_owned()),
                 ("content-length".to_owned(), "5".to_owned()),
                 ("sec-websocket-accept".to_owned(), "abc=".to_owned()),
+                (CONNECTOR_MARKER.to_owned(), "1".to_owned()),
             ]
         );
     }
@@ -114,7 +130,17 @@ mod tests {
         let mut origin = HeaderMap::new();
         origin.insert("x-a", HeaderValue::from_static("b"));
         let response = origin_response(StatusCode::OK, &origin);
-        assert_eq!(response.headers()[RESPONSE_USER_HEADERS], "eC1h:Yg");
+        let serialized = response.headers()[RESPONSE_USER_HEADERS].to_str().expect("ascii").to_owned();
+        assert!(serialized.starts_with("eC1h:Yg;"), "{serialized}");
+    }
+
+    #[test]
+    fn the_origin_cannot_forge_or_duplicate_the_marker() {
+        let mut origin = HeaderMap::new();
+        origin.insert(CONNECTOR_MARKER, HeaderValue::from_static("forged"));
+        let response = origin_response(StatusCode::OK, &origin);
+        let user = decode(response.headers()[RESPONSE_USER_HEADERS].to_str().expect("ascii"));
+        assert_eq!(user, [(CONNECTOR_MARKER.to_owned(), "1".to_owned())]);
     }
 
     #[test]
@@ -128,5 +154,7 @@ mod tests {
         let response = connector_response(StatusCode::BAD_GATEWAY);
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(response.headers()[RESPONSE_META], r#"{"src":"cloudflared"}"#);
+        let user = decode(response.headers()[RESPONSE_USER_HEADERS].to_str().expect("ascii"));
+        assert_eq!(user, [(CONNECTOR_MARKER.to_owned(), "1".to_owned())]);
     }
 }

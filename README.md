@@ -8,32 +8,41 @@ flareway is a single Rust binary:
 - On the machine you connect from, it is the SSH `ProxyCommand` that carries SSH over HTTPS WebSockets.
 
 > Status: pre-release, built in phases (see [docs/ROADMAP.md](docs/ROADMAP.md)).
-> Today:
-> - `flareway quick` exposes a local HTTP and/or SSH server on a random `*.trycloudflare.com` URL.
-> - `flareway proxy` connects `ssh`, `scp` and `sftp` to that URL.
->
-> The fixed `*.workers.dev` URL is the next phase.
 
-## Quick start
+## Fixed URL (free Cloudflare account, no domain)
+
+You need a free Cloudflare account and an account API token with the **Workers Scripts: Edit** permission.
 
 ```sh
-# Expose a local dev server and sshd on a temporary trycloudflare.com URL
-flareway quick --http 8080 --ssh 22
+export CLOUDFLARE_ACCOUNT_ID=...   # dashboard → Workers & Pages → Account ID
+export CLOUDFLARE_API_TOKEN=...
+flareway serve --name mybox --http 8080 --ssh 22
 ```
 
-The command prints:
-- `HTTP: https://<random>.trycloudflare.com`
-- `SSH:  https://<random>.trycloudflare.com/.flareway/ssh`
+- The first run deploys a tiny relay Worker at `https://mybox.<your-subdomain>.workers.dev`.
+- Every later run re-points that same URL at the new tunnel.
+- The URL is printed once it reliably reaches the connector.
+- While the connector is stopped, the URL shows a "Tunnel offline" page.
 
-Stop it with Ctrl-C, which unregisters the tunnel from the edge.
-
-On the machine you connect from, use flareway as the SSH `ProxyCommand` and point `ssh` at the hostname:
+## Temporary URL (no account)
 
 ```sh
-ssh -o ProxyCommand="flareway proxy %h" user@<random>.trycloudflare.com
+flareway quick --http 8080 --ssh 22    # random https://<words>.trycloudflare.com
 ```
 
-This works the same way for `scp`, `sftp`, and `git` over SSH. A bare hostname implies the `/.flareway/ssh` path.
+Stop either command with Ctrl-C, which unregisters the tunnel from the edge.
+
+## Connecting over SSH
+
+On the machine you connect from, use flareway as the SSH `ProxyCommand`:
+
+```sh
+ssh -o ProxyCommand="flareway proxy %h" user@mybox.<your-subdomain>.workers.dev
+```
+
+This works the same way for `scp`, `sftp`, and `git` over SSH.
+- A bare hostname implies the `/.flareway/ssh` path.
+- SSH keys authenticate as usual; the tunnel carries the encrypted SSH stream unchanged.
 
 Set the `FLAREWAY_LOG` environment variable to choose the log verbosity. It takes `tracing` directives, for example
 `flareway_edge=debug`.

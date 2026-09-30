@@ -16,7 +16,8 @@
 |---|---|
 | `flareway-proto` | Code generated from `proto/*.capnp` (the `cloudflared` tunnel RPC and Cap'n Proto `rpc.capnp`). Committed; regenerate with `scripts/gen-proto.sh`. |
 | `flareway-edge` | The connector library. It has no CLI, config files or global state, so it runs the same in a daemon, a test or another program. |
-| `flareway` | The binary: argument parsing, logging, provisioning, and later the relay deploy and the SSH client. |
+| `flareway-relay` | The Cloudflare v4 REST client, scoped to one account, and the relay Worker (`relay.js`, embedded with `include_str!`): subdomain lookup, upload with the `TARGET` binding and the `flareway` tag, `workers.dev` enablement, delete. |
+| `flareway` | The binary: `serve`, `quick` and `proxy` commands. `expose` holds the shared origin flags and ingress, including the reserved `/.flareway/ssh` and `/.flareway/ready` paths. `session` holds the tunnel loop plus a one-shot publish step. `ready` holds the stability-window readiness probe. |
 
 ## `flareway-edge` modules
 
