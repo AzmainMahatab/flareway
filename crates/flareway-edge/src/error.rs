@@ -1,0 +1,55 @@
+use std::time::Duration;
+
+#[derive(Debug, thiserror::Error)]
+pub enum EdgeError {
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("HTTP/2 error: {0}")]
+    Http2(#[from] h2::Error),
+
+    #[error("Cap'n Proto error: {0}")]
+    Capnp(#[from] capnp::Error),
+
+    #[error("edge sent text that is not UTF-8: {0}")]
+    InvalidText(#[from] std::str::Utf8Error),
+
+    #[error("DNS lookup failed: {0}")]
+    Dns(#[from] hickory_resolver::net::NetError),
+
+    #[error("quick tunnel API request failed: {0}")]
+    QuickApi(#[from] reqwest::Error),
+
+    #[error("quick tunnel API refused the request: {0}")]
+    QuickApiRefused(String),
+
+    #[error("edge discovery returned no addresses")]
+    NoEdgeAddresses,
+
+    #[error("edge RPC protocol violation: {0}")]
+    RpcProtocol(String),
+
+    #[error("edge RPC call failed: {0}")]
+    RpcException(String),
+
+    #[error("edge refused the connection registration: {cause}")]
+    Registration { cause: String, retry_after: Option<Duration>, should_retry: bool },
+
+    #[error("timed out waiting for {0}")]
+    Timeout(&'static str),
+
+    #[error("edge closed the connection before {0}")]
+    EdgeClosed(&'static str),
+}
+
+impl EdgeError {
+    /// Whether reconnecting with the same credentials can succeed. A permanent refusal (for example a quick tunnel
+    /// the edge has already garbage-collected) needs new credentials instead.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Registration { should_retry, .. } => *should_retry,
+            _ => true,
+        }
+    }
+}

@@ -1,0 +1,4 @@
+/target/
+
+# Local spikes, live tests, logs and credentials
+/scratch/

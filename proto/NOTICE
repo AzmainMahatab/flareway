@@ -1,0 +1,18 @@
+Vendored schemas and certificates
+
+tunnelrpc.capnp, quic_metadata_protocol.capnp
+  From cloudflared 2026.9.3, tunnelrpc/proto/ (https://github.com/cloudflare/cloudflared).
+  Copyright Cloudflare, Inc. Licensed under the Apache License, Version 2.0.
+  Modified: the Go code-generation annotations were removed.
+
+crates/flareway-edge/certs/cloudflare-roots.pem
+  The Cloudflare Origin CA roots embedded in cloudflared 2026.9.3, tlsconfig/cloudflare_ca.go.
+  Copyright Cloudflare, Inc. Licensed under the Apache License, Version 2.0.
+
+rpc.capnp
+  From Cap'n Proto 1.3.0, c++/src/capnp/rpc.capnp (https://capnproto.org).
+  Copyright (c) 2013-2014 Sandstorm Development Group, Inc. and contributors. Licensed under the MIT License.
+  Modified: the C++ namespace annotation was removed.
+
+The Rust connector in crates/flareway-edge is an independent implementation that follows the wire behaviour of
+cloudflared; source files there cite the cloudflared files they mirror.

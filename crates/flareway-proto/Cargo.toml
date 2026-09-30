@@ -1,0 +1,9 @@
+[package]
+name = "flareway-proto"
+description = "Cap'n Proto bindings for the Cloudflare Tunnel edge protocol, generated from vendored schemas"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+
+[dependencies]
+capnp = "0.27.2"

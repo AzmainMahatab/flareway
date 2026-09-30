@@ -1,0 +1,21 @@
+[package]
+name = "flareway"
+description = "SSH and dev HTTP over a fixed, free HTTPS URL on Cloudflare, with no domain and no cloudflared binary"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.7", features = ["derive"] }
+flareway-edge = { path = "../flareway-edge" }
+http = "1.5.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+thiserror = "2.0.21"
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "signal", "sync"] }
+tokio-util = "0.7.19"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

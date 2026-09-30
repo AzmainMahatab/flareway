@@ -1,0 +1,77 @@
+//! Command-line origin addresses: `8080` means `127.0.0.1:8080`, otherwise `host:port`.
+
+use std::str::FromStr;
+
+use http::uri::Authority;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginAddr(Authority);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OriginAddrError {
+    #[error("{0:?} is not a port number or a host:port address")]
+    Malformed(String),
+    #[error("{0:?} has no port; write host:port")]
+    MissingPort(String),
+}
+
+impl FromStr for OriginAddr {
+    type Err = OriginAddrError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        if let Ok(port) = input.parse::<u16>() {
+            let local = Authority::try_from(format!("127.0.0.1:{port}"))
+                .expect("invariant: a loopback address with a u16 port is a valid authority");
+            return Ok(Self(local));
+        }
+        let parsed = Authority::from_str(input).map_err(|_| OriginAddrError::Malformed(input.to_owned()))?;
+        let port = parsed.port_u16().ok_or_else(|| OriginAddrError::MissingPort(input.to_owned()))?;
+        // Why: rebuilding from host and port drops any `user@` part, which has no meaning for a local origin.
+        let canonical = Authority::try_from(format!("{}:{port}", parsed.host()))
+            .map_err(|_| OriginAddrError::Malformed(input.to_owned()))?;
+        Ok(Self(canonical))
+    }
+}
+
+impl OriginAddr {
+    #[must_use]
+    pub fn authority(&self) -> &Authority {
+        &self.0
+    }
+
+    /// `host:port` as a socket address string, with IPv6 hosts kept in brackets.
+    #[must_use]
+    pub fn socket_address(&self) -> String {
+        self.0.as_str().to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_port_means_loopback() {
+        let addr: OriginAddr = "8080".parse().expect("valid");
+        assert_eq!(addr.socket_address(), "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn accepts_host_and_port() {
+        assert_eq!("localhost:22".parse::<OriginAddr>().expect("valid").socket_address(), "localhost:22");
+        assert_eq!("[::1]:22".parse::<OriginAddr>().expect("valid").socket_address(), "[::1]:22");
+    }
+
+    #[test]
+    fn rejects_missing_ports_and_junk() {
+        assert!(matches!("localhost".parse::<OriginAddr>(), Err(OriginAddrError::MissingPort(_))));
+        assert!(matches!("99999".parse::<OriginAddr>(), Err(OriginAddrError::MissingPort(_))));
+        assert!(matches!("http://x:1".parse::<OriginAddr>(), Err(OriginAddrError::Malformed(_))));
+        assert!("".parse::<OriginAddr>().is_err());
+    }
+
+    #[test]
+    fn drops_user_info() {
+        assert_eq!("user@host:22".parse::<OriginAddr>().expect("valid").socket_address(), "host:22");
+    }
+}

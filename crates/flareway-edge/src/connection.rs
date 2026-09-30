@@ -1,0 +1,323 @@
+//! One HTTP/2 connection to the edge (`cloudflared` `connection/http2.go`, `connection/control.go`).
+//!
+//! The connector dials TLS out, then plays the HTTP/2 *server*: the edge opens every stream. The first stream is the
+//! control stream carrying the registration RPC; the rest are eyeball requests and configuration pushes.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use h2::RecvStream;
+use h2::server::SendResponse;
+use http::{HeaderValue, Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Limited};
+use rustls::ClientConfig;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep, timeout};
+use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::EdgeError;
+use crate::credentials::TunnelCredentials;
+use crate::h2io::{EdgeBody, H2Duplex, duplex};
+use crate::ingress::Ingress;
+use crate::registration::{self, ClientIdentity, ConnectionDetails, RegistrationRequest};
+use crate::request::{StreamKind, classify};
+use crate::rpc::RpcConn;
+use crate::service::{EdgeRequest, Exchange, respond_with_status};
+use crate::tls::http2_server_name;
+use crate::tunnel::TunnelEvent;
+
+// Why: cloudflared's edge dial timeout (`edgediscovery/dial.go`).
+const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+// Why: bounds the wait for the edge to open the control stream and answer registration. cloudflared uses 5 s per
+// RPC; 15 s tolerates slow links, and a stuck registration is retried on the next edge address anyway.
+const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(15);
+// Why: cloudflared's default `--grace-period`, the time in-flight requests get after unregistering.
+const GRACE_PERIOD: Duration = Duration::from_secs(30);
+// Why: Go's HTTP/2 server windows, which cloudflared inherits (1 MiB per stream and per connection upload buffer).
+const STREAM_WINDOW: u32 = 1 << 20;
+const CONNECTION_WINDOW: u32 = 1 << 20;
+// Why: configuration pushes are small JSON documents; the cap only stops a runaway body.
+const MAX_CONFIGURATION_BYTES: usize = 1 << 20;
+
+/// Everything shared by all connections of one tunnel.
+pub(crate) struct Connector {
+    pub tls: Arc<ClientConfig>,
+    pub credentials: Arc<TunnelCredentials>,
+    pub identity: Arc<ClientIdentity>,
+    pub ingress: Arc<Ingress>,
+}
+
+pub(crate) struct Dial {
+    pub conn_index: u8,
+    pub edge: SocketAddr,
+    pub previous_attempts: u8,
+}
+
+pub(crate) struct ConnectionEnd {
+    pub registered: bool,
+    pub result: Result<(), EdgeError>,
+}
+
+type RegistrationOutcome = Result<ConnectionDetails, EdgeError>;
+
+impl Connector {
+    pub(crate) async fn run(
+        &self,
+        dial: &Dial,
+        events: &mpsc::UnboundedSender<TunnelEvent>,
+        shutdown: &CancellationToken,
+    ) -> ConnectionEnd {
+        let mut registered = false;
+        let result = self.serve(dial, &mut registered, events, shutdown).await;
+        ConnectionEnd { registered, result }
+    }
+
+    async fn serve(
+        &self,
+        dial: &Dial,
+        registered: &mut bool,
+        events: &mpsc::UnboundedSender<TunnelEvent>,
+        shutdown: &CancellationToken,
+    ) -> Result<(), EdgeError> {
+        let tcp = timeout(DIAL_TIMEOUT, TcpStream::connect(dial.edge))
+            .await
+            .map_err(|_| EdgeError::Timeout("the edge TCP connection"))??;
+        tcp.set_nodelay(true)?;
+        let local_ip = tcp.local_addr()?.ip();
+        let tls = TlsConnector::from(Arc::clone(&self.tls));
+        let tls = timeout(DIAL_TIMEOUT, tls.connect(http2_server_name(), tcp))
+            .await
+            .map_err(|_| EdgeError::Timeout("the edge TLS handshake"))??;
+        let handshake = h2::server::Builder::new()
+            .max_concurrent_streams(u32::MAX)
+            .initial_window_size(STREAM_WINDOW)
+            .initial_connection_window_size(CONNECTION_WINDOW)
+            .handshake::<_, Bytes>(tls);
+        let mut h2 =
+            timeout(DIAL_TIMEOUT, handshake).await.map_err(|_| EdgeError::Timeout("the edge HTTP/2 preface"))??;
+        debug!(conn_index = dial.conn_index, edge = %dial.edge, "edge HTTP/2 connection established");
+
+        let (registration_tx, mut registration_rx) = oneshot::channel::<RegistrationOutcome>();
+        let mut registration_tx = Some(registration_tx);
+        let control_deadline = sleep(REGISTRATION_TIMEOUT);
+        tokio::pin!(control_deadline);
+        let grace_deadline = sleep(GRACE_PERIOD);
+        tokio::pin!(grace_deadline);
+        let mut awaiting_registration = true;
+        let mut draining = false;
+        let mut streams = JoinSet::new();
+        let control =
+            ControlParams { conn_index: dial.conn_index, local_ip, previous_attempts: dial.previous_attempts };
+
+        loop {
+            tokio::select! {
+                next = h2.accept() => match next {
+                    Some(Ok((request, respond))) => {
+                        self.dispatch(request, respond, &mut registration_tx, &control, shutdown, &mut streams);
+                    }
+                    Some(Err(err)) if draining => {
+                        debug!(%err, conn_index = dial.conn_index, "edge connection closed while draining");
+                        return Ok(());
+                    }
+                    Some(Err(err)) => return Err(err.into()),
+                    None if draining => return Ok(()),
+                    None => return Err(EdgeError::EdgeClosed("the tunnel was shut down")),
+                },
+                outcome = &mut registration_rx, if awaiting_registration => {
+                    awaiting_registration = false;
+                    let details = outcome.map_err(|_| EdgeError::RpcProtocol("control stream handler vanished".into()))??;
+                    *registered = true;
+                    info!(conn_index = dial.conn_index, location = %details.location, edge = %dial.edge, "registered tunnel connection");
+                    let _ = events.send(TunnelEvent::Connected { conn_index: dial.conn_index, location: details.location, edge: dial.edge });
+                }
+                () = &mut control_deadline, if registration_tx.is_some() => {
+                    return Err(EdgeError::Timeout("the edge to open the control stream"));
+                }
+                () = shutdown.cancelled(), if !draining => {
+                    if !*registered {
+                        return Ok(());
+                    }
+                    draining = true;
+                    grace_deadline.as_mut().reset(Instant::now() + GRACE_PERIOD);
+                }
+                () = &mut grace_deadline, if draining => {
+                    warn!(conn_index = dial.conn_index, "edge did not close the connection within the grace period");
+                    return Ok(());
+                }
+                Some(finished) = streams.join_next(), if !streams.is_empty() => {
+                    if let Err(err) = finished {
+                        warn!(%err, "edge stream task failed");
+                    }
+                }
+            }
+        }
+    }
+
+    fn dispatch(
+        &self,
+        request: Request<RecvStream>,
+        mut respond: SendResponse<Bytes>,
+        registration_tx: &mut Option<oneshot::Sender<RegistrationOutcome>>,
+        control: &ControlParams,
+        shutdown: &CancellationToken,
+        streams: &mut JoinSet<()>,
+    ) {
+        let kind = classify(request.headers());
+        debug!(?kind, path = request.uri().path(), "edge opened a stream");
+        match kind {
+            StreamKind::Control => {
+                let Some(tx) = registration_tx.take() else {
+                    return respond_with_status(respond, StatusCode::BAD_REQUEST);
+                };
+                let send = match respond.send_response(Response::new(()), false) {
+                    Ok(send) => send,
+                    Err(err) => return drop(tx.send(Err(err.into()))),
+                };
+                let stream = duplex(request.into_body(), send);
+                let task = ControlTask {
+                    credentials: Arc::clone(&self.credentials),
+                    identity: Arc::clone(&self.identity),
+                    params: *control,
+                };
+                streams.spawn(task.run(stream, tx, shutdown.clone()));
+            }
+            StreamKind::ConfigurationUpdate => {
+                streams.spawn(acknowledge_configuration(request, respond));
+            }
+            StreamKind::WebSocket | StreamKind::Http => {
+                let exchange = if kind == StreamKind::WebSocket { Exchange::WebSocket } else { Exchange::Http };
+                let ingress = Arc::clone(&self.ingress);
+                streams.spawn(async move {
+                    let service = ingress.resolve(request.uri().path());
+                    service.serve(EdgeRequest { exchange, request, respond }).await;
+                });
+            }
+            // Why: WARP private-network routing is not offered by this connector.
+            StreamKind::Tcp => respond_with_status(respond, StatusCode::BAD_GATEWAY),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ControlParams {
+    conn_index: u8,
+    local_ip: IpAddr,
+    previous_attempts: u8,
+}
+
+struct ControlTask {
+    credentials: Arc<TunnelCredentials>,
+    identity: Arc<ClientIdentity>,
+    params: ControlParams,
+}
+
+impl ControlTask {
+    async fn run(
+        self,
+        stream: H2Duplex,
+        registered: oneshot::Sender<RegistrationOutcome>,
+        shutdown: CancellationToken,
+    ) {
+        let mut rpc = RpcConn::new(stream);
+        let request = RegistrationRequest {
+            credentials: &self.credentials,
+            conn_index: self.params.conn_index,
+            identity: &self.identity,
+            origin_local_ip: self.params.local_ip,
+            previous_attempts: self.params.previous_attempts,
+        };
+        let registration = async {
+            let registrar = rpc.bootstrap().await?;
+            let details = registration::register(&mut rpc, registrar, &request).await?;
+            Ok::<_, EdgeError>((registrar, details))
+        };
+        let outcome =
+            timeout(REGISTRATION_TIMEOUT, registration).await.unwrap_or(Err(EdgeError::Timeout("registration")));
+        let registrar = match outcome {
+            Ok((registrar, details)) => {
+                let _ = registered.send(Ok(details));
+                registrar
+            }
+            Err(err) => return drop(registered.send(Err(err))),
+        };
+        if let Err(err) = rpc.serve_until(shutdown.cancelled()).await {
+            return debug!(%err, conn_index = self.params.conn_index, "control stream ended");
+        }
+        match timeout(GRACE_PERIOD, registration::unregister(&mut rpc, registrar)).await {
+            // Why: the edge answers unregister with GOAWAY and may close the stream before the RPC return arrives.
+            Ok(Ok(()) | Err(EdgeError::EdgeClosed(_))) => {
+                info!(conn_index = self.params.conn_index, "unregistered tunnel connection");
+            }
+            Ok(Err(err)) => warn!(%err, conn_index = self.params.conn_index, "unregister failed"),
+            Err(_) => warn!(conn_index = self.params.conn_index, "unregister timed out"),
+        }
+    }
+}
+
+/// A remote configuration push (`update-configuration`); body `{version, config}`.
+#[derive(Deserialize)]
+struct ConfigurationUpdate {
+    version: i32,
+    config: Box<serde_json::value::RawValue>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigurationAck {
+    last_applied_version: i32,
+    err: Option<String>,
+}
+
+/// Acknowledges a configuration push without applying it: ingress is always defined locally by this connector.
+async fn acknowledge_configuration(request: Request<RecvStream>, mut respond: SendResponse<Bytes>) {
+    let body = match Limited::new(EdgeBody::new(request.into_body()), MAX_CONFIGURATION_BYTES).collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(err) => {
+            warn!(%err, "could not read a configuration push");
+            return respond_with_status(respond, StatusCode::BAD_REQUEST);
+        }
+    };
+    let update: ConfigurationUpdate = match serde_json::from_slice(&body) {
+        Ok(update) => update,
+        Err(err) => {
+            warn!(%err, "malformed configuration push");
+            return respond_with_status(respond, StatusCode::BAD_REQUEST);
+        }
+    };
+    debug!(version = update.version, config = %update.config, "edge pushed a remote configuration; local ingress stays authoritative");
+    let ack = serde_json::to_vec(&ConfigurationAck { last_applied_version: update.version, err: None })
+        .expect("invariant: the acknowledgement is plain serializable data");
+    let mut head = Response::new(());
+    head.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let result = respond.send_response(head, false).and_then(|mut send| send.send_data(Bytes::from(ack), true));
+    if let Err(err) = result {
+        debug!(%err, "edge left before the configuration acknowledgement");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acknowledgement_matches_cloudflared_json() {
+        let ack = ConfigurationAck { last_applied_version: 7, err: None };
+        assert_eq!(serde_json::to_string(&ack).expect("serializable"), r#"{"lastAppliedVersion":7,"err":null}"#);
+    }
+
+    #[test]
+    fn parses_a_configuration_push() {
+        let update: ConfigurationUpdate =
+            serde_json::from_str(r#"{"version":3,"config":{"ingress":[{"service":"http_status:404"}]}}"#)
+                .expect("valid");
+        assert_eq!(update.version, 3);
+        assert!(update.config.get().contains("ingress"));
+    }
+}

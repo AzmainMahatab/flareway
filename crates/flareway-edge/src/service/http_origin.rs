@@ -1,0 +1,162 @@
+use bytes::Bytes;
+use h2::RecvStream;
+use h2::server::SendResponse;
+use http::uri::{Authority, PathAndQuery};
+use http::{HeaderValue, Request, Response, StatusCode, Uri, header, request};
+use http_body_util::{BodyExt, Either, Empty};
+use hyper::body::Incoming;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::io::AsyncWriteExt;
+use tracing::{debug, warn};
+
+use super::{EdgeRequest, Exchange, respond_with_status};
+use crate::h2io::{EdgeBody, H2Writer, duplex};
+use crate::headers::origin_response;
+use crate::request::INTERNAL_UPGRADE;
+
+type OriginBody = Either<EdgeBody, Empty<Bytes>>;
+
+/// A local HTTP server, reached over HTTP/1.1.
+#[derive(Clone)]
+pub struct HttpOrigin {
+    authority: Authority,
+    client: Client<HttpConnector, OriginBody>,
+}
+
+impl std::fmt::Debug for HttpOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpOrigin").field("authority", &self.authority).finish_non_exhaustive()
+    }
+}
+
+impl HttpOrigin {
+    #[must_use]
+    pub fn new(authority: Authority) -> Self {
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        let client = Client::builder(TokioExecutor::new()).build(connector);
+        Self { authority, client }
+    }
+
+    #[must_use]
+    pub fn authority(&self) -> &Authority {
+        &self.authority
+    }
+
+    pub(super) async fn serve(&self, req: EdgeRequest) {
+        let (parts, recv) = req.request.into_parts();
+        match req.exchange {
+            Exchange::Http => self.proxy_http(&parts, recv, req.respond).await,
+            Exchange::WebSocket => self.proxy_websocket(&parts, recv, req.respond).await,
+        }
+    }
+
+    async fn proxy_http(&self, parts: &request::Parts, recv: RecvStream, respond: SendResponse<Bytes>) {
+        let request = self.origin_request(parts, Either::Left(EdgeBody::new(recv)), Exchange::Http);
+        let Some(response) = self.round_trip(request).await else {
+            return respond_with_status(respond, StatusCode::BAD_GATEWAY);
+        };
+        forward_response(response, respond).await;
+    }
+
+    async fn proxy_websocket(&self, parts: &request::Parts, recv: RecvStream, mut respond: SendResponse<Bytes>) {
+        let request = self.origin_request(parts, Either::Right(Empty::new()), Exchange::WebSocket);
+        let Some(mut response) = self.round_trip(request).await else {
+            return respond_with_status(respond, StatusCode::BAD_GATEWAY);
+        };
+        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            return forward_response(response, respond).await;
+        }
+        let head = origin_response(response.status(), response.headers());
+        let send = match respond.send_response(head, false) {
+            Ok(send) => send,
+            Err(err) => return debug!(%err, "eyeball left before the WebSocket upgrade"),
+        };
+        let upgraded = match hyper::upgrade::on(&mut response).await {
+            Ok(upgraded) => upgraded,
+            Err(err) => {
+                return warn!(%err, origin = %self.authority, "origin WebSocket upgrade failed");
+            }
+        };
+        let mut origin = TokioIo::new(upgraded);
+        let mut eyeball = duplex(recv, send);
+        if let Err(err) = tokio::io::copy_bidirectional(&mut eyeball, &mut origin).await {
+            debug!(%err, "WebSocket relay ended with an error");
+        }
+    }
+
+    async fn round_trip(&self, request: Request<OriginBody>) -> Option<Response<Incoming>> {
+        match self.client.request(request).await {
+            Ok(response) => Some(response),
+            Err(err) => {
+                warn!(%err, origin = %self.authority, "origin unreachable");
+                None
+            }
+        }
+    }
+
+    fn origin_request(&self, parts: &request::Parts, body: OriginBody, exchange: Exchange) -> Request<OriginBody> {
+        let path = parts.uri.path_and_query().cloned().unwrap_or_else(|| PathAndQuery::from_static("/"));
+        let uri = Uri::builder()
+            .scheme("http")
+            .authority(self.authority.clone())
+            .path_and_query(path)
+            .build()
+            .expect("invariant: scheme, authority and path come from already-parsed URI parts");
+        let mut request = Request::new(body);
+        *request.method_mut() = parts.method.clone();
+        *request.uri_mut() = uri;
+        let headers = request.headers_mut();
+        headers.clone_from(&parts.headers);
+        headers.remove(INTERNAL_UPGRADE);
+        // Why: like cloudflared, the origin sees the public hostname the eyeball asked for, not our dial address.
+        if let Some(host) = parts.uri.authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok()) {
+            headers.entry(header::HOST).or_insert(host);
+        }
+        if exchange == Exchange::WebSocket {
+            headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+            headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            headers.insert(header::SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
+        }
+        request
+    }
+}
+
+async fn forward_response(response: Response<Incoming>, mut respond: SendResponse<Bytes>) {
+    let (parts, mut body) = response.into_parts();
+    let head = origin_response(parts.status, &parts.headers);
+    let empty = hyper::body::Body::is_end_stream(&body);
+    let send = match respond.send_response(head, empty) {
+        Ok(send) => send,
+        Err(err) => return debug!(%err, "eyeball left before the response head"),
+    };
+    if empty {
+        return;
+    }
+    let mut writer = H2Writer::new(send);
+    while let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(err) => return debug!(%err, "origin response body failed"),
+        };
+        let outcome = match frame.into_data() {
+            Ok(data) => writer.send_bytes(data).await,
+            Err(frame) => match frame.into_trailers() {
+                Ok(trailers) => return log_send(writer.send_trailers(trailers)),
+                Err(_) => Ok(()),
+            },
+        };
+        if let Err(err) = outcome {
+            return debug!(%err, "eyeball left during the response body");
+        }
+    }
+    log_send(writer.shutdown().await);
+}
+
+fn log_send(result: std::io::Result<()>) {
+    if let Err(err) = result {
+        debug!(%err, "could not finish the response stream");
+    }
+}

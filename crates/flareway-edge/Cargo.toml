@@ -1,0 +1,39 @@
+[package]
+name = "flareway-edge"
+description = "Native Cloudflare Tunnel connector: edge discovery, TLS, HTTP/2 transport, registration RPC and origin proxying"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+bytes = "1.12.1"
+capnp = "0.27.2"
+flareway-proto = { path = "../flareway-proto" }
+futures-util = "0.3.34"
+h2 = "0.4.19"
+hickory-resolver = "0.26.3"
+http = "1.5.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.11.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+rustls = "0.23.45"
+rustls-pki-types = "1.15.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["raw_value"] }
+thiserror = "2.0.21"
+tokio = { version = "1.53.1", features = ["net", "io-util", "rt", "sync", "time", "macros"] }
+tokio-rustls = "0.26.6"
+tokio-tungstenite = "0.30.0"
+tokio-util = { version = "0.7.19", features = ["rt"] }
+tracing = "0.1.44"
+uuid = { version = "1.26.1", features = ["v4", "serde"] }
+webpki-roots = "1.0.9"
+
+[dev-dependencies]
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros"] }
