@@ -1,62 +1,201 @@
-//! Running a tunnel from the command line: Ctrl-C handling, event logging, and a one-shot "publish" step that
-//! runs once the first connection registers (readiness checks, relay deployment, printing the URL).
+//! A command owns its interrupt listener; each tunnel lifetime owns its publish future.
 
 use anyhow::Context;
+use flareway_edge::EdgeError;
 use flareway_edge::credentials::TunnelCredentials;
 use flareway_edge::ingress::Ingress;
 use flareway_edge::tunnel::{self, TunnelConfig, TunnelEvent};
 use futures_util::future::OptionFuture;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::info;
 
-/// Runs the tunnel until Ctrl-C or a fatal error; `publish` starts after the first registration, and its failure
-/// stops the tunnel.
-pub async fn run<F, Fut>(credentials: TunnelCredentials, ingress: Ingress, publish: F) -> anyhow::Result<()>
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error("tunnel stopped: {source}")]
+    Tunnel { source: EdgeError, connected: bool },
+    #[error("publishing the tunnel failed: {0:#}")]
+    Publish(anyhow::Error),
+}
+
+pub async fn until_interrupt<F, Fut>(work: F) -> anyhow::Result<()>
 where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+    F: FnOnce(CancellationToken) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
 {
     let shutdown = CancellationToken::new();
-    spawn_interrupt_handler(shutdown.clone());
-    let (events_tx, mut events) = mpsc::unbounded_channel();
-    let tunnel = tokio::spawn(tunnel::run(TunnelConfig::new(credentials, ingress), events_tx, shutdown.clone()));
+    let running = work(shutdown.clone());
+    tokio::pin!(running);
+    tokio::select! {
+        result = &mut running => result,
+        signal = tokio::signal::ctrl_c() => {
+            shutdown.cancel();
+            info!("interrupted; unregistering the tunnel");
+            let result = running.await;
+            signal.context("listening for Ctrl-C")?;
+            result
+        }
+    }
+}
 
+/// Cancels setup IO immediately when the command stops; tunnel draining is handled separately by `run`.
+pub async fn unless_cancelled<T>(
+    shutdown: &CancellationToken,
+    work: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<Option<T>> {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Ok(None),
+        result = work => result.map(Some),
+    }
+}
+
+pub async fn run<F, Fut>(
+    credentials: TunnelCredentials,
+    ingress: Ingress,
+    shutdown: CancellationToken,
+    publish: F,
+) -> Result<(), SessionError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let (events_tx, events) = mpsc::unbounded_channel();
+    let stop = shutdown.child_token();
+    let tunnel = tunnel::run(TunnelConfig::new(credentials, ingress), events_tx, stop.clone());
+    drive(tunnel, events, stop, publish).await
+}
+
+async fn drive<F, Fut>(
+    tunnel: impl Future<Output = Result<(), EdgeError>>,
+    mut events: mpsc::UnboundedReceiver<TunnelEvent>,
+    shutdown: CancellationToken,
+    publish: F,
+) -> Result<(), SessionError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    tokio::pin!(tunnel);
     let mut publish = Some(publish);
-    let mut publishing: Option<JoinHandle<anyhow::Result<()>>> = None;
+    let mut publishing = None;
     let mut publish_error = None;
+    let mut connected = false;
+    let mut events_open = true;
+    let mut stopping = false;
     loop {
         tokio::select! {
-            event = events.recv() => match event {
+            biased;
+            () = shutdown.cancelled(), if !stopping => {
+                stopping = true;
+                publish = None;
+                publishing = None;
+            }
+            result = &mut tunnel => {
+                if let Some(err) = publish_error {
+                    return Err(SessionError::Publish(err));
+                }
+                return result.map_err(|source| SessionError::Tunnel { source, connected });
+            }
+            event = events.recv(), if events_open => match event {
                 Some(TunnelEvent::Connected { .. }) => {
+                    connected = true;
                     if let Some(start) = publish.take() {
-                        publishing = Some(tokio::spawn(start()));
+                        publishing = Some(Box::pin(start()));
                     }
                 }
-                Some(TunnelEvent::Disconnected { .. }) => {}
-                None => break,
+                Some(TunnelEvent::Disconnected { .. } | TunnelEvent::Unregistered { .. }) => {}
+                Some(TunnelEvent::Stopping) => {
+                    publish = None;
+                    publishing = None;
+                }
+                None => events_open = false,
             },
             Some(outcome) = OptionFuture::from(publishing.as_mut()) => {
                 publishing = None;
-                if let Err(err) = outcome.context("publish task")? {
-                    warn!("{err:#}");
+                if let Err(err) = outcome {
                     publish_error = Some(err);
                     shutdown.cancel();
                 }
             }
         }
     }
-    tunnel.await.context("tunnel task")?.context("tunnel stopped")?;
-    publish_error.map_or(Ok(()), Err)
 }
 
-fn spawn_interrupt_handler(shutdown: CancellationToken) {
-    tokio::spawn(async move {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => info!("interrupted; unregistering the tunnel"),
-            Err(err) => warn!(%err, "cannot listen for Ctrl-C; stopping"),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn connected() -> TunnelEvent {
+        TunnelEvent::Connected { conn_index: 0, location: "test".into(), edge: "127.0.0.1:7844".parse().expect("edge") }
+    }
+
+    #[tokio::test]
+    async fn publishes_once_and_cancels_pending_publish_when_the_tunnel_ends() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(connected()).expect("event");
+        tx.send(connected()).expect("event");
+        let started = Cell::new(0);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let tunnel = async {
+            done_rx.await.expect("publish started");
+            Ok(())
+        };
+        drive(tunnel, rx, CancellationToken::new(), || async {
+            started.set(started.get() + 1);
+            done_tx.send(()).expect("finish tunnel");
+            std::future::pending::<anyhow::Result<()>>().await
+        })
+        .await
+        .expect("clean stop");
+        assert_eq!(started.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_publish_failure_cancels_and_waits_for_the_tunnel() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(connected()).expect("event");
+        let shutdown = CancellationToken::new();
+        let stopped = Cell::new(false);
+        let tunnel = async {
+            shutdown.cancelled().await;
+            stopped.set(true);
+            Ok(())
+        };
+        let outcome = drive(tunnel, rx, shutdown.clone(), || async { anyhow::bail!("deploy refused") }).await;
+        assert!(matches!(outcome, Err(SessionError::Publish(_))));
+        assert!(stopped.get());
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_registration_never_publishes() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(connected()).expect("event");
+        let shutdown = CancellationToken::new();
         shutdown.cancel();
-    });
+        drive(async { Ok(()) }, rx, shutdown, || async { panic!("must not publish") }).await.expect("stopped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fatal_shutdown_cancels_publishing_before_connection_drain_finishes() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(connected()).expect("event");
+        let shutdown = CancellationToken::new();
+        let publisher_gone = CancellationToken::new();
+        let tunnel = async {
+            publisher_gone.cancelled().await;
+            Err(EdgeError::Registration { cause: "Tunnel not found".into(), retry_after: None, should_retry: false })
+        };
+        let outcome = drive(tunnel, rx, shutdown, || async {
+            let _publish_guard = publisher_gone.clone().drop_guard();
+            tx.send(TunnelEvent::Stopping).expect("event");
+            std::future::pending::<anyhow::Result<()>>().await
+        });
+        // Why: publishing must stop before the connection's 30 s drain limit; the paused clock makes failure deterministic.
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), outcome)
+            .await
+            .expect("publisher cancelled before drain completes");
+        assert!(matches!(outcome, Err(SessionError::Tunnel { connected: true, .. })));
+    }
 }

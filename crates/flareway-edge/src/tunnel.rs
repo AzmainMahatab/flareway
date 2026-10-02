@@ -27,6 +27,8 @@ const BACKOFF_MAX_DOUBLINGS: u32 = 5;
 pub enum TunnelEvent {
     Connected { conn_index: u8, location: String, edge: SocketAddr },
     Disconnected { conn_index: u8, error: String, retry_in: Duration },
+    Unregistered { conn_index: u8 },
+    Stopping,
 }
 
 #[derive(Debug, Clone)]
@@ -51,7 +53,14 @@ pub async fn run(
     events: mpsc::UnboundedSender<TunnelEvent>,
     shutdown: CancellationToken,
 ) -> Result<(), EdgeError> {
-    let edges = Arc::new(discover(config.ip_version).await?);
+    if config.ha_connections == 0 {
+        return Err(EdgeError::InvalidConfig("at least one HA connection is required"));
+    }
+    let edges = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return Ok(()),
+        found = discover(config.ip_version) => found?,
+    };
     let connector = Arc::new(Connector {
         tls: edge_client_config(),
         credentials: Arc::new(config.credentials),
@@ -63,7 +72,8 @@ pub async fn run(
     for conn_index in 0..config.ha_connections {
         let keeper = Keeper {
             connector: Arc::clone(&connector),
-            edges: Arc::clone(&edges),
+            addresses: AddressCycle::new(edges.clone(), conn_index),
+            ip_version: config.ip_version,
             conn_index,
             events: events.clone(),
             stop: stop.clone(),
@@ -81,6 +91,7 @@ pub async fn run(
             && fatal.is_none()
         {
             stop.cancel();
+            let _ = events.send(TunnelEvent::Stopping);
             fatal = Some(err);
         }
     }
@@ -89,20 +100,35 @@ pub async fn run(
 
 struct Keeper {
     connector: Arc<Connector>,
-    edges: Arc<EdgeAddresses>,
+    addresses: AddressCycle,
+    ip_version: IpVersion,
     conn_index: u8,
     events: mpsc::UnboundedSender<TunnelEvent>,
     stop: CancellationToken,
 }
 
 impl Keeper {
-    async fn run(self) -> Result<(), EdgeError> {
+    async fn run(mut self) -> Result<(), EdgeError> {
         let mut failures: u32 = 0;
-        let mut attempt: u32 = 0;
         loop {
+            if self.stop.is_cancelled() {
+                return Ok(());
+            }
+            if self.addresses.exhausted() {
+                let refreshed = tokio::select! {
+                    biased;
+                    () = self.stop.cancelled() => return Ok(()),
+                    result = self.addresses.refresh(discover(self.ip_version)) => result,
+                };
+                if let Err(err) = refreshed {
+                    failures = failures.saturating_add(1);
+                    self.wait_to_retry(&err, failures).await;
+                    continue;
+                }
+            }
             let dial = Dial {
                 conn_index: self.conn_index,
-                edge: self.edges.pick(self.conn_index, attempt),
+                edge: self.addresses.current(),
                 previous_attempts: u8::try_from(failures).unwrap_or(u8::MAX),
             };
             let end = self.connector.run(&dial, &self.events, &self.stop).await;
@@ -117,20 +143,62 @@ impl Keeper {
             if end.registered {
                 failures = 0;
             }
-            failures += 1;
-            attempt = attempt.wrapping_add(1);
-            let retry_in = retry_delay(&err, failures);
-            warn!(conn_index = self.conn_index, edge = %dial.edge, %err, ?retry_in, "tunnel connection lost");
-            let _ = self.events.send(TunnelEvent::Disconnected {
-                conn_index: self.conn_index,
-                error: err.to_string(),
-                retry_in,
-            });
-            tokio::select! {
-                () = tokio::time::sleep(retry_in) => {}
-                () = self.stop.cancelled() => return Ok(()),
-            }
+            failures = failures.saturating_add(1);
+            self.addresses.failed(end.registered);
+            self.wait_to_retry(&err, failures).await;
         }
+    }
+
+    async fn wait_to_retry(&self, err: &EdgeError, failures: u32) {
+        let retry_in = retry_delay(err, failures);
+        warn!(conn_index = self.conn_index, %err, ?retry_in, "tunnel connection unavailable");
+        let _ = self.events.send(TunnelEvent::Disconnected {
+            conn_index: self.conn_index,
+            error: err.to_string(),
+            retry_in,
+        });
+        tokio::select! {
+            () = tokio::time::sleep(retry_in) => {}
+            () = self.stop.cancelled() => {}
+        }
+    }
+}
+
+/// Each keeper owns its address snapshot; healthy connections never block or restart for another keeper's DNS.
+struct AddressCycle {
+    edges: EdgeAddresses,
+    conn_index: u8,
+    attempt: u32,
+    failed_addresses: usize,
+}
+
+impl AddressCycle {
+    fn new(edges: EdgeAddresses, conn_index: u8) -> Self {
+        Self { edges, conn_index, attempt: 0, failed_addresses: 0 }
+    }
+
+    fn current(&self) -> SocketAddr {
+        self.edges.pick(self.conn_index, self.attempt)
+    }
+
+    fn exhausted(&self) -> bool {
+        self.failed_addresses >= self.edges.address_count(self.conn_index)
+    }
+
+    fn failed(&mut self, registered: bool) {
+        // Why: a registered connection proves this address cycle works; only consecutive failed registrations exhaust it.
+        self.failed_addresses = if registered { 0 } else { self.failed_addresses.saturating_add(1) };
+        self.attempt = self.attempt.wrapping_add(1);
+    }
+
+    async fn refresh(
+        &mut self,
+        discovery: impl Future<Output = Result<EdgeAddresses, EdgeError>>,
+    ) -> Result<(), EdgeError> {
+        self.edges = discovery.await?;
+        self.attempt = 0;
+        self.failed_addresses = 0;
+        Ok(())
     }
 }
 
@@ -160,5 +228,70 @@ mod tests {
             should_retry: true,
         };
         assert_eq!(retry_delay(&refusal, 1), Duration::from_secs(9));
+    }
+
+    fn edges(octets: &[u8]) -> EdgeAddresses {
+        EdgeAddresses::new(vec![crate::discovery::Region {
+            name: "test".into(),
+            addrs: octets.iter().map(|octet| SocketAddr::from(([127, 0, 0, *octet], 7844))).collect(),
+        }])
+        .expect("addresses")
+    }
+
+    #[tokio::test]
+    async fn rediscovers_after_every_assigned_address_failed_and_uses_the_new_addresses() {
+        let mut cycle = AddressCycle::new(edges(&[1, 2]), 0);
+        cycle.failed(false);
+        assert!(!cycle.exhausted());
+        assert_eq!(cycle.current(), "127.0.0.2:7844".parse().expect("address"));
+        cycle.failed(false);
+        assert!(cycle.exhausted());
+        cycle.refresh(async { Ok(edges(&[3, 4])) }).await.expect("rediscovered");
+        assert_eq!(cycle.current(), "127.0.0.3:7844".parse().expect("address"));
+        assert!(!cycle.exhausted());
+    }
+
+    #[tokio::test]
+    async fn failed_rediscovery_remains_exhausted_and_surfaces_the_error() {
+        let mut cycle = AddressCycle::new(edges(&[1]), 0);
+        cycle.failed(false);
+        let outcome = cycle.refresh(async { Err(EdgeError::NoEdgeAddresses) }).await;
+        assert!(matches!(outcome, Err(EdgeError::NoEdgeAddresses)));
+        assert!(cycle.exhausted());
+        assert_eq!(cycle.current(), "127.0.0.1:7844".parse().expect("address"));
+    }
+
+    #[test]
+    fn successful_registration_restarts_the_address_failure_cycle() {
+        let mut cycle = AddressCycle::new(edges(&[1, 2]), 0);
+        cycle.failed(false);
+        cycle.failed(true);
+        cycle.failed(false);
+        assert!(!cycle.exhausted());
+        cycle.failed(false);
+        assert!(cycle.exhausted());
+    }
+
+    #[tokio::test]
+    async fn an_already_cancelled_tunnel_exits_cleanly() {
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let (events, _) = mpsc::unbounded_channel();
+        let config = TunnelConfig::new(
+            TunnelCredentials { account_tag: "test".into(), tunnel_id: uuid::Uuid::from_u128(1), secret: vec![1] },
+            Ingress::default().fallback(crate::service::Service::Status(http::StatusCode::NO_CONTENT)),
+        );
+        run(config, events, shutdown).await.expect("cancelled cleanly");
+    }
+
+    #[tokio::test]
+    async fn rejects_zero_connections_before_discovery() {
+        let (events, _) = mpsc::unbounded_channel();
+        let mut config = TunnelConfig::new(
+            TunnelCredentials { account_tag: "test".into(), tunnel_id: uuid::Uuid::from_u128(1), secret: vec![1] },
+            Ingress::default(),
+        );
+        config.ha_connections = 0;
+        assert!(matches!(run(config, events, CancellationToken::new()).await, Err(EdgeError::InvalidConfig(_))));
     }
 }

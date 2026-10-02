@@ -20,7 +20,8 @@ flareway serve --name mybox --http 8080 --ssh 22
 ```
 
 - The first run deploys a tiny relay Worker at `https://mybox.<your-subdomain>.workers.dev`.
-- Every later run re-points that same URL at the new tunnel.
+- Later runs reuse saved tunnel credentials and the existing relay target while Cloudflare still accepts them.
+- If the edge has expired the tunnel, flareway provisions a replacement and re-points the same URL automatically.
 - The URL is printed once it reliably reaches the connector.
 - While the connector is stopped, the URL shows a "Tunnel offline" page.
 
@@ -45,7 +46,14 @@ This works the same way for `scp`, `sftp`, and `git` over SSH.
 - SSH keys authenticate as usual; the tunnel carries the encrypted SSH stream unchanged.
 
 Set the `FLAREWAY_LOG` environment variable to choose the log verbosity. It takes `tracing` directives, for example
-`flareway_edge=debug`.
+`flareway_edge=debug`. Logs also go to daily rotating files with an independent `FLAREWAY_FILE_LOG` filter
+(default `info`). `--log-dir` / `FLAREWAY_LOG_DIR` selects the directory, and `--log-retain` /
+`FLAREWAY_LOG_RETAIN` sets the maximum files retained per command (default 7).
+
+State lives under `%LOCALAPPDATA%/flareway` on Windows, `~/Library/Application Support/flareway` on macOS,
+and `$XDG_STATE_HOME/flareway` (default `~/.local/state/flareway`) on Linux. `FLAREWAY_STATE_DIR` overrides that
+root. Credentials are stored per account and Worker name; logs default to its `logs` directory. A second `serve`
+process using the same account and name exits with a lock error.
 
 ## How it works
 
@@ -63,6 +71,23 @@ cargo build --release
 
 The Cap'n Proto bindings are generated from the vendored schemas in `proto/` and committed to the repo, so
 ordinary builds need no extra tools. `scripts/gen-proto.sh` regenerates them.
+
+## Verification
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+An opt-in test provisions an account-free quick tunnel, waits for all four registrations, gracefully unregisters
+all four connections, then repeats with the same credentials:
+
+```sh
+cargo test -p flareway-edge --test live_edge -- --ignored --exact live_graceful_shutdown_and_credential_reuse
+```
+
+The live test uses Cloudflare's real edge. The ordinary test suite leaves it ignored.
 
 ## Predecessor
 

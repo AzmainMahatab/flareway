@@ -4,6 +4,7 @@
 //! credentials without any account. The same credentials can register again under the same hostname until the edge
 //! garbage-collects the idle tunnel.
 
+use hickory_resolver::proto::rr::Name;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -22,6 +23,37 @@ pub struct QuickTunnel {
 }
 
 impl QuickTunnel {
+    /// Validates the API or persisted hostname and required registration credentials.
+    ///
+    /// # Panics
+    ///
+    /// Only if the built-in quick-tunnel namespace is changed to invalid DNS text.
+    pub fn validate(&self) -> Result<(), EdgeError> {
+        let namespace =
+            Name::from_ascii("trycloudflare.com.").expect("invariant: the quick tunnel namespace is valid DNS");
+        let host = Name::from_ascii(&self.hostname).map_err(|_| EdgeError::InvalidQuickTunnel("invalid hostname"))?;
+        let url = reqwest::Url::parse(&self.url()).map_err(|_| EdgeError::InvalidQuickTunnel("invalid URL"))?;
+        if !namespace.zone_of(&host)
+            || host.num_labels() <= namespace.num_labels()
+            || url.host_str() != Some(self.hostname.as_str())
+            || url.port().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(EdgeError::InvalidQuickTunnel("hostname must be below trycloudflare.com"));
+        }
+        if self.credentials.account_tag.is_empty()
+            || self.credentials.tunnel_id.is_nil()
+            || self.credentials.secret.is_empty()
+        {
+            return Err(EdgeError::InvalidQuickTunnel("credentials must not be empty"));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn url(&self) -> String {
         format!("https://{}", self.hostname)
@@ -78,10 +110,14 @@ fn parse_provision_response(status: reqwest::StatusCode, body: &str) -> Result<Q
         EdgeError::QuickApiRefused(format!("HTTP {status}, unexpected body: {excerpt}"))
     })?;
     match envelope.result {
-        Some(t) if envelope.success => Ok(QuickTunnel {
-            hostname: t.hostname,
-            credentials: TunnelCredentials { account_tag: t.account_tag, tunnel_id: t.id, secret: t.secret },
-        }),
+        Some(t) if envelope.success => {
+            let tunnel = QuickTunnel {
+                hostname: t.hostname,
+                credentials: TunnelCredentials { account_tag: t.account_tag, tunnel_id: t.id, secret: t.secret },
+            };
+            tunnel.validate()?;
+            Ok(tunnel)
+        }
         _ => Err(EdgeError::QuickApiRefused(describe_errors(status, &envelope.errors))),
     }
 }
@@ -123,5 +159,24 @@ mod tests {
     fn reports_non_json_bodies() {
         let err = parse_provision_response(reqwest::StatusCode::BAD_GATEWAY, "<html>oops</html>").expect_err("refused");
         assert!(err.to_string().contains("502") && err.to_string().contains("oops"), "{err}");
+    }
+
+    #[test]
+    fn rejects_hosts_outside_the_quick_namespace_and_url_components() {
+        let valid = parse_provision_response(reqwest::StatusCode::OK, OK_BODY).expect("tunnel");
+        for hostname in [
+            "evil.example",
+            "evil.example.com",
+            "trycloudflare.com",
+            "foo.trycloudflare.com/path",
+            "foo.trycloudflare.com:8443",
+            "user@foo.trycloudflare.com",
+            "foo.trycloudflare.com?x",
+            "foo.trycloudflare.com#x",
+        ] {
+            let mut tunnel = valid.clone();
+            tunnel.hostname = hostname.into();
+            assert!(tunnel.validate().is_err(), "{hostname}");
+        }
     }
 }

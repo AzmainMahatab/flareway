@@ -1,18 +1,23 @@
 mod expose;
+mod logging;
 mod origin;
+mod platform;
 mod proxy_cmd;
 mod quick_cmd;
 mod ready;
 mod serve_cmd;
 mod session;
+mod state;
 
 use clap::{Parser, Subcommand};
-use tracing_subscriber::EnvFilter;
+use std::process::ExitCode;
 
 /// SSH and dev HTTP over HTTPS on Cloudflare, with no domain and no cloudflared binary.
 #[derive(Parser)]
 #[command(name = "flareway", version, about)]
 struct Cli {
+    #[command(flatten)]
+    logging: logging::LoggingArgs,
     #[command(subcommand)]
     command: Command,
 }
@@ -28,29 +33,26 @@ enum Command {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
-    match cli.command {
-        Command::Serve(args) => {
-            init_logging("info");
-            serve_cmd::run(args).await
-        }
-        Command::Quick(args) => {
-            init_logging("info");
-            quick_cmd::run(args).await
-        }
-        Command::Proxy(args) => {
-            // Why: ssh shows a ProxyCommand's stderr in the user's terminal; only problems belong there.
-            init_logging("warn");
-            proxy_cmd::run(args).await
-        }
+    // Why: ssh shows a ProxyCommand's stderr in the user's terminal; its console defaults to warnings only.
+    let (command, default_filter) = match &cli.command {
+        Command::Serve(_) => ("serve", "info"),
+        Command::Quick(_) => ("quick", "info"),
+        Command::Proxy(_) => ("proxy", "warn"),
+    };
+    // Why: initialization failures are raised before a logger exists, so the runtime reports them to stderr.
+    logging::init(&cli.logging, command, default_filter)?;
+    let result = match cli.command {
+        Command::Serve(args) => serve_cmd::run(args).await,
+        Command::Quick(args) => quick_cmd::run(args).await,
+        Command::Proxy(args) => proxy_cmd::run(args).await,
+    };
+    if let Err(err) = result {
+        tracing::error!("{err:#}");
+        return Ok(ExitCode::FAILURE);
     }
-}
-
-fn init_logging(default: &str) {
-    // Why: `FLAREWAY_LOG` takes the usual `tracing` directives, e.g. `flareway_edge=debug`.
-    let filter = EnvFilter::try_from_env("FLAREWAY_LOG").unwrap_or_else(|_| EnvFilter::new(default));
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The HTTP client for Cloudflare's APIs, identifying flareway.

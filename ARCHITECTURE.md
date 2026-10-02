@@ -17,7 +17,7 @@
 | `flareway-proto` | Code generated from `proto/*.capnp` (the `cloudflared` tunnel RPC and Cap'n Proto `rpc.capnp`). Committed; regenerate with `scripts/gen-proto.sh`. |
 | `flareway-edge` | The connector library. It has no CLI, config files or global state, so it runs the same in a daemon, a test or another program. |
 | `flareway-relay` | The Cloudflare v4 REST client, scoped to one account, and the relay Worker (`relay.js`, embedded with `include_str!`): subdomain lookup, upload with the `TARGET` binding and the `flareway` tag, `workers.dev` enablement, delete. |
-| `flareway` | The binary: `serve`, `quick` and `proxy` commands. `expose` holds the shared origin flags and ingress, including the reserved `/.flareway/ssh` and `/.flareway/ready` paths. `session` holds the tunnel loop plus a one-shot publish step. `ready` holds the stability-window readiness probe. |
+| `flareway` | The binary: `serve`, `quick` and `proxy` commands. `expose` holds origins and reserved routes. `serve_cmd` composes the recovery policy, state and relay deployment. `session` owns cancellation and a publish future per tunnel lifetime. `ready` holds the readiness probe; `state` holds atomic storage and OS locking; `platform` supplies paths and permissions; `logging` configures independent console and rotating file sinks. |
 
 ## `flareway-edge` modules
 
@@ -35,7 +35,7 @@
 | `ingress` | Routes by path prefix on whole segments; the longest prefix wins; with a fallback service | `ingress/` |
 | `carrier` | TCP-over-WebSocket, shared by the TCP origin and `flareway proxy`: independent inbound and outbound halves, a flush after every message, close replies, pings every 54 s, and an explicit transport shutdown so the final frames aren't lost to an HTTP/2 reset | `carrier/`, `websocket/` |
 | `service` | Origin services: the HTTP reverse proxy (with WebSocket upgrade), TCP-over-WebSocket (SSH), and a fixed status | `proxy/`, `ingress/origin_service.go` |
-| `tunnel` | The supervisor: N HA connections (default 4) with backoff, a typed `TunnelEvent` stream, and a fatal-error exit | `supervisor/` |
+| `tunnel` | The supervisor: N HA connections (default 4) with backoff, per-keeper address-cycle rediscovery, a typed `TunnelEvent` stream, and graceful drain on cancellation or fatal refusal | `supervisor/` |
 
 ## Key protocol facts (verified live)
 
@@ -61,3 +61,24 @@ bridge), see [docs/research/feasibility.md](docs/research/feasibility.md).
 - The control stream runs as its own handler. It reports the registration result over a `oneshot` channel, then
   waits for the shared `CancellationToken` and unregisters.
 - There is no shared mutable state. The credentials, identity and ingress sit behind `Arc` and are immutable.
+- Each keeper owns its discovered address snapshot and retry state. A full unsuccessful address cycle triggers
+  explicit rediscovery; no lock or refresh disrupts another keeper's healthy connection.
+- The CLI owns one interrupt future for the whole command. A session polls its tunnel and publisher together;
+  publishers are dropped on shutdown or fatal refusal, and no signal or publishing task survives a replacement.
+- `serve_cmd`'s recovery policy runs against an application-owned setup/session contract. Unit tests exercise that
+  policy without constructing a substitute Cloudflare edge or REST service. Real network behavior is checked by
+  the opt-in edge integration test.
+
+## Credential and relay lifecycle
+
+`StateStore` locks a per-account, per-name lock file for the command lifetime. It loads validated `QuickTunnel`
+data and a separately recorded deployed hostname. Saving writes and syncs a same-directory temporary file,
+then atomically replaces the JSON file. This keeps partial writes from corrupting existing state.
+
+Saved credentials are tried before provisioning. A permanent refusal closes the old session before a replacement
+is provisioned and saved. Its first successful registration starts publishing: deployment happens only for a
+changed or previously undeployed hostname, and successful deployment is saved before readiness polling. Thus a
+restart after an interrupted deployment repeats an idempotent upload, while a restart after a completed deployment
+can skip it. A freshly provisioned tunnel refused before registration exits instead of repeatedly provisioning.
+
+See [ADR 007](docs/adr/007-credential-lifecycle.md) for the state and recovery boundaries.

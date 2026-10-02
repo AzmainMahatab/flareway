@@ -50,16 +50,26 @@ impl EdgeAddresses {
         &self.regions
     }
 
+    #[must_use]
+    pub fn address_count(&self, conn_index: u8) -> usize {
+        self.regions[usize::from(conn_index) % self.regions.len()].addrs.len()
+    }
+
     /// The address a given HA connection should dial on its `attempt`-th try.
     ///
     /// Intention: like `cloudflared`, spread connections across regions (index modulo region count) and move to the
     /// next address in that region on every retry, so one bad edge IP never pins a connection.
+    ///
+    /// # Panics
+    ///
+    /// On unsupported targets whose pointer width is smaller than 32 bits, if `attempt` does not fit.
     #[must_use]
     pub fn pick(&self, conn_index: u8, attempt: u32) -> SocketAddr {
         let region_count = self.regions.len();
         let region = &self.regions[usize::from(conn_index) % region_count];
         let base = usize::from(conn_index) / region_count;
-        let slot = (base + attempt as usize) % region.addrs.len();
+        let attempt = usize::try_from(attempt).expect("invariant: supported targets have at least 32-bit usize");
+        let slot = (base + attempt) % region.addrs.len();
         region.addrs[slot]
     }
 }

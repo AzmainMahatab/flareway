@@ -47,6 +47,7 @@ fn ssh_url(authority: Authority) -> anyhow::Result<Uri> {
 pub async fn run(args: ProxyArgs) -> anyhow::Result<()> {
     let url = args.target.0;
     let socket = carrier::connect(&url).await.with_context(|| format!("connecting to {url}"))?;
+    // Why: stdout carries the program's SSH data stream; diagnostics use the logger.
     carrier::pipe(socket, tokio::io::stdin(), tokio::io::stdout()).await.context("carrier session")
 }
 

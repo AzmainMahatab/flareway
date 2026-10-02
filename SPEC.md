@@ -21,12 +21,26 @@ account, and only for the fixed URL. Quick tunnels need no account at all.
   environment variables. The token needs Workers Scripts: Edit.
 - **Steps:**
   1. Read the account's `workers.dev` subdomain. This fails fast on a bad token.
-  2. Provision a quick tunnel and run 4 HA connections.
-  3. After the first registration, upload the Worker `NAME` with the `TARGET` binding set to the quick tunnel URL,
-     tag it `flareway`, and enable its `workers.dev` route.
+  2. Load saved quick-tunnel credentials for this account and `NAME`, or provision and save a tunnel when no state
+     exists. Run 4 HA connections.
+  3. After the first registration, upload the Worker `NAME` only when its hostname differs from the last successful
+     deployment (including an initial deployment). Set `TARGET` to the quick tunnel URL, tag it `flareway`, and
+     enable its `workers.dev` route. Save the deployed hostname after both API operations succeed.
   4. Wait until `/.flareway/ready` on the fixed URL has answered `204` for 15 s with no failure (deadline 120 s).
   5. Print `HTTP: https://NAME.SUB.workers.dev` and/or the `ssh` command line.
-- **Exit:** deploy and readiness failures stop the tunnel and exit non-zero. The Worker stays deployed after exit
+- **Recovery:** a permanent registration refusal of saved credentials or a tunnel that already registered
+  provisions and saves a replacement, then repeats registration, deployment and readiness on the same fixed URL.
+  A freshly provisioned tunnel refused before any registration exits non-zero, preventing a provisioning loop.
+  Transient connection failures reuse credentials with backoff. Provisioning, state, deployment and readiness
+  failures are reported rather than triggering credential replacement.
+- **State:** `<state-root>/tunnels/<account-id>/<NAME>.json` stores the quick hostname and credentials plus the last
+  deployed hostname. Replacement is atomic. The command holds a nonblocking OS lock on `<NAME>.lock` for its
+  lifetime. Missing files are expected; malformed or unreadable files are errors. Unix account directories use
+  mode `0700`, and the temporary credential file uses `0600`; Windows inherits the user's directory ACL.
+  Deployment state assumes the Worker remains under flareway's control. If it is edited or deleted externally,
+  remove this name's state file while flareway is stopped to force provisioning and deployment on the next run.
+- **Exit:** Ctrl-C cancels setup and publishing, unregisters the tunnel, and exits 0. Deploy and readiness failures
+  stop the tunnel and exit non-zero. The Worker stays deployed after exit
   and serves the offline page.
 
 **Relay Worker contract (`crates/flareway-relay/src/relay.js`):**
@@ -56,7 +70,7 @@ account, and only for the fixed URL. Quick tunnels need no account at all.
 - **Exit:**
   - On Ctrl-C: status 0 after a graceful unregister.
   - When the edge permanently refuses the credentials: a non-zero status with the edge's cause.
-- **Logging:** logs go to stderr. The `FLAREWAY_LOG` environment variable takes `tracing` filter directives.
+- **Logging:** see the common logging configuration below.
 
 ### `flareway proxy`
 
@@ -70,7 +84,35 @@ account, and only for the fixed URL. Quick tunnels need no account at all.
 - **Exit:**
   - 0 once the session ends cleanly, whichever side closes first.
   - Non-zero if the connection fails, is reset, or hits a protocol error.
-- **Logging:** logs go to stderr at `warn` level unless `FLAREWAY_LOG` says otherwise.
+- **Logging:** the console defaults to `warn`; see the common logging configuration below.
+
+## Local state and logging configuration
+
+- **State root:** `%LOCALAPPDATA%/flareway` on Windows, `~/Library/Application Support/flareway` on macOS,
+  `$XDG_STATE_HOME/flareway` on Linux (default `~/.local/state/flareway`). `FLAREWAY_STATE_DIR` overrides the root.
+- **Console filter:** `--log` / `FLAREWAY_LOG`, default `info` for `serve` and `quick`, `warn` for `proxy`.
+- **File filter:** `--file-log` / `FLAREWAY_FILE_LOG`, default `info`, independently applied.
+- **File directory:** `--log-dir` / `FLAREWAY_LOG_DIR`, default `<state-root>/logs`.
+- **Rotation:** daily files named `<command>.log.<UTC-date>`. `--log-retain` / `FLAREWAY_LOG_RETAIN` retains at most
+  that many matching files per command (default 7, minimum 1). There is no per-file byte limit.
+- Invalid configuration or file IO errors fail explicitly. URL announcements and the proxy's carrier bytes are
+  stdout data output; runtime diagnostics use the logger and runtime failures exit non-zero.
+
+## Edge reconnect and shutdown
+
+Each connection rotates through its assigned region's addresses. After one full cycle of failed registrations,
+it re-runs SRV and address discovery before its next dial. A successful registration resets this failure cycle.
+Discovery errors retain the need to refresh and are reported with reconnect backoff; they do not silently dial an
+old address. Healthy connections own their snapshots and continue serving during another connection's refresh.
+
+Cancellation stops discovery and TCP/TLS/HTTP2 setup promptly. Registered connections call `unregisterConnection`
+and continue driving HTTP/2 for up to the 30 s grace period. `TunnelEvent::Unregistered` records a successful RPC
+return or the edge closing the stream after unregister. `TunnelEvent::Stopping` cancels a session's publisher
+as soon as the supervisor sees a permanent refusal, while other registered connections drain.
+
+The account-free ignored integration test in `crates/flareway-edge/tests/live_edge.rs` checks all four registration
+and unregister events, then reconnects with the same credentials. See README.md for its command. It exercises
+the cancellation path used by Ctrl-C; it does not inject a Windows console signal into a separate CLI process.
 
 ## Wire contract with the edge
 

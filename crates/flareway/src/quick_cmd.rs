@@ -1,6 +1,7 @@
 use anyhow::Context;
 use clap::Args;
 use flareway_edge::quick;
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::expose::ExposeArgs;
@@ -14,16 +15,29 @@ pub struct QuickArgs {
 }
 
 pub async fn run(args: QuickArgs) -> anyhow::Result<()> {
-    let quick = quick::provision(&http_client()?).await.context("provisioning a quick tunnel")?;
+    session::until_interrupt(|shutdown| run_command(args, shutdown)).await
+}
+
+async fn run_command(args: QuickArgs, shutdown: CancellationToken) -> anyhow::Result<()> {
+    let http = http_client()?;
+    let Some(quick) = session::unless_cancelled(&shutdown, async {
+        quick::provision(&http).await.context("provisioning a quick tunnel")
+    })
+    .await?
+    else {
+        return Ok(());
+    };
     info!(hostname = %quick.hostname, "quick tunnel provisioned");
     let ingress = args.expose.ingress();
     let credentials = quick.credentials.clone();
-    session::run(credentials, ingress, move || async move {
+    session::run(credentials, ingress, shutdown, move || async move {
         wait_until_ready(&quick.hostname, &Lookup::Cloudflare, READY_DEADLINE).await?;
         for line in args.expose.announcement(&quick.url()) {
+            // Why: URL and SSH announcements are the command's data output, separate from diagnostics.
             println!("{line}");
         }
         Ok(())
     })
-    .await
+    .await?;
+    Ok(())
 }

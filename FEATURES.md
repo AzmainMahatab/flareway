@@ -4,8 +4,9 @@
 
 - **Native Cloudflare Tunnel connector.** There is no `cloudflared` binary, subprocess or log scraping.
 - **Fixed free URL:** `flareway serve --name N` gives `https://N.<account>.workers.dev`:
-  - A relay Worker is deployed and re-pointed on every run through the REST API. It needs only a free account and a
-    token with Workers Scripts: Edit.
+  - A relay Worker is deployed through the REST API. Saved quick-tunnel credentials are reused on restart;
+    permanent registration refusal provisions a replacement and re-points the same Worker. An unchanged,
+    successfully deployed target needs no upload. It needs a free account and a token with Workers Scripts: Edit.
   - The Worker forwards `X-Forwarded-Host` and `X-Forwarded-Proto`, and the client IP as `X-Flareway-Client-IP`.
   - It rewrites redirects that point at the tunnel hostname onto the fixed host.
   - WebSockets (and so SSH) pass through untouched.
@@ -22,8 +23,12 @@
   - WebSocket upgrades passed through to the origin;
   - the origin sees the public `Host`.
 - **High availability:** 4 edge connections spread across both regions, with the edge address rotating on each retry
-  and exponential backoff capped at 32 s, or the edge's own retry hint when it gives one.
+  and exponential backoff capped at 32 s, or the edge's own retry hint when it gives one. After every address in a
+  connection's assigned region fails registration, it resolves the edge addresses again. Healthy connections stay up.
 - **Graceful stop:** Ctrl-C unregisters every connection and drains in-flight requests for up to 30 s.
+- **Persistent state:** atomic credential and deployment-state replacement, isolated per account and Worker name,
+  with an OS lock preventing simultaneous owners. Missing state provisions a tunnel; malformed state is an error.
+- **Diagnostics:** independently filtered stderr and daily rotating file logs, with configurable location and retention.
 - **Post-quantum TLS** to the edge (X25519MLKEM768 is preferred).
 
 ## Planned

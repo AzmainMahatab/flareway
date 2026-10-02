@@ -86,22 +86,12 @@ impl Connector {
         events: &mpsc::UnboundedSender<TunnelEvent>,
         shutdown: &CancellationToken,
     ) -> Result<(), EdgeError> {
-        let tcp = timeout(DIAL_TIMEOUT, TcpStream::connect(dial.edge))
-            .await
-            .map_err(|_| EdgeError::Timeout("the edge TCP connection"))??;
-        tcp.set_nodelay(true)?;
-        let local_ip = tcp.local_addr()?.ip();
-        let tls = TlsConnector::from(Arc::clone(&self.tls));
-        let tls = timeout(DIAL_TIMEOUT, tls.connect(http2_server_name(), tcp))
-            .await
-            .map_err(|_| EdgeError::Timeout("the edge TLS handshake"))??;
-        let handshake = h2::server::Builder::new()
-            .max_concurrent_streams(u32::MAX)
-            .initial_window_size(STREAM_WINDOW)
-            .initial_connection_window_size(CONNECTION_WINDOW)
-            .handshake::<_, Bytes>(tls);
-        let mut h2 =
-            timeout(DIAL_TIMEOUT, handshake).await.map_err(|_| EdgeError::Timeout("the edge HTTP/2 preface"))??;
+        let transport = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Ok(()),
+            result = self.connect(dial) => result?,
+        };
+        let (mut h2, local_ip) = transport;
         debug!(conn_index = dial.conn_index, edge = %dial.edge, "edge HTTP/2 connection established");
 
         let (registration_tx, mut registration_rx) = oneshot::channel::<RegistrationOutcome>();
@@ -113,8 +103,12 @@ impl Connector {
         let mut awaiting_registration = true;
         let mut draining = false;
         let mut streams = JoinSet::new();
-        let control =
-            ControlParams { conn_index: dial.conn_index, local_ip, previous_attempts: dial.previous_attempts };
+        let control = ControlParams {
+            conn_index: dial.conn_index,
+            local_ip,
+            previous_attempts: dial.previous_attempts,
+            events: events.clone(),
+        };
 
         loop {
             tokio::select! {
@@ -160,6 +154,29 @@ impl Connector {
         }
     }
 
+    async fn connect(
+        &self,
+        dial: &Dial,
+    ) -> Result<(h2::server::Connection<tokio_rustls::client::TlsStream<TcpStream>, Bytes>, IpAddr), EdgeError> {
+        let tcp = timeout(DIAL_TIMEOUT, TcpStream::connect(dial.edge))
+            .await
+            .map_err(|_| EdgeError::Timeout("the edge TCP connection"))??;
+        tcp.set_nodelay(true)?;
+        let local_ip = tcp.local_addr()?.ip();
+        let tls = TlsConnector::from(Arc::clone(&self.tls));
+        let tls = timeout(DIAL_TIMEOUT, tls.connect(http2_server_name(), tcp))
+            .await
+            .map_err(|_| EdgeError::Timeout("the edge TLS handshake"))??;
+        let handshake = h2::server::Builder::new()
+            .max_concurrent_streams(u32::MAX)
+            .initial_window_size(STREAM_WINDOW)
+            .initial_connection_window_size(CONNECTION_WINDOW)
+            .handshake::<_, Bytes>(tls);
+        let h2 =
+            timeout(DIAL_TIMEOUT, handshake).await.map_err(|_| EdgeError::Timeout("the edge HTTP/2 preface"))??;
+        Ok((h2, local_ip))
+    }
+
     fn dispatch(
         &self,
         request: Request<RecvStream>,
@@ -184,7 +201,7 @@ impl Connector {
                 let task = ControlTask {
                     credentials: Arc::clone(&self.credentials),
                     identity: Arc::clone(&self.identity),
-                    params: *control,
+                    params: control.clone(),
                 };
                 streams.spawn(task.run(stream, tx, shutdown.clone()));
             }
@@ -205,11 +222,12 @@ impl Connector {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ControlParams {
     conn_index: u8,
     local_ip: IpAddr,
     previous_attempts: u8,
+    events: mpsc::UnboundedSender<TunnelEvent>,
 }
 
 struct ControlTask {
@@ -254,6 +272,7 @@ impl ControlTask {
             // Why: the edge answers unregister with GOAWAY and may close the stream before the RPC return arrives.
             Ok(Ok(()) | Err(EdgeError::EdgeClosed(_))) => {
                 info!(conn_index = self.params.conn_index, "unregistered tunnel connection");
+                let _ = self.params.events.send(TunnelEvent::Unregistered { conn_index: self.params.conn_index });
             }
             Ok(Err(err)) => warn!(%err, conn_index = self.params.conn_index, "unregister failed"),
             Err(_) => warn!(conn_index = self.params.conn_index, "unregister timed out"),
@@ -319,5 +338,40 @@ mod tests {
                 .expect("valid");
         assert_eq!(update.version, 3);
         assert!(update.config.get().contains("ingress"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_an_in_progress_tls_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let edge = listener.local_addr().expect("address");
+        let connector = Connector {
+            tls: crate::tls::edge_client_config(),
+            credentials: Arc::new(TunnelCredentials {
+                account_tag: "test".into(),
+                tunnel_id: uuid::Uuid::from_u128(1),
+                secret: vec![1],
+            }),
+            identity: Arc::new(ClientIdentity::for_this_process()),
+            ingress: Arc::new(Ingress::default()),
+        };
+        let shutdown = CancellationToken::new();
+        let (events, _) = mpsc::unbounded_channel();
+        let dial = Dial { conn_index: 0, edge, previous_attempts: 0 };
+        let running = connector.run(&dial, &events, &shutdown);
+        tokio::pin!(running);
+        let (mut tcp, _) = tokio::select! {
+            accepted = listener.accept() => accepted.expect("connector connected"),
+            end = &mut running => panic!("connection ended before cancellation: {:?}", end.result),
+        };
+        let mut first_byte = [0];
+        tokio::select! {
+            read = tokio::io::AsyncReadExt::read_exact(&mut tcp, &mut first_byte) => { read.expect("TLS handshake started"); }
+            end = &mut running => panic!("TLS ended before cancellation: {:?}", end.result),
+        }
+        shutdown.cancel();
+        // Why: shutdown must complete before the configured dial timeout can rescue an uncancelled handshake.
+        let end = timeout(DIAL_TIMEOUT / 2, running).await.expect("cancelled before dial timeout");
+        assert!(!end.registered);
+        end.result.expect("clean cancellation");
     }
 }

@@ -2,6 +2,8 @@ use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EdgeError {
+    #[error("invalid tunnel configuration: {0}")]
+    InvalidConfig(&'static str),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -22,6 +24,9 @@ pub enum EdgeError {
 
     #[error("quick tunnel API refused the request: {0}")]
     QuickApiRefused(String),
+
+    #[error("invalid quick tunnel: {0}")]
+    InvalidQuickTunnel(&'static str),
 
     #[error("edge discovery returned no addresses")]
     NoEdgeAddresses,
