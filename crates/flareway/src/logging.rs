@@ -61,6 +61,7 @@ fn subscriber(
 
 fn appender(directory: &std::path::Path, command: &str, retain: usize) -> anyhow::Result<RollingFileAppender> {
     anyhow::ensure!(retain > 0, "log retention must be at least one file");
+    std::fs::create_dir_all(directory).context("creating the log directory")?;
     RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix(format!("{command}.log"))

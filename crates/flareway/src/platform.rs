@@ -34,3 +34,95 @@ pub fn create_private_directory(path: &std::path::Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+pub fn ssh_config_path() -> anyhow::Result<PathBuf> {
+    Ok(dirs::home_dir().context("cannot locate the user's home directory; use --config")?.join(".ssh").join("config"))
+}
+
+pub fn ssh_path_text(path: &std::path::Path) -> anyhow::Result<String> {
+    #[cfg(windows)]
+    let path = {
+        use std::path::{Component, Prefix};
+        let mut components = path.components();
+        let first = components.next().context("SSH path is empty")?;
+        let mut normalized = match first {
+            Component::Prefix(prefix) => match prefix.kind() {
+                // Why: canonicalize returns verbatim paths; OpenSSH Include uses normal filesystem paths.
+                Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:", char::from(drive))),
+                Prefix::VerbatimUNC(server, share) => PathBuf::from("\\\\").join(server).join(share),
+                Prefix::Verbatim(_) | Prefix::DeviceNS(_) => anyhow::bail!("OpenSSH does not support device paths"),
+                _ => PathBuf::from(first.as_os_str()),
+            },
+            _ => PathBuf::from(first.as_os_str()),
+        };
+        normalized.extend(components);
+        normalized
+    };
+    path.to_str().map(str::to_owned).context("SSH paths must be UTF-8")
+}
+
+pub fn command_syntax() -> crate::ssh_config::CommandSyntax {
+    #[cfg(windows)]
+    {
+        crate::ssh_config::CommandSyntax::Windows
+    }
+    #[cfg(not(windows))]
+    {
+        crate::ssh_config::CommandSyntax::Posix
+    }
+}
+
+/// Permission adapter for newly created SSH config files, before they contain configuration data.
+pub struct PrivateFiles {
+    #[cfg(windows)]
+    sid: String,
+}
+
+impl PrivateFiles {
+    pub fn resolve() -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("whoami.exe").args(["/user", "/fo", "csv", "/nh"]).output()?;
+            anyhow::ensure!(output.status.success(), "whoami failed: {}", String::from_utf8_lossy(&output.stderr));
+            let mut reader = csv::ReaderBuilder::new().has_headers(false).from_reader(output.stdout.as_slice());
+            let rows = reader.byte_records().collect::<Result<Vec<_>, _>>()?;
+            anyhow::ensure!(rows.len() == 1 && rows[0].len() == 2, "whoami returned an unexpected user record");
+            let sid = std::str::from_utf8(&rows[0][1])?.to_owned();
+            anyhow::ensure!(
+                sid.starts_with("S-1-") && sid.bytes().all(|b| b.is_ascii_digit() || b == b'S' || b == b'-'),
+                "whoami returned an invalid SID"
+            );
+            Ok(Self { sid })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    pub fn protect(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        {
+            // Why: new tempfile ACLs only inherit grants; remove inheritance and grant the owner and trusted system accounts.
+            let output = std::process::Command::new("icacls.exe")
+                .arg(path)
+                .arg("/inheritance:r")
+                .arg("/grant:r")
+                .arg(format!("*{}:F", self.sid))
+                .args(["*S-1-5-18:F", "*S-1-5-32-544:F"])
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "setting private file permissions failed: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+}

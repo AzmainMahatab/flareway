@@ -18,6 +18,12 @@
   to the HTTP origin.
 - **SSH client:** `flareway proxy <host>` is an SSH `ProxyCommand` that bridges stdin/stdout to the carrier
   WebSocket. It flushes every message, answers pings and closes, and pings every 54 s so idle sessions stay open.
+- **SSH aliases:** `flareway ssh add ALIAS TARGET` upserts a profile in a separate managed Include file;
+  `ssh remove ALIAS` removes it. Optional user, identity, config and proxy executable paths are supported.
+  Original config text is preserved, concurrent edits are locked, and new files have private permissions.
+- **Cleanup:** `flareway cleanup --name NAME` deletes only an exactly named, flareway-tagged Worker and then
+  removes its saved credentials. Active local connectors and references from other Workers prevent deletion.
+- **Token files:** `serve` and `cleanup` accept `--api-token-file` as an alternative to argv/environment tokens.
 - **HTTP reverse proxy:**
   - streaming bodies both ways, and trailers;
   - WebSocket upgrades passed through to the origin;
@@ -34,6 +40,5 @@
 ## Planned
 
 See [docs/ROADMAP.md](docs/ROADMAP.md):
-- SSH config management;
 - email-OTP protection;
 - the QUIC transport.

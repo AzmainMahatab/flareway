@@ -1,3 +1,5 @@
+mod account;
+mod cleanup_cmd;
 mod expose;
 mod logging;
 mod origin;
@@ -7,7 +9,10 @@ mod quick_cmd;
 mod ready;
 mod serve_cmd;
 mod session;
+mod ssh_cmd;
+mod ssh_config;
 mod state;
+mod target;
 
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
@@ -30,6 +35,10 @@ enum Command {
     Quick(quick_cmd::QuickArgs),
     /// Carry stdin/stdout over HTTPS to a flareway SSH endpoint (use as an SSH `ProxyCommand`).
     Proxy(proxy_cmd::ProxyArgs),
+    /// Add or remove SSH aliases backed by a flareway carrier.
+    Ssh(ssh_cmd::SshArgs),
+    /// Delete an exactly named flareway-owned Worker and its saved tunnel state.
+    Cleanup(cleanup_cmd::CleanupArgs),
 }
 
 #[tokio::main]
@@ -40,6 +49,8 @@ async fn main() -> anyhow::Result<ExitCode> {
         Command::Serve(_) => ("serve", "info"),
         Command::Quick(_) => ("quick", "info"),
         Command::Proxy(_) => ("proxy", "warn"),
+        Command::Ssh(_) => ("ssh", "info"),
+        Command::Cleanup(_) => ("cleanup", "info"),
     };
     // Why: initialization failures are raised before a logger exists, so the runtime reports them to stderr.
     logging::init(&cli.logging, command, default_filter)?;
@@ -47,6 +58,8 @@ async fn main() -> anyhow::Result<ExitCode> {
         Command::Serve(args) => serve_cmd::run(args).await,
         Command::Quick(args) => quick_cmd::run(args).await,
         Command::Proxy(args) => proxy_cmd::run(args).await,
+        Command::Ssh(args) => ssh_cmd::run(args),
+        Command::Cleanup(args) => cleanup_cmd::run(args).await,
     };
     if let Err(err) = result {
         tracing::error!("{err:#}");

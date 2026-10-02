@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import logging
 import os
+import shutil
 import tempfile
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -134,11 +135,79 @@ async def verify_protocols(url: str, phase: str, binary: Path, logs: Path) -> No
                 if received != TRANSFER_BYTES:
                     raise RuntimeError("SFTP roundtrip changed file content")
                 await sftp.remove(path)
+        await verify_ssh_config(url, binary, logs)
         LOGGER.info(
-            "%s: HTTP, readiness, SSH command and %d-byte SFTP roundtrip passed",
+            "%s: HTTP, readiness, SSH command, managed OpenSSH alias and %d-byte SFTP roundtrip passed",
             phase,
             len(TRANSFER_BYTES),
         )
+
+
+async def checked_command(*args: str | Path, env: dict[str, str]) -> str:
+    process = await asyncio.create_subprocess_exec(
+        *args, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    try:
+        stdout, stderr = await process.communicate()
+        if process.returncode != 0:
+            raise RuntimeError(
+                f"{args[0]} failed ({process.returncode}): {stderr.decode()}"
+            )
+        return stdout.decode()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+async def verify_ssh_config(url: str, binary: Path, logs: Path) -> None:
+    env = dict(os.environ, FLAREWAY_LOG_DIR=str(logs))
+    with tempfile.TemporaryDirectory(prefix="flareway-live-client-") as directory:
+        root = Path(directory)
+        config = root / "config with spaces"
+        original = b"# isolated personal config\r\nHost personal\r\n  HostName personal.example\r\n"
+        config.write_bytes(original)
+        program = root / f"proxy with spaces %{binary.suffix}"
+        shutil.copy2(binary, program)
+        for _ in range(2):
+            await checked_command(
+                binary,
+                "ssh",
+                "add",
+                "live-box",
+                url,
+                "--config",
+                config,
+                "--user",
+                "live-test",
+                "--program",
+                program,
+                env=env,
+            )
+        output = await checked_command(
+            "ssh",
+            "-F",
+            config,
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            f"UserKnownHostsFile={root / 'known_hosts'}",
+            "live-box",
+            "flareway-live-ssh",
+            env=env,
+        )
+        if output != "flareway-ssh-ok cmd='flareway-live-ssh'\n":
+            raise RuntimeError(
+                f"Managed OpenSSH alias returned unexpected data: {output!r}"
+            )
+        for _ in range(2):
+            await checked_command(
+                binary, "ssh", "remove", "live-box", "--config", config, env=env
+            )
+        if config.read_bytes() != original:
+            raise RuntimeError("Removing the managed alias changed personal SSH config")
 
 
 async def run(token_file: Path, logs: Path) -> int:
@@ -157,6 +226,7 @@ async def run(token_file: Path, logs: Path) -> int:
         CLOUDFLARE_ACCOUNT_ID=account,
         CLOUDFLARE_API_TOKEN=token,
         FLAREWAY_LOG_DIR=str(logs),
+        FLAREWAY_LIVE_BINARY=str(binary),
     )
     with tempfile.TemporaryDirectory(prefix="flareway-live-origins-") as directory:
         key = asyncssh.generate_private_key("ssh-ed25519")

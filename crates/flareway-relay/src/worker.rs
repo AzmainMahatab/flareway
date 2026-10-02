@@ -83,6 +83,20 @@ struct AccountSubdomain {
     subdomain: String,
 }
 
+#[derive(Deserialize)]
+struct Script {
+    id: String,
+    tags: Option<Vec<String>>,
+}
+
+fn verify_owner(scripts: &[Script], name: &WorkerName) -> Result<bool, ApiError> {
+    let Some(script) = scripts.iter().find(|script| script.id == name.as_str()) else { return Ok(false) };
+    if !script.tags.as_ref().is_some_and(|tags| tags.iter().any(|tag| tag == WORKER_TAG)) {
+        return Err(ApiError::UnmanagedWorker(name.to_string()));
+    }
+    Ok(true)
+}
+
 #[derive(Debug, Clone)]
 pub struct Relay {
     api: CloudflareApi,
@@ -127,9 +141,15 @@ impl Relay {
         self.api.send_unit("enable the workers.dev route", enable).await
     }
 
+    /// Deletes only an exactly named, flareway-tagged Worker. An absent Worker is already cleaned up.
+    /// References from other Workers remain protected by Cloudflare's non-forced deletion contract.
     pub async fn delete(&self, name: &WorkerName) -> Result<(), ApiError> {
-        let request =
-            self.api.account_request(Method::DELETE, &format!("workers/scripts/{name}")).query(&[("force", "true")]);
+        let list = self.api.account_request(Method::GET, "workers/scripts");
+        let scripts: Vec<Script> = self.api.send("check relay ownership", list).await?;
+        if !verify_owner(&scripts, name)? {
+            return Ok(());
+        }
+        let request = self.api.account_request(Method::DELETE, &format!("workers/scripts/{name}"));
         self.api.send_unit("delete the relay Worker", request).await
     }
 }
@@ -143,6 +163,20 @@ pub fn relay_url(name: &WorkerName, account_subdomain: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_requires_an_exact_name_and_ownership_tag() {
+        let name = "box".parse().expect("name");
+        assert!(!verify_owner(&[], &name).expect("absent"));
+        let other = Script { id: "box-other".into(), tags: Some(vec![WORKER_TAG.into()]) };
+        assert!(!verify_owner(&[other], &name).expect("different name"));
+        for tags in [None, Some(vec![]), Some(vec!["flareway-other".into()])] {
+            let script = Script { id: "box".into(), tags };
+            assert!(matches!(verify_owner(&[script], &name), Err(ApiError::UnmanagedWorker(_))));
+        }
+        let owned = Script { id: "box".into(), tags: Some(vec![WORKER_TAG.into()]) };
+        assert!(verify_owner(&[owned], &name).expect("owned"));
+    }
 
     #[test]
     fn validates_worker_names() {

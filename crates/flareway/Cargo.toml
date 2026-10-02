@@ -29,5 +29,8 @@ tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = "1.26.1"
 
+[target.'cfg(windows)'.dependencies]
+csv = "1.4.0"
+
 [dev-dependencies]
 tokio = { version = "1.53.1", features = ["test-util", "process", "net"] }

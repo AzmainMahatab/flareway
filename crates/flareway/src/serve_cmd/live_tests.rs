@@ -1,16 +1,20 @@
 //! Opt-in account tests, driven by `tools/live_relay.py` with real local HTTP and SSH services.
 
+use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use clap::Parser;
-use flareway_relay::api::API_BASE;
+use flareway_relay::api::{API_BASE, Credentials};
+use flareway_relay::worker::WORKER_TAG;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::time::{sleep, timeout};
+use uuid::Uuid;
 
 use super::*;
+use crate::account::parse_account;
 
 // Why: includes the production 120 s readiness deadline plus API setup and registration time.
 const STARTUP_DEADLINE: Duration = Duration::from_secs(180);
@@ -76,6 +80,26 @@ struct Inspector {
 }
 
 impl Inspector {
+    async fn set_tags(&self, name: &WorkerName, tags: &[&str]) -> anyhow::Result<()> {
+        let response = self
+            .http
+            .patch(format!(
+                "{API_BASE}/accounts/{}/workers/scripts/{name}/script-settings",
+                self.credentials.account_id
+            ))
+            .bearer_auth(&self.credentials.api_token)
+            .json(&serde_json::json!({"tags": tags}))
+            .send()
+            .await?;
+        let status = response.status();
+        let envelope: Envelope<serde::de::IgnoredAny> = response.json().await?;
+        ensure!(
+            status.is_success() && envelope.success,
+            "changing test Worker tags failed: {status}, {:?}",
+            envelope.errors
+        );
+        Ok(())
+    }
     async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
         let response = self
             .http
@@ -131,10 +155,16 @@ async fn live_relay_reuses_state_and_recovers() -> anyhow::Result<()> {
     ensure!(!inspector.exists(&name).await?, "generated test Worker already exists");
     info!(worker = %name, %url, "starting disposable relay recovery test");
 
-    let result = exercise(root.path(), account, &name, &url, &http, &relay, &inspector).await;
+    let result = async {
+        exercise(root.path(), account, &name, &url, &http, &relay, &inspector).await?;
+        verify_cleanup(root.path(), account, &name, &inspector).await
+    }
+    .await;
     // Why: capture test failures before cleanup; only the exact newly generated Worker can be deleted.
     let cleanup = async {
         if inspector.exists(&name).await? {
+            // Why: a failed ownership-refusal check may leave this exact disposable fixture temporarily untagged.
+            inspector.set_tags(&name, &[WORKER_TAG]).await?;
             relay.delete(&name).await?;
         }
         ensure!(!inspector.exists(&name).await?, "test Worker remains after deletion");
@@ -147,6 +177,48 @@ async fn live_relay_reuses_state_and_recovers() -> anyhow::Result<()> {
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Err(test), Err(cleanup)) => anyhow::bail!("live test failed: {test:#}; cleanup also failed: {cleanup:#}"),
     }
+}
+
+async fn cleanup_process(
+    root: &Path,
+    name: &WorkerName,
+    token_file: Option<&Path>,
+) -> anyhow::Result<std::process::Output> {
+    let mut command =
+        tokio::process::Command::new(std::env::var_os("FLAREWAY_LIVE_BINARY").context("live binary path missing")?);
+    command.kill_on_drop(true).env("FLAREWAY_STATE_DIR", root).args(["cleanup", "--name", name.as_str()]);
+    if let Some(path) = token_file {
+        command.env_remove("CLOUDFLARE_API_TOKEN").arg("--api-token-file").arg(path);
+    }
+    timeout(REQUEST_DEADLINE, command.output()).await.context("cleanup CLI deadline")?.context("cleanup CLI process")
+}
+
+async fn verify_cleanup(root: &Path, account: Uuid, name: &WorkerName, inspector: &Inspector) -> anyhow::Result<()> {
+    let mut token_file = tempfile::NamedTempFile::new()?;
+    crate::platform::PrivateFiles::resolve()?.protect(token_file.path())?;
+    token_file.write_all(inspector.credentials.api_token.as_bytes())?;
+    token_file.as_file().sync_all()?;
+    inspector.set_tags(name, &[]).await?;
+    let refused = cleanup_process(root, name, Some(token_file.path())).await?;
+    ensure!(
+        !refused.status.success() && String::from_utf8(refused.stderr)?.contains("not tagged as owned by flareway"),
+        "cleanup did not refuse the untagged test Worker"
+    );
+    ensure!(inspector.exists(name).await?, "ownership refusal removed the Worker");
+    {
+        let store = StateStore::open(root, account, name)?;
+        ensure!(store.load()?.is_some(), "ownership refusal removed tunnel state");
+    }
+    inspector.set_tags(name, &[WORKER_TAG]).await?;
+    for _ in 0..2 {
+        let output = cleanup_process(root, name, Some(token_file.path())).await?;
+        ensure!(output.status.success(), "cleanup failed: {}", String::from_utf8(output.stderr)?);
+    }
+    ensure!(!inspector.exists(name).await?, "cleanup left the Worker deployed");
+    let store = StateStore::open(root, account, name)?;
+    ensure!(store.load()?.is_none(), "cleanup left saved credentials");
+    info!(worker = %name, "cleanup CLI verified ownership refusal, token-file authentication, deletion and repeated deletion");
+    Ok(())
 }
 
 async fn exercise(
@@ -217,7 +289,19 @@ async fn run_lifetime(
     let _cancel_on_exit = shutdown.clone().drop_guard();
     let running = supervise(&runtime, shutdown.clone());
     tokio::pin!(running);
-    let checks = timeout(STARTUP_DEADLINE, check_services(&runtime, phase, previous_hostname));
+    let checks = timeout(STARTUP_DEADLINE, async {
+        check_services(&runtime, phase, previous_hostname).await?;
+        if phase == "initial" {
+            let output = cleanup_process(root, name, None).await?;
+            ensure!(
+                !output.status.success() && String::from_utf8(output.stderr)?.contains("locking the tunnel state"),
+                "cleanup did not refuse the live connector"
+            );
+            ensure!(runtime.store.load()?.is_some(), "active cleanup removed state");
+            info!("cleanup refused the active connector");
+        }
+        anyhow::Ok(())
+    });
     let outcome = tokio::select! {
         biased;
         result = &mut running => {

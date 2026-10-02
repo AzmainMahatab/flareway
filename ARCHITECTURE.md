@@ -17,7 +17,7 @@
 | `flareway-proto` | Code generated from `proto/*.capnp` (the `cloudflared` tunnel RPC and Cap'n Proto `rpc.capnp`). Committed; regenerate with `scripts/gen-proto.sh`. |
 | `flareway-edge` | The connector library. It has no CLI, config files or global state, so it runs the same in a daemon, a test or another program. |
 | `flareway-relay` | The Cloudflare v4 REST client, scoped to one account, and the relay Worker (`relay.js`, embedded with `include_str!`): subdomain lookup, upload with the `TARGET` binding and the `flareway` tag, `workers.dev` enablement, delete. |
-| `flareway` | The binary: `serve`, `quick` and `proxy` commands. `expose` holds origins and reserved routes. `serve_cmd` composes the recovery policy, state and relay deployment. `session` owns cancellation and a publish future per tunnel lifetime. `ready` holds the readiness probe; `state` holds atomic storage and OS locking; `platform` supplies paths and permissions; `logging` configures independent console and rotating file sinks. |
+| `flareway` | The binary: `serve`, `quick`, `proxy`, `ssh` and `cleanup`. `expose` holds origins and routes. `serve_cmd` composes recovery, storage and deployment; `session` owns cancellation. `ssh_config` renders profiles and owns their file transaction; `account` loads credentials; `target` parses carrier endpoints. `ready` probes readiness; `state` stores tunnel checkpoints and locks; `platform` supplies paths, command grammar and permissions; `logging` configures console/file sinks. |
 
 ## `flareway-edge` modules
 
@@ -82,3 +82,15 @@ restart after an interrupted deployment repeats an idempotent upload, while a re
 can skip it. A freshly provisioned tunnel refused before registration exits instead of repeatedly provisioning.
 
 See [ADR 007](docs/adr/007-credential-lifecycle.md) for the state and recovery boundaries.
+
+## Client configuration and cleanup
+
+SSH profile metadata and rendering are pure transformations over ordered data and an explicit command grammar.
+The filesystem adapter owns a persistent lock file, validates existing managed content, and atomically replaces
+protected files. It installs the managed Include target before its reference; removing the final profile removes
+the reference before the target. Retrying either interrupted sequence repairs it without changing original text.
+The platform adapter resolves paths, selects POSIX or Windows argument quoting and applies file permissions.
+
+Cleanup holds the same tunnel-state lock as `serve`. The relay API checks the exact remote script's ownership tag
+before a non-forced delete. Local credentials are removed only after remote success or confirmed absence, and the
+lock file remains. See [ADR 008](docs/adr/008-client-configuration-and-cleanup.md) for boundaries and limitations.

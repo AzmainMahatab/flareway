@@ -67,6 +67,15 @@ impl StateStore {
         file.persist(&self.path).context("replacing saved tunnel state")?;
         Ok(())
     }
+
+    pub fn remove(&self) -> anyhow::Result<()> {
+        // Why: the lock file must survive deletion so another process cannot lock a different inode for this name.
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).context("removing saved tunnel state"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -137,5 +146,19 @@ mod tests {
         assert!(!state.needs_deploy());
         state.quick.hostname = "second.trycloudflare.com".into();
         assert!(state.needs_deploy());
+    }
+
+    #[test]
+    fn removal_is_idempotent_and_keeps_ownership_locked() {
+        let directory = tempfile::tempdir().expect("directory");
+        let name = "test".parse().expect("name");
+        let store = StateStore::open(directory.path(), Uuid::nil(), &name).expect("store");
+        store.save(&state("test.trycloudflare.com")).expect("save");
+        store.remove().expect("remove");
+        store.remove().expect("repeat");
+        assert!(store.load().expect("load").is_none());
+        assert!(StateStore::open(directory.path(), Uuid::nil(), &name).is_err());
+        drop(store);
+        assert!(StateStore::open(directory.path(), Uuid::nil(), &name).is_ok());
     }
 }

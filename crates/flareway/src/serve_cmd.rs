@@ -1,13 +1,13 @@
 use anyhow::Context;
 use clap::Args;
 use flareway_edge::quick::{self, QuickTunnel};
-use flareway_relay::api::{CloudflareApi, Credentials};
+use flareway_relay::api::CloudflareApi;
 use flareway_relay::worker::{Relay, WorkerName, relay_url};
 use http::Uri;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
-use uuid::Uuid;
 
+use crate::account::AccountArgs;
 use crate::expose::ExposeArgs;
 use crate::ready::{Lookup, READY_DEADLINE, wait_until_ready};
 use crate::session::SessionError;
@@ -21,18 +21,8 @@ pub struct ServeArgs {
     name: WorkerName,
     #[command(flatten)]
     expose: ExposeArgs,
-    /// Cloudflare account ID that owns the relay Worker (32 hexadecimal digits).
-    #[arg(long, env = "CLOUDFLARE_ACCOUNT_ID", hide_env_values = true, value_parser = parse_account)]
-    account_id: Uuid,
-    /// Account API token with the "Workers Scripts: Edit" permission.
-    #[arg(long, env = "CLOUDFLARE_API_TOKEN", hide_env_values = true)]
-    api_token: String,
-}
-
-fn parse_account(input: &str) -> anyhow::Result<Uuid> {
-    // Why: Cloudflare account IDs are UUID-sized hex strings, without UUID separators.
-    anyhow::ensure!(input.len() == uuid::fmt::Simple::LENGTH, "account ID must contain 32 hexadecimal digits");
-    Uuid::parse_str(input).context("account ID must contain 32 hexadecimal digits")
+    #[command(flatten)]
+    account: AccountArgs,
 }
 
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
@@ -40,12 +30,9 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 }
 
 async fn run_command(args: ServeArgs, shutdown: CancellationToken) -> anyhow::Result<()> {
-    let store = StateStore::open(&platform::state_root()?, args.account_id, &args.name)?;
+    let store = StateStore::open(&platform::state_root()?, args.account.account_id, &args.name)?;
     let http = http_client()?;
-    let api = CloudflareApi::new(
-        http.clone(),
-        Credentials { account_id: args.account_id.simple().to_string(), api_token: args.api_token },
-    );
+    let api = CloudflareApi::new(http.clone(), args.account.load()?);
     let relay = Relay::new(api);
     let Some(subdomain) = session::unless_cancelled(&shutdown, async {
         relay.account_subdomain().await.context("checking the Cloudflare account")
@@ -171,10 +158,12 @@ mod live_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account::parse_account;
     use flareway_edge::EdgeError;
     use flareway_edge::credentials::TunnelCredentials;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+    use uuid::Uuid;
 
     enum Outcome {
         Stop,

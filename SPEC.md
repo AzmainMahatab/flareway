@@ -17,8 +17,9 @@ account, and only for the fixed URL. Quick tunnels need no account at all.
 `flareway serve --name NAME [--http ADDR] [--ssh ADDR]` needs at least one of `--http` and `--ssh`.
 
 - **`NAME`** is 1–63 characters: lowercase letters, digits and inner hyphens.
-- **Credentials:** `--account-id` and `--api-token`, or the `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`
-  environment variables. The token needs Workers Scripts: Edit.
+- **Credentials:** `--account-id` / `CLOUDFLARE_ACCOUNT_ID`, plus exactly one of `--api-token` /
+  `CLOUDFLARE_API_TOKEN` or `--api-token-file PATH`. The file contains only a nonempty ASCII token without
+  whitespace, optionally followed by CR/LF. The token needs Workers Scripts: Edit.
 - **Steps:**
   1. Read the account's `workers.dev` subdomain. This fails fast on a bad token.
   2. Load saved quick-tunnel credentials for this account and `NAME`, or provision and save a tunnel when no state
@@ -87,6 +88,37 @@ account, and only for the fixed URL. Quick tunnels need no account at all.
   - 0 once the session ends cleanly, whichever side closes first.
   - Non-zero if the connection fails, is reset, or hits a protocol error.
 - **Logging:** the console defaults to `warn`; see the common logging configuration below.
+
+### SSH profile commands
+
+`flareway ssh add ALIAS TARGET [--user USER] [--identity-file PATH] [--config PATH] [--program PATH]` upserts an
+alias; `flareway ssh remove ALIAS [--config PATH]` removes it. `TARGET` follows the proxy command's contract.
+Aliases start with a lowercase letter or digit and contain lowercase letters, digits, dots, hyphens or underscores.
+Executable and identity paths are resolved to existing absolute paths. The executable defaults to the current binary.
+
+The default config is `~/.ssh/config`. `<config>.flareway` contains deterministic profiles and their JSON metadata
+in a comment; `<config>.flareway.lock` carries an OS lock. The original config is kept byte for byte after a
+two-line owned Include prefix. Specific managed hosts take precedence over original defaults; the Include restores
+the global Host scope before the original text. Removing the last profile removes the prefix and managed file.
+Repeated add/remove succeeds, and an interrupted two-file update can be repeated safely. Lock files remain to
+prevent different processes acquiring different lock inodes. External editors do not participate in this lock.
+
+Control characters, Host patterns, malformed metadata, modified managed content, moved/duplicated Include markers,
+symlink files and nonregular files fail explicitly. Include paths reject glob/percent characters and `${...}`;
+identity paths reject `${...}`. Proxy arguments use the platform's command grammar and literal percents are
+escaped for OpenSSH. Config/Include files are atomically replaced from synced, protected temporary files. Unix
+files use `0600`; Windows ACL inheritance is removed, with full access for the current user, SYSTEM and
+Administrators. Newly created Unix config directories use `0700`; existing parent directory permissions are preserved.
+
+### Relay cleanup
+
+`flareway cleanup --name NAME` uses the same account/token options as `serve`. It acquires the same account/name
+state lock, lists Worker scripts, and checks the exact script's `flareway` tag. Missing Worker is a successful
+cleanup; missing/different tags are a refusal. Deletion omits `force`, preserving Cloudflare's dependency checks.
+Only after successful remote deletion (or confirmed absence) is the local JSON removed. Unlink failure is reported
+and retryable; `.lock` remains. API refusal leaves saved credentials intact. There is no bulk cleanup command.
+Ownership must remain under flareway's control between inspection and deletion; external account mutations are
+not serialized by the local lock. Cleanup does not remove SSH aliases or unrelated account resources.
 
 ## Local state and logging configuration
 

@@ -25,6 +25,9 @@ flareway serve --name mybox --http 8080 --ssh 22
 - The URL is printed once it reliably reaches the connector.
 - While the connector is stopped, the URL shows a "Tunnel offline" page.
 
+Instead of the token environment variable, `--api-token-file PATH` reads a file containing only the token and an
+optional final newline. Use exactly one token source; the dashboard-format file used by the live test is separate.
+
 ## Temporary URL (no account)
 
 ```sh
@@ -44,6 +47,33 @@ ssh -o ProxyCommand="flareway proxy %h" user@mybox.<your-subdomain>.workers.dev
 This works the same way for `scp`, `sftp`, and `git` over SSH.
 - A bare hostname implies the `/.flareway/ssh` path.
 - SSH keys authenticate as usual; the tunnel carries the encrypted SSH stream unchanged.
+
+To save an alias in your SSH config:
+
+```sh
+flareway ssh add mybox mybox.<your-subdomain>.workers.dev --user user --identity-file ~/.ssh/id_ed25519
+ssh mybox
+sftp mybox
+flareway ssh remove mybox
+```
+
+`ssh add` also accepts a full HTTPS carrier URL. It upserts the alias in a managed file next to your config and
+prepends an Include directive. `--config PATH` selects an isolated config; `--program PATH` selects the proxy
+executable, otherwise its current absolute path is saved. Removing the last alias restores the original config.
+Existing unmanaged text is preserved. Edited managed files and symlink config files are refused. Unix files use
+`0600`; Windows files grant access to the current user, SYSTEM and Administrators. Config paths cannot contain
+glob characters, percent characters or `${...}` expansions; executable and identity paths can contain spaces and
+literal percent signs. The ordinary test suite requires an installed OpenSSH client for its configuration checks.
+
+After stopping a connector, remove its relay and saved tunnel credentials:
+
+```sh
+flareway cleanup --name mybox
+```
+
+Cleanup uses the same account/token options as `serve`. It requires the exact Worker name and its `flareway` tag,
+refuses while a local connector holds the state lock, and lets Cloudflare refuse deletion when other Workers
+reference it. Repeated cleanup succeeds. SSH aliases are managed separately on the client machine.
 
 Set the `FLAREWAY_LOG` environment variable to choose the log verbosity. It takes `tracing` directives, for example
 `flareway_edge=debug`. Logs also go to daily rotating files with an independent `FLAREWAY_FILE_LOG` filter
@@ -94,6 +124,9 @@ An account-level recovery test starts isolated HTTP and SSH servers, creates one
 `flareway-test-` Worker, checks saved-credential reuse without another deployment, injects an unused tunnel UUID
 to obtain a real permanent edge refusal, and checks replacement at the same fixed URL. Each session verifies
 HTTP, an SSH command and a byte-identical 64 KiB SFTP roundtrip through the actual `flareway proxy` binary.
+It also invokes OpenSSH through a generated alias using a proxy executable with spaces and a percent sign in
+its path, then verifies alias removal restores the original config. Cleanup checks cover an active state lock,
+an intentionally untagged disposable Worker, token-file authentication, deletion and repeated deletion.
 
 ```sh
 uv run tools/live_relay.py --token-file ./scratch/token.txt
