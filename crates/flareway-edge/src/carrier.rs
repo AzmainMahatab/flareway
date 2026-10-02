@@ -231,7 +231,7 @@ mod tests {
         client_app_write.shutdown().await.expect("client closes");
         let mut rest = Vec::new();
         server_app_read.read_to_end(&mut rest).await.expect("server sees EOF");
-        assert!(rest.is_empty());
+        assert_eq!(rest, b"");
         server_app_write.shutdown().await.expect("server closes");
 
         client.await.expect("client task").expect("client pipe ends cleanly");
