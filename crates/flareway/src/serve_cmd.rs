@@ -139,7 +139,7 @@ impl Runtime {
         .await?;
         let relay_host = self.public_url.host().context("relay URL has no hostname")?;
         wait_until_ready(relay_host, &Lookup::System, READY_DEADLINE).await?;
-        for line in self.expose.announcement(&self.public_url.to_string()) {
+        for line in self.expose.announcement(&self.public_url)? {
             // Why: URL and SSH announcements are the command's data output, separate from diagnostics.
             println!("{line}");
         }
@@ -164,6 +164,9 @@ where
     state.deployed_hostname = Some(state.quick.hostname.clone());
     save(state)
 }
+
+#[cfg(test)]
+mod live_tests;
 
 #[cfg(test)]
 mod tests {

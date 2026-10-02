@@ -1,0 +1,270 @@
+//! Opt-in account tests, driven by `tools/live_relay.py` with real local HTTP and SSH services.
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, ensure};
+use clap::Parser;
+use flareway_relay::api::API_BASE;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use tokio::time::{sleep, timeout};
+
+use super::*;
+
+// Why: includes the production 120 s readiness deadline plus API setup and registration time.
+const STARTUP_DEADLINE: Duration = Duration::from_secs(180);
+// Why: the edge drains for up to 30 s; allow another 15 s for closure and scheduling.
+const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(45);
+// Why: matches the production readiness polling cadence.
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+// Why: the local controller checks SSH and SFTP with a 60 s protocol deadline.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(65);
+const HTTP_MARKER: &str = "flareway-recovery-http";
+
+#[derive(Deserialize)]
+struct Envelope<T> {
+    success: bool,
+    result: Option<T>,
+    errors: Vec<ApiMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiMessage {
+    code: i64,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct Script {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct Deployments {
+    deployments: Vec<Deployment>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct Deployment {
+    id: String,
+    versions: Vec<Version>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct Version {
+    version_id: String,
+}
+
+#[derive(Deserialize)]
+struct Settings {
+    bindings: Vec<Binding>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum Binding {
+    #[serde(rename = "plain_text")]
+    PlainText { name: String, text: String },
+    #[serde(other)]
+    Other,
+}
+
+struct Inspector {
+    http: reqwest::Client,
+    credentials: Credentials,
+}
+
+impl Inspector {
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
+        let response = self
+            .http
+            .get(format!("{API_BASE}/accounts/{}/{path}", self.credentials.account_id))
+            .bearer_auth(&self.credentials.api_token)
+            .send()
+            .await?;
+        let status = response.status();
+        let envelope: Envelope<T> = response.json().await.context("Cloudflare inspection response")?;
+        let errors =
+            envelope.errors.iter().map(|error| format!("{} ({})", error.message, error.code)).collect::<Vec<_>>();
+        ensure!(status.is_success() && envelope.success, "Cloudflare inspection failed: {status}, {errors:?}");
+        envelope.result.context("Cloudflare inspection omitted its result")
+    }
+
+    async fn exists(&self, name: &WorkerName) -> anyhow::Result<bool> {
+        let scripts: Vec<Script> = self.get("workers/scripts").await?;
+        Ok(scripts.iter().any(|script| script.id == name.as_str()))
+    }
+
+    async fn deployments(&self, name: &WorkerName) -> anyhow::Result<Deployments> {
+        self.get(&format!("workers/scripts/{name}/deployments")).await
+    }
+
+    async fn check_target(&self, name: &WorkerName, state: &ServeState) -> anyhow::Result<()> {
+        let settings: Settings = self.get(&format!("workers/scripts/{name}/settings")).await?;
+        let target = settings.bindings.iter().find_map(|binding| match binding {
+            Binding::PlainText { name, text } if name == "TARGET" => Some(text),
+            Binding::PlainText { .. } | Binding::Other => None,
+        });
+        ensure!(target == Some(&state.quick.url()), "Worker TARGET does not match persisted credentials");
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs account credentials; creates and deletes one flareway-test- Worker; run tools/live_relay.py"]
+async fn live_relay_reuses_state_and_recovers() -> anyhow::Result<()> {
+    let account = parse_account(&std::env::var("CLOUDFLARE_ACCOUNT_ID")?)?;
+    let token = std::env::var("CLOUDFLARE_API_TOKEN")?;
+    let name: WorkerName = format!("flareway-test-{}", Uuid::new_v4().simple()).parse()?;
+    let logs = std::env::var("FLAREWAY_LOG_DIR")?;
+    let cli =
+        crate::Cli::try_parse_from(["flareway", "--log-dir", &logs, "serve", "--name", name.as_str(), "--http", "1"])?;
+    crate::logging::init(&cli.logging, "live-relay", "info")?;
+    let http = reqwest::Client::builder().timeout(REQUEST_DEADLINE).build()?;
+    let credentials = Credentials { account_id: account.simple().to_string(), api_token: token };
+    let relay = Relay::new(CloudflareApi::new(http.clone(), credentials.clone()));
+    let inspector = Inspector { http: http.clone(), credentials };
+    let subdomain = relay.account_subdomain().await?;
+    let url: Uri = relay_url(&name, &subdomain).parse()?;
+    let root = tempfile::tempdir()?;
+    ensure!(!inspector.exists(&name).await?, "generated test Worker already exists");
+    info!(worker = %name, %url, "starting disposable relay recovery test");
+
+    let result = exercise(root.path(), account, &name, &url, &http, &relay, &inspector).await;
+    // Why: capture test failures before cleanup; only the exact newly generated Worker can be deleted.
+    let cleanup = async {
+        if inspector.exists(&name).await? {
+            relay.delete(&name).await?;
+        }
+        ensure!(!inspector.exists(&name).await?, "test Worker remains after deletion");
+        info!(worker = %name, "test Worker deletion verified");
+        anyhow::Ok(())
+    }
+    .await;
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(test), Err(cleanup)) => anyhow::bail!("live test failed: {test:#}; cleanup also failed: {cleanup:#}"),
+    }
+}
+
+async fn exercise(
+    root: &Path,
+    account: Uuid,
+    name: &WorkerName,
+    url: &Uri,
+    http: &reqwest::Client,
+    relay: &Relay,
+    inspector: &Inspector,
+) -> anyhow::Result<()> {
+    let initial = run_lifetime(root, account, name, url, http, relay, "initial", None).await?;
+    inspector.check_target(name, &initial).await?;
+    let before = inspector.deployments(name).await?;
+    ensure!(before.deployments.len() == 1, "initial start should create exactly one deployment");
+
+    let reused = run_lifetime(root, account, name, url, http, relay, "reuse", None).await?;
+    ensure!(reused.quick.hostname == initial.quick.hostname, "restart changed the quick hostname");
+    ensure!(reused.quick.credentials.tunnel_id == initial.quick.credentials.tunnel_id, "restart changed tunnel ID");
+    let after = inspector.deployments(name).await?;
+    ensure!(after.deployments == before.deployments, "saved restart uploaded or deployed the Worker");
+    info!(hostname = %reused.quick.hostname, "saved restart reused credentials without a Worker deployment");
+
+    {
+        let store = StateStore::open(root, account, name)?;
+        let mut injected = store.load()?.context("saved state missing before refusal injection")?;
+        // Intention: obtain a real permanent edge refusal without waiting for a naturally expired quick tunnel.
+        injected.quick.credentials.tunnel_id = Uuid::new_v4();
+        store.save(&injected)?;
+    }
+    let recovered =
+        run_lifetime(root, account, name, url, http, relay, "recovery", Some(&initial.quick.hostname)).await?;
+    ensure!(recovered.quick.credentials.tunnel_id != initial.quick.credentials.tunnel_id, "recovery reused tunnel ID");
+    inspector.check_target(name, &recovered).await?;
+    let final_deployments = inspector.deployments(name).await?;
+    ensure!(final_deployments.deployments.len() == 2, "recovery should create exactly one replacement deployment");
+    ensure!(final_deployments.deployments[0] != before.deployments[0], "recovery did not change active deployment");
+    info!(hostname = %recovered.quick.hostname, %url, "refused credentials replaced and fixed URL re-pointed");
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the live fixture shares the exact same account, Worker, URL and services across lifetimes"
+)]
+async fn run_lifetime(
+    root: &Path,
+    account: Uuid,
+    name: &WorkerName,
+    url: &Uri,
+    http: &reqwest::Client,
+    relay: &Relay,
+    phase: &str,
+    previous_hostname: Option<&str>,
+) -> anyhow::Result<ServeState> {
+    let runtime = Runtime {
+        store: StateStore::open(root, account, name)?,
+        http: http.clone(),
+        relay: relay.clone(),
+        name: name.clone(),
+        expose: ExposeArgs {
+            http: Some(std::env::var("FLAREWAY_LIVE_HTTP")?.parse()?),
+            ssh: Some(std::env::var("FLAREWAY_LIVE_SSH")?.parse()?),
+        },
+        public_url: url.clone(),
+    };
+    let shutdown = CancellationToken::new();
+    let _cancel_on_exit = shutdown.clone().drop_guard();
+    let running = supervise(&runtime, shutdown.clone());
+    tokio::pin!(running);
+    let checks = timeout(STARTUP_DEADLINE, check_services(&runtime, phase, previous_hostname));
+    let outcome = tokio::select! {
+        biased;
+        result = &mut running => {
+            result?;
+            anyhow::bail!("connector stopped before {phase} checks finished");
+        }
+        result = checks => result.context("live service checks exceeded startup deadline").and_then(|outcome| outcome),
+    };
+    shutdown.cancel();
+    let stopped = timeout(SHUTDOWN_DEADLINE, running).await.context("connector exceeded shutdown deadline")?;
+    stopped?;
+    outcome?;
+    let state = runtime.store.load()?.context("no persisted state after a successful session")?;
+    info!(phase, "HTTP, SSH, SFTP and graceful session completion verified");
+    Ok(state)
+}
+
+async fn check_services(runtime: &Runtime, phase: &str, previous_hostname: Option<&str>) -> anyhow::Result<()> {
+    loop {
+        let checkpoint_ready = runtime
+            .store
+            .load()?
+            .is_some_and(|state| !state.needs_deploy() && previous_hostname != Some(state.quick.hostname.as_str()));
+        if checkpoint_ready {
+            let response = runtime.http.get(runtime.public_url.to_string()).send().await?;
+            let status = response.status();
+            let offline = response.headers().get("x-flareway-offline-reason").cloned();
+            let body = response.text().await?;
+            if status.is_success() && body == HTTP_MARKER {
+                break;
+            }
+            warn!(phase, %status, ?offline, "relay has not reached the HTTP origin yet");
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+    let host = runtime.public_url.host().context("relay URL has no hostname")?;
+    wait_until_ready(host, &Lookup::System, READY_DEADLINE).await?;
+    let controller = std::env::var("FLAREWAY_LIVE_CONTROLLER")?.parse::<reqwest::Url>()?;
+    ensure!(controller.scheme() == "http" && controller.host_str() == Some("127.0.0.1"), "controller must be local");
+    let response = runtime
+        .http
+        .post(controller)
+        .json(&serde_json::json!({ "url": runtime.public_url.to_string(), "phase": phase }))
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await?;
+    ensure!(status.is_success() && body == "ok", "{phase} protocol checks failed: {status}, {body}");
+    Ok(())
+}

@@ -218,4 +218,21 @@ mod tests {
         assert_eq!(cause, "Unauthorized: Tunnel not found");
         assert_eq!(retry_after, Some(Duration::from_secs(2)));
     }
+
+    #[test]
+    fn missing_tunnel_refusals_honor_the_edges_retry_decision() {
+        for should_retry in [true, false] {
+            let mut builder = Builder::new_default();
+            {
+                let root = builder.init_root::<connection_response::Builder<'_>>();
+                let mut error = root.init_result().init_error();
+                error.set_cause("Unauthorized: Tunnel not found");
+                error.set_should_retry(should_retry);
+            }
+            let error = parse_connection_response(builder.get_root_as_reader().expect("readable"))
+                .expect_err("registration refused");
+            // Why: live edges requested retries for 31 s before returning the same cause as a terminal refusal.
+            assert_eq!(error.is_retryable(), should_retry);
+        }
+    }
 }

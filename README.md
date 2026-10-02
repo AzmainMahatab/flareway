@@ -78,6 +78,7 @@ ordinary builds need no extra tools. `scripts/gen-proto.sh` regenerates them.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+bun test ./crates/flareway-relay/tests/relay.test.js
 ```
 
 An opt-in test provisions an account-free quick tunnel, waits for all four registrations, gracefully unregisters
@@ -88,6 +89,21 @@ cargo test -p flareway-edge --test live_edge -- --ignored --exact live_graceful_
 ```
 
 The live test uses Cloudflare's real edge. The ordinary test suite leaves it ignored.
+
+An account-level recovery test starts isolated HTTP and SSH servers, creates one uniquely named
+`flareway-test-` Worker, checks saved-credential reuse without another deployment, injects an unused tunnel UUID
+to obtain a real permanent edge refusal, and checks replacement at the same fixed URL. Each session verifies
+HTTP, an SSH command and a byte-identical 64 KiB SFTP roundtrip through the actual `flareway proxy` binary.
+
+```sh
+uv run tools/live_relay.py --token-file ./scratch/token.txt
+```
+
+The token file must contain `Account ID` and `Your API Token` labels, each followed by its value. Credentials
+are passed in the test process's environment. The test uses temporary state and origins, deletes its exact
+Worker after success or a reported test failure, and verifies deletion. Logs default to
+`scratch/resilience/live`; an abrupt process termination can leave the Worker named in those logs for manual
+cleanup. This test requires explicit account authorization and remains ignored by the ordinary suite.
 
 ## Predecessor
 

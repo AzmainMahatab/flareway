@@ -45,6 +45,8 @@ account, and only for the fixed URL. Quick tunnels need no account at all.
 
 **Relay Worker contract (`crates/flareway-relay/src/relay.js`):**
 - It forwards the method, path, query, headers and body to `TARGET` with `redirect: "manual"`.
+- Forwarding keeps `TARGET`'s origin even when the incoming path begins with `//`; path and query are assigned
+  separately rather than resolved as a relative URL.
 - **Headers it adds:** `x-forwarded-host`, `x-forwarded-proto: https`, and `x-flareway-client-ip`.
 - **101 responses** are returned untouched.
 - **Responses without `x-flareway-connector`** get the 502 offline page, with `x-flareway-offline-reason`.

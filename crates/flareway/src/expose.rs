@@ -1,9 +1,11 @@
 //! What a tunnel exposes, shared by `quick` and `serve`.
 
+use anyhow::Context;
 use clap::Args;
 use flareway_edge::ingress::{Ingress, PathPrefix};
 use flareway_edge::service::{HttpOrigin, Service, TcpOrigin};
-use http::StatusCode;
+use http::uri::Scheme;
+use http::{StatusCode, Uri};
 
 use crate::origin::OriginAddr;
 
@@ -37,20 +39,41 @@ impl ExposeArgs {
     }
 
     /// The lines to print once `base_url` serves this tunnel.
-    #[must_use]
-    pub fn announcement(&self, base_url: &str) -> Vec<String> {
+    pub fn announcement(&self, base_url: &Uri) -> anyhow::Result<Vec<String>> {
+        anyhow::ensure!(base_url.scheme() == Some(&Scheme::HTTPS), "public URL must use HTTPS");
+        let host = base_url.host().context("public URL has no hostname")?;
         let mut lines = Vec::new();
         if self.http.is_some() {
             lines.push(format!("HTTP: {base_url}"));
         }
         if self.ssh.is_some() {
-            let host = base_url.trim_start_matches("https://");
             lines.push(format!("SSH:  ssh -o ProxyCommand=\"flareway proxy %h\" <user>@{host}"));
         }
-        lines
+        Ok(lines)
     }
 }
 
 fn prefix(path: &'static str) -> PathPrefix {
     PathPrefix::new(path).expect("invariant: flareway's reserved paths are valid prefixes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_announcement_uses_the_hostname_without_the_url_path() {
+        let expose = ExposeArgs { http: None, ssh: Some("22".parse().expect("origin")) };
+        let url = "https://mybox.example.workers.dev/".parse().expect("URL");
+        let lines = expose.announcement(&url).expect("announcement");
+        assert_eq!(lines, ["SSH:  ssh -o ProxyCommand=\"flareway proxy %h\" <user>@mybox.example.workers.dev"]);
+    }
+
+    #[test]
+    fn announcements_require_an_absolute_https_url() {
+        let expose = ExposeArgs { http: Some("8080".parse().expect("origin")), ssh: None };
+        for input in ["/relative", "http://mybox.example.workers.dev/"] {
+            assert!(expose.announcement(&input.parse().expect("URI")).is_err());
+        }
+    }
 }

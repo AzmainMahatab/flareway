@@ -5,10 +5,15 @@ const OFFLINE_HTML = `<!doctype html><meta charset="utf-8"><title>Tunnel offline
 <h1>Tunnel offline</h1><p>The flareway connector behind this address is not running right now.</p></body>`;
 
 export default {
+  /**
+   * @param {Request} request
+   * @param {{TARGET: string}} env
+   * @returns {Promise<Response>}
+   */
   async fetch(request, env) {
     const inbound = new URL(request.url);
     const target = new URL(env.TARGET);
-    const upstream = new URL(inbound.pathname + inbound.search, target);
+    const upstream = upstreamUrl(inbound, target);
     const headers = new Headers(request.headers);
     headers.set("x-forwarded-host", inbound.host);
     headers.set("x-forwarded-proto", "https");
@@ -38,7 +43,27 @@ export default {
 
 const CONNECTOR_MARKER = "x-flareway-connector";
 
+/**
+ * @param {URL} inbound
+ * @param {URL} target
+ * @returns {URL}
+ */
+export function upstreamUrl(inbound, target) {
+  const upstream = new URL(target);
+  // Why: resolving a //-prefixed path as a relative URL would replace the configured tunnel's host.
+  upstream.pathname = inbound.pathname;
+  upstream.search = inbound.search;
+  return upstream;
+}
+
 // Redirects to the tunnel hostname are rewritten onto the fixed relay hostname.
+/**
+ * @param {string} location
+ * @param {URL} upstream
+ * @param {URL} target
+ * @param {URL} inbound
+ * @returns {string}
+ */
 function rehome(location, upstream, target, inbound) {
   const moved = new URL(location, upstream);
   if (moved.host !== target.host) return location;
@@ -47,6 +72,10 @@ function rehome(location, upstream, target, inbound) {
   return moved.toString();
 }
 
+/**
+ * @param {string} reason
+ * @returns {Response}
+ */
 function offline(reason) {
   return new Response(OFFLINE_HTML, {
     status: 502,
