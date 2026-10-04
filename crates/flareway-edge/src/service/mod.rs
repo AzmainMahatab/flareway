@@ -1,5 +1,6 @@
 //! Origin services: what an edge stream is proxied to.
 
+mod guarded_ingress;
 mod http_origin;
 mod tcp_origin;
 
@@ -9,8 +10,12 @@ use h2::server::SendResponse;
 use http::{Request, StatusCode};
 use tracing::debug;
 
+pub use guarded_ingress::{EmailOtp, GuardedIngress};
 pub use http_origin::HttpOrigin;
 pub use tcp_origin::TcpOrigin;
+
+pub const SSH_PATH: &str = "/.flareway/ssh";
+pub const READY_PATH: &str = "/.flareway/ready";
 
 use crate::headers::connector_response;
 
@@ -36,6 +41,8 @@ pub enum Service {
     TcpOverWebSocket(TcpOrigin),
     /// Answer every request with a fixed status.
     Status(StatusCode),
+    /// Enforce relay provenance and optional email authentication before dispatching to inner ingress.
+    Guarded(GuardedIngress),
 }
 
 impl Service {
@@ -44,6 +51,7 @@ impl Service {
             Self::Http(origin) => origin.serve(req).await,
             Self::TcpOverWebSocket(origin) => origin.serve(req).await,
             Self::Status(status) => respond_with_status(req.respond, *status),
+            Self::Guarded(ingress) => Box::pin(ingress.serve(req)).await,
         }
     }
 }

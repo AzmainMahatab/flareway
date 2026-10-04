@@ -15,7 +15,7 @@ use reqwest::StatusCode;
 use tokio::time::{Instant, sleep};
 use tracing::debug;
 
-use crate::expose::READY_PATH;
+use flareway_edge::service::READY_PATH;
 
 // Why: 4x the slowest quick-hostname routing delay seen live (30 s).
 pub const READY_DEADLINE: Duration = Duration::from_secs(120);

@@ -1,0 +1,27 @@
+[package]
+name = "flareway-auth"
+description = "Browser-bound authentication flow and Cloudflare quick-tunnel assertion validation"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+cookie = "0.18.2"
+email_address = "0.2.9"
+getrandom = { version = "0.4.3", features = ["std"] }
+http = "1.5.0"
+jsonwebtoken = { version = "11.1.0", default-features = false, features = ["rust_crypto"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.11.0"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+tokio = { version = "1.53.1", features = ["sync"] }
+
+[dev-dependencies]
+p256 = { version = "0.13.2", features = ["pkcs8", "pem"] }

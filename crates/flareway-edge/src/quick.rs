@@ -16,10 +16,21 @@ pub const QUICK_TUNNEL_API: &str = "https://api.trycloudflare.com/tunnel";
 // Why: error bodies are only echoed into diagnostics; a runaway HTML error page must not flood the log.
 const MAX_ERROR_BODY_CHARS: usize = 300;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    #[default]
+    Public,
+    Otp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuickTunnel {
     pub hostname: String,
     pub credentials: TunnelCredentials,
+    // Why: quick tunnels persisted before authentication was added were public.
+    #[serde(default)]
+    pub auth_mode: AuthMode,
 }
 
 impl QuickTunnel {
@@ -97,14 +108,30 @@ mod base64_secret {
 }
 
 /// Asks the quick tunnel API for a new tunnel.
-pub async fn provision(http: &reqwest::Client) -> Result<QuickTunnel, EdgeError> {
-    let response = http.post(QUICK_TUNNEL_API).header(reqwest::header::CONTENT_TYPE, "application/json").send().await?;
+pub async fn provision(http: &reqwest::Client, auth_mode: AuthMode) -> Result<QuickTunnel, EdgeError> {
+    let body = ProvisionOptions {
+        auth_mode: match auth_mode {
+            AuthMode::Public => None,
+            AuthMode::Otp => Some("otp"),
+        },
+    };
+    let response = http.post(QUICK_TUNNEL_API).json(&body).send().await?;
     let status = response.status();
     let body = response.text().await?;
-    parse_provision_response(status, &body)
+    parse_provision_response(status, &body, auth_mode)
 }
 
-fn parse_provision_response(status: reqwest::StatusCode, body: &str) -> Result<QuickTunnel, EdgeError> {
+#[derive(Serialize)]
+struct ProvisionOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_mode: Option<&'static str>,
+}
+
+fn parse_provision_response(
+    status: reqwest::StatusCode,
+    body: &str,
+    auth_mode: AuthMode,
+) -> Result<QuickTunnel, EdgeError> {
     let envelope: Envelope = serde_json::from_str(body).map_err(|_| {
         let excerpt: String = body.chars().take(MAX_ERROR_BODY_CHARS).collect();
         EdgeError::QuickApiRefused(format!("HTTP {status}, unexpected body: {excerpt}"))
@@ -112,6 +139,7 @@ fn parse_provision_response(status: reqwest::StatusCode, body: &str) -> Result<Q
     match envelope.result {
         Some(t) if envelope.success => {
             let tunnel = QuickTunnel {
+                auth_mode,
                 hostname: t.hostname,
                 credentials: TunnelCredentials { account_tag: t.account_tag, tunnel_id: t.id, secret: t.secret },
             };
@@ -135,13 +163,24 @@ fn describe_errors(status: reqwest::StatusCode, errors: &[ApiMessage]) -> String
 mod tests {
     use super::*;
 
+    #[test]
+    fn otp_mode_is_requested_explicitly_and_public_remains_the_default() {
+        assert_eq!(serde_json::to_value(ProvisionOptions { auth_mode: None }).expect("JSON"), serde_json::json!({}));
+        assert_eq!(
+            serde_json::to_value(ProvisionOptions { auth_mode: Some("otp") }).expect("JSON"),
+            serde_json::json!({"auth_mode":"otp"})
+        );
+        let tunnel = parse_provision_response(reqwest::StatusCode::OK, OK_BODY, AuthMode::Otp).expect("tunnel");
+        assert_eq!(tunnel.auth_mode, AuthMode::Otp);
+    }
+
     const OK_BODY: &str = r#"{"success":true,"result":{"id":"6b1f0c4e-2a57-4f0e-9d7c-3a3f5b1e8c11",
         "name":"qt-abc","hostname":"alpha-beta-gamma.trycloudflare.com","account_tag":"acct123",
         "secret":"c2VjcmV0LWJ5dGVz"},"errors":[],"messages":[]}"#;
 
     #[test]
     fn parses_a_successful_provisioning() {
-        let t = parse_provision_response(reqwest::StatusCode::OK, OK_BODY).expect("valid response");
+        let t = parse_provision_response(reqwest::StatusCode::OK, OK_BODY, AuthMode::Public).expect("valid response");
         assert_eq!(t.url(), "https://alpha-beta-gamma.trycloudflare.com");
         assert_eq!(t.credentials.account_tag, "acct123");
         assert_eq!(t.credentials.secret, b"secret-bytes");
@@ -151,19 +190,21 @@ mod tests {
     #[test]
     fn reports_api_errors() {
         let body = r#"{"success":false,"result":null,"errors":[{"code":1015,"message":"rate limited"}]}"#;
-        let err = parse_provision_response(reqwest::StatusCode::TOO_MANY_REQUESTS, body).expect_err("refused");
+        let err = parse_provision_response(reqwest::StatusCode::TOO_MANY_REQUESTS, body, AuthMode::Public)
+            .expect_err("refused");
         assert!(err.to_string().contains("rate limited (1015)"), "{err}");
     }
 
     #[test]
     fn reports_non_json_bodies() {
-        let err = parse_provision_response(reqwest::StatusCode::BAD_GATEWAY, "<html>oops</html>").expect_err("refused");
+        let err = parse_provision_response(reqwest::StatusCode::BAD_GATEWAY, "<html>oops</html>", AuthMode::Public)
+            .expect_err("refused");
         assert!(err.to_string().contains("502") && err.to_string().contains("oops"), "{err}");
     }
 
     #[test]
     fn rejects_hosts_outside_the_quick_namespace_and_url_components() {
-        let valid = parse_provision_response(reqwest::StatusCode::OK, OK_BODY).expect("tunnel");
+        let valid = parse_provision_response(reqwest::StatusCode::OK, OK_BODY, AuthMode::Public).expect("tunnel");
         for hostname in [
             "evil.example",
             "evil.example.com",

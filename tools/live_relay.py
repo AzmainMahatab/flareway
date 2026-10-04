@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
+import secrets
 import shutil
 import tempfile
+from http.cookies import SimpleCookie
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -33,6 +36,9 @@ TRANSFER_BYTES = bytes(range(256)) * 256
 # Why: retain two historical runs with a 2 MiB limit per file for repeated live diagnostics.
 LOG_BYTES = 2 * 1024 * 1024
 LOG_BACKUPS = 2
+# Why: lets a human provide the code while staying below the connector's ten-minute pending-login lifetime.
+BROWSER_DEADLINE = 8 * 60
+BROWSER_DONE = web.AppKey("browser_done", asyncio.Event)
 
 
 class NoAuthServer(asyncssh.SSHServer):
@@ -47,6 +53,29 @@ async def handle_ssh(process: asyncssh.SSHServerProcess[str]) -> None:
 
 
 async def http_origin(request: web.Request) -> web.Response:
+    if any(
+        name in request.headers
+        for name in (
+            "x-flareway-relay-secret",
+            "x-flareway-relay-host",
+            "x-flareway-ssh-secret",
+        )
+    ):
+        raise web.HTTPInternalServerError(
+            text="Authentication headers reached the origin"
+        )
+    cookies = SimpleCookie()
+    cookies.load(request.headers.get("cookie", ""))
+    if any(
+        name == "__Host-flareway-session"
+        or name.startswith("__Secure-flareway-pending-")
+        for name in cookies
+    ):
+        raise web.HTTPInternalServerError(
+            text="Authentication cookies reached the origin"
+        )
+    if request.path == "/.test/otp-success":
+        request.app[BROWSER_DONE].set()
     return web.Response(text=HTTP_MARKER)
 
 
@@ -79,7 +108,9 @@ def configure_logging(directory: Path) -> None:
     logging.basicConfig(level=logging.INFO, handlers=[console, file])
 
 
-async def verify_protocols(url: str, phase: str, binary: Path, logs: Path) -> None:
+async def verify_protocols(
+    url: str, phase: str, binary: Path, logs: Path, secret_file: Path | None = None
+) -> None:
     parsed = urlsplit(url)
     if (
         parsed.scheme != "https"
@@ -95,13 +126,23 @@ async def verify_protocols(url: str, phase: str, binary: Path, logs: Path) -> No
         raise ValueError(
             "Protocol checks require a disposable flareway-test- workers.dev URL"
         )
-    if phase not in ("initial", "reuse", "recovery"):
+    if phase not in ("initial", "reuse", "recovery", "secret", "otp", "public-again"):
         raise ValueError("Unknown live-test phase")
     async with asyncio.timeout(PROTOCOL_DEADLINE):
         async with aiohttp.ClientSession() as client:
-            async with client.get(url) as response:
+            async with client.get(url, allow_redirects=False) as response:
                 body = await response.text()
-                if response.status != 200 or body != HTTP_MARKER:
+                if phase == "otp":
+                    location = urlsplit(response.headers.get("location", ""))
+                    if (
+                        response.status != 302
+                        or location.scheme != "https"
+                        or location.hostname != "login.trycloudflare.com"
+                    ):
+                        raise RuntimeError(
+                            "Protected HTTP did not redirect to the real OTP broker"
+                        )
+                elif response.status != 200 or body != HTTP_MARKER:
                     raise RuntimeError(
                         f"HTTP origin failed: {response.status}, {body!r}"
                     )
@@ -109,10 +150,36 @@ async def verify_protocols(url: str, phase: str, binary: Path, logs: Path) -> No
                 if response.status != 204:
                     raise RuntimeError(f"Connector readiness failed: {response.status}")
             double_path = parsed._replace(path="//unrelated.invalid/example").geturl()
-            async with client.get(double_path, allow_redirects=False) as response:
-                if response.status != 200 or await response.text() != HTTP_MARKER:
-                    raise RuntimeError("Double-slash path escaped the tunnel origin")
+            if phase != "otp":
+                async with client.get(double_path, allow_redirects=False) as response:
+                    if response.status != 200 or await response.text() != HTTP_MARKER:
+                        raise RuntimeError(
+                            "Double-slash path escaped the tunnel origin"
+                        )
+                async with client.get(
+                    url,
+                    headers={
+                        "x-flareway-relay-secret": "old-relay-proof",
+                        "x-flareway-relay-host": "other.invalid",
+                        "cookie": "theme=dark; __Host-flareway-session=old-session; __Secure-flareway-pending-old=old-binding",
+                    },
+                    allow_redirects=False,
+                ) as response:
+                    if response.status != 200 or await response.text() != HTTP_MARKER:
+                        raise RuntimeError("Origin received stale authentication data")
+            if secret_file is not None:
+                for headers in [{}, {"x-flareway-ssh-secret": "wrong"}]:
+                    async with client.get(
+                        urljoin(url, "/.flareway/ssh"), headers=headers
+                    ) as response:
+                        if response.status != 403:
+                            raise RuntimeError(
+                                "SSH gate accepted an absent or incorrect secret"
+                            )
+                        await response.read()
         command = [str(binary), "--log-dir", str(logs), "proxy", url]
+        if secret_file is not None:
+            command.extend(["--ssh-secret-file", str(secret_file)])
         # Why: this isolated no-auth server has an ephemeral key and cannot share the user's SSH configuration.
         async with asyncssh.connect(
             parsed.hostname,
@@ -135,7 +202,7 @@ async def verify_protocols(url: str, phase: str, binary: Path, logs: Path) -> No
                 if received != TRANSFER_BYTES:
                     raise RuntimeError("SFTP roundtrip changed file content")
                 await sftp.remove(path)
-        await verify_ssh_config(url, binary, logs)
+        await verify_ssh_config(url, binary, logs, secret_file)
         LOGGER.info(
             "%s: HTTP, readiness, SSH command, managed OpenSSH alias and %d-byte SFTP roundtrip passed",
             phase,
@@ -160,7 +227,9 @@ async def checked_command(*args: str | Path, env: dict[str, str]) -> str:
             await process.wait()
 
 
-async def verify_ssh_config(url: str, binary: Path, logs: Path) -> None:
+async def verify_ssh_config(
+    url: str, binary: Path, logs: Path, secret_file: Path | None = None
+) -> None:
     env = dict(os.environ, FLAREWAY_LOG_DIR=str(logs))
     with tempfile.TemporaryDirectory(prefix="flareway-live-client-") as directory:
         root = Path(directory)
@@ -182,6 +251,11 @@ async def verify_ssh_config(url: str, binary: Path, logs: Path) -> None:
                 "live-test",
                 "--program",
                 program,
+                *(
+                    ["--ssh-secret-file", secret_file]
+                    if secret_file is not None
+                    else []
+                ),
                 env=env,
             )
         output = await checked_command(
@@ -210,7 +284,9 @@ async def verify_ssh_config(url: str, binary: Path, logs: Path) -> None:
             raise RuntimeError("Removing the managed alias changed personal SSH config")
 
 
-async def run(token_file: Path, logs: Path) -> int:
+async def run(
+    token_file: Path, logs: Path, authentication: bool, browser_email: str | None
+) -> int:
     project = Path(__file__).resolve().parent.parent
     build = await asyncio.create_subprocess_exec(
         "cargo", "build", "-p", "flareway", cwd=project
@@ -229,6 +305,18 @@ async def run(token_file: Path, logs: Path) -> int:
         FLAREWAY_LIVE_BINARY=str(binary),
     )
     with tempfile.TemporaryDirectory(prefix="flareway-live-origins-") as directory:
+        secret_file = Path(directory) / "SSH secret with spaces %"
+        secret_file.write_text(secrets.token_urlsafe(32), encoding="ascii")
+        secret_file.chmod(0o600)
+        if authentication:
+            env.update(
+                FLAREWAY_LIVE_SECRET_FILE=str(secret_file),
+                FLAREWAY_LIVE_EMAIL=browser_email
+                if browser_email is not None
+                else "auth-test@example.com",
+            )
+        if browser_email is not None:
+            env["FLAREWAY_LIVE_BROWSER"] = "1"
         key = asyncssh.generate_private_key("ssh-ed25519")
         async with asyncssh.listen(
             "127.0.0.1",
@@ -249,8 +337,27 @@ async def run(token_file: Path, logs: Path) -> int:
                     raise web.HTTPBadRequest(text="url and phase must be strings")
                 try:
                     await verify_protocols(
-                        payload["url"], payload["phase"], binary, logs
+                        payload["url"],
+                        payload["phase"],
+                        binary,
+                        logs,
+                        secret_file if payload["phase"] in ("secret", "otp") else None,
                     )
+                    if payload["phase"] == "otp" and browser_email is not None:
+                        (logs / "browser-login.json").write_text(
+                            json.dumps(
+                                {"url": urljoin(payload["url"], "/.test/otp-success")}
+                            ),
+                            encoding="utf-8",
+                        )
+                        LOGGER.info(
+                            "Browser login fixture ready; waiting for an authenticated origin request"
+                        )
+                        async with asyncio.timeout(BROWSER_DEADLINE):
+                            await request.app[BROWSER_DONE].wait()
+                        LOGGER.info(
+                            "Real broker login reached the origin without authentication headers or cookies"
+                        )
                 except (
                     ValueError,
                     RuntimeError,
@@ -263,6 +370,7 @@ async def run(token_file: Path, logs: Path) -> int:
                 return web.Response(text="ok")
 
             application = web.Application()
+            application[BROWSER_DONE] = asyncio.Event()
             application.router.add_get("/{path:.*}", http_origin)
             application.router.add_post("/check", check)
             runner = web.AppRunner(application)
@@ -285,7 +393,9 @@ async def run(token_file: Path, logs: Path) -> int:
                     "flareway",
                     "--bin",
                     "flareway",
-                    "serve_cmd::live_tests::live_relay_reuses_state_and_recovers",
+                    "serve_cmd::live_tests::live_relay_authentication"
+                    if authentication
+                    else "serve_cmd::live_tests::live_relay_reuses_state_and_recovers",
                     "--",
                     "--ignored",
                     "--exact",
@@ -303,10 +413,23 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--log-dir", type=Path, default=Path("scratch/resilience/live"))
+    parser.add_argument(
+        "--auth",
+        action="store_true",
+        help="Test public, SSH-secret, OTP and restored public access; sends no email",
+    )
+    parser.add_argument(
+        "--browser-email",
+        help="With --auth, wait for a real browser OTP login for this authorized address",
+    )
     args = parser.parse_args()
+    if args.browser_email is not None and not args.auth:
+        parser.error("--browser-email requires --auth")
     configure_logging(args.log_dir)
     try:
-        return asyncio.run(run(args.token_file, args.log_dir.resolve()))
+        return asyncio.run(
+            run(args.token_file, args.log_dir.resolve(), args.auth, args.browser_email)
+        )
     except (ValueError, RuntimeError, OSError, asyncssh.Error):
         LOGGER.exception("Live test setup failed")
         return 1

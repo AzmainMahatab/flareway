@@ -1,4 +1,5 @@
 mod account;
+mod auth_options;
 mod cleanup_cmd;
 mod expose;
 mod logging;

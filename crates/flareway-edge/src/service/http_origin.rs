@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use flareway_auth::{AuthError, RELAY_HOST_HEADER, RELAY_SECRET_HEADER, SSH_SECRET_HEADER, cookies};
 use h2::RecvStream;
 use h2::server::SendResponse;
 use http::uri::{Authority, PathAndQuery};
@@ -54,7 +55,10 @@ impl HttpOrigin {
     }
 
     async fn proxy_http(&self, parts: &request::Parts, recv: RecvStream, respond: SendResponse<Bytes>) {
-        let request = self.origin_request(parts, Either::Left(EdgeBody::new(recv)), Exchange::Http);
+        let request = match self.origin_request(parts, Either::Left(EdgeBody::new(recv)), Exchange::Http) {
+            Ok(request) => request,
+            Err(err) => return refuse_invalid_request(respond, &err),
+        };
         let Some(response) = self.round_trip(request).await else {
             return respond_with_status(respond, StatusCode::BAD_GATEWAY);
         };
@@ -62,7 +66,10 @@ impl HttpOrigin {
     }
 
     async fn proxy_websocket(&self, parts: &request::Parts, recv: RecvStream, mut respond: SendResponse<Bytes>) {
-        let request = self.origin_request(parts, Either::Right(Empty::new()), Exchange::WebSocket);
+        let request = match self.origin_request(parts, Either::Right(Empty::new()), Exchange::WebSocket) {
+            Ok(request) => request,
+            Err(err) => return refuse_invalid_request(respond, &err),
+        };
         let Some(mut response) = self.round_trip(request).await else {
             return respond_with_status(respond, StatusCode::BAD_GATEWAY);
         };
@@ -97,7 +104,12 @@ impl HttpOrigin {
         }
     }
 
-    fn origin_request(&self, parts: &request::Parts, body: OriginBody, exchange: Exchange) -> Request<OriginBody> {
+    fn origin_request(
+        &self,
+        parts: &request::Parts,
+        body: OriginBody,
+        exchange: Exchange,
+    ) -> Result<Request<OriginBody>, AuthError> {
         let path = parts.uri.path_and_query().cloned().unwrap_or_else(|| PathAndQuery::from_static("/"));
         let uri = Uri::builder()
             .scheme("http")
@@ -111,6 +123,11 @@ impl HttpOrigin {
         let headers = request.headers_mut();
         headers.clone_from(&parts.headers);
         headers.remove(INTERNAL_UPGRADE);
+        // Why: cookies and previous relay bindings can outlive a switch back to public mode.
+        for name in [RELAY_SECRET_HEADER, RELAY_HOST_HEADER, SSH_SECRET_HEADER] {
+            headers.remove(name);
+        }
+        cookies::strip_authentication(headers)?;
         // Why: like cloudflared, the origin sees the public hostname the eyeball asked for, not our dial address.
         if let Some(host) = parts.uri.authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok()) {
             headers.entry(header::HOST).or_insert(host);
@@ -120,8 +137,13 @@ impl HttpOrigin {
             headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
             headers.insert(header::SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
         }
-        request
+        Ok(request)
     }
+}
+
+fn refuse_invalid_request(respond: SendResponse<Bytes>, error: &AuthError) {
+    debug!(%error, "invalid HTTP origin request");
+    respond_with_status(respond, StatusCode::BAD_REQUEST);
 }
 
 async fn forward_response(response: Response<Incoming>, mut respond: SendResponse<Bytes>) {
@@ -158,5 +180,34 @@ async fn forward_response(response: Response<Incoming>, mut respond: SendRespons
 fn log_send(result: std::io::Result<()>) {
     if let Err(err) = result {
         debug!(%err, "could not finish the response stream");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_and_websocket_origins_receive_no_authentication_data_in_public_mode() {
+        let origin = HttpOrigin::new("127.0.0.1:8080".parse().expect("authority"));
+        let (parts, ()) = Request::builder()
+            .uri("https://relay.example/project?q=1")
+            .header(RELAY_SECRET_HEADER, "old-relay-proof")
+            .header(RELAY_HOST_HEADER, "relay.example")
+            .header(SSH_SECRET_HEADER, "client-key")
+            .header(
+                header::COOKIE,
+                "theme=dark; __Host-flareway-session=old-session; __Secure-flareway-pending-old=old-binding",
+            )
+            .body(())
+            .expect("request")
+            .into_parts();
+        for exchange in [Exchange::Http, Exchange::WebSocket] {
+            let request = origin.origin_request(&parts, Either::Right(Empty::new()), exchange).expect("origin request");
+            for name in [RELAY_SECRET_HEADER, RELAY_HOST_HEADER, SSH_SECRET_HEADER] {
+                assert!(!request.headers().contains_key(name), "{name}");
+            }
+            assert_eq!(request.headers()[header::COOKIE], "theme=dark");
+        }
     }
 }

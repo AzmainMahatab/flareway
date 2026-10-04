@@ -1,0 +1,321 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use flareway_auth::broker::{AUTHORIZE_URL, Broker};
+use flareway_auth::flow::{Flow, PENDING_TTL};
+use flareway_auth::{
+    AuthError, CALLBACK_PATH, FINISH_PATH, MailRule, RELAY_HOST_HEADER, RELAY_SECRET_HEADER, SESSION_COOKIE, Secret,
+    cookies,
+};
+use http::uri::Authority;
+use http::{HeaderValue, Method, Request, Response, StatusCode, Uri, header};
+use serde::Deserialize;
+use url::Url;
+
+use super::{EdgeRequest, Exchange, READY_PATH, Service};
+use crate::h2io::H2Writer;
+use crate::headers::origin_response;
+use crate::ingress::Ingress;
+
+// Why: matches cloudflared's maximum broker callback form size.
+const MAX_CALLBACK_BYTES: usize = 4 * 1024;
+// Why: matches the upstream recipient-policy limit while bounding policy checks per request.
+const MAX_MAIL_RULES: usize = 100;
+
+pub struct EmailOtp {
+    rules: Vec<MailRule>,
+    broker: Arc<Broker>,
+    // Why: all four HA connections share one flow; transitions hold the lock without awaiting IO.
+    flow: Mutex<Flow>,
+}
+
+impl EmailOtp {
+    pub fn new(rules: Vec<MailRule>, broker: Arc<Broker>) -> Result<Self, AuthError> {
+        if rules.is_empty() || rules.len() > MAX_MAIL_RULES {
+            return Err(AuthError::Invalid("email authentication requires 1 to 100 allowed-mail rules"));
+        }
+        Ok(Self { rules, broker, flow: Mutex::new(Flow::default()) })
+    }
+}
+
+#[derive(Clone)]
+pub struct GuardedIngress {
+    inner: Arc<Ingress>,
+    proof: Secret,
+    quick_host: String,
+    relay: Url,
+    email: Option<Arc<EmailOtp>>,
+}
+
+impl std::fmt::Debug for GuardedIngress {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("GuardedIngress").field("relay", &self.relay).finish_non_exhaustive()
+    }
+}
+
+impl GuardedIngress {
+    pub fn new(
+        inner: Ingress,
+        proof: Secret,
+        quick_host: String,
+        relay: &Uri,
+        email: Option<EmailOtp>,
+    ) -> Result<Self, AuthError> {
+        let relay = Url::parse(&relay.to_string()).map_err(|_| AuthError::Invalid("invalid relay URL"))?;
+        if relay.scheme() != "https"
+            || relay.host_str().is_none()
+            || relay.port().is_some()
+            || !relay.username().is_empty()
+            || relay.password().is_some()
+            || relay.path() != "/"
+            || relay.query().is_some()
+            || relay.fragment().is_some()
+        {
+            return Err(AuthError::Invalid("relay must be an HTTPS origin"));
+        }
+        Ok(Self { inner: Arc::new(inner), proof, quick_host, relay, email: email.map(Arc::new) })
+    }
+
+    pub(super) async fn serve(&self, mut req: EdgeRequest) {
+        let head_only = req.request.method() == Method::HEAD;
+        match self.authorize(&mut req).await {
+            Ok(None) => self.inner.resolve(req.request.uri().path()).serve(req).await,
+            Ok(Some(response)) => send_auth_response(req.respond, response, head_only).await,
+            Err(err) => {
+                tracing::debug!(%err, "authentication request refused");
+                send_auth_response(req.respond, error_response(&err), head_only).await;
+            }
+        }
+    }
+
+    async fn authorize(&self, req: &mut EdgeRequest) -> Result<Option<Response<Bytes>>, AuthError> {
+        if req.request.uri().path() == READY_PATH {
+            return Ok(None);
+        }
+        if req.request.uri().path() == CALLBACK_PATH {
+            let email = self.email.as_ref().ok_or(AuthError::Invalid("email authentication is disabled"))?;
+            return self.callback(req, email).await.map(Some);
+        }
+        if !self.via_relay(&req.request) {
+            return Ok(Some(text_response(StatusCode::FORBIDDEN, "use the fixed relay URL\n")));
+        }
+        let Some(email) = &self.email else { return Ok(None) };
+        if req.request.uri().path() == FINISH_PATH {
+            return Self::finish(req, email).map(Some);
+        }
+        let now = Instant::now();
+        let session = cookies::find(req.request.headers(), SESSION_COOKIE)?;
+        let authenticated = {
+            let mut flow = email.flow.lock().expect("invariant: authentication flow mutex is not poisoned");
+            flow.expire(now);
+            session.as_ref().is_some_and(|session| flow.authenticated(session, now))
+        };
+        if matches!(self.inner.resolve(req.request.uri().path()), Service::TcpOverWebSocket(_)) || authenticated {
+            return Ok(None);
+        }
+        if req.exchange != Exchange::Http || !matches!(*req.request.method(), Method::GET | Method::HEAD) {
+            return Ok(Some(text_response(StatusCode::UNAUTHORIZED, "sign in through the HTTP URL first\n")));
+        }
+        self.begin(req, email, now).map(Some)
+    }
+
+    fn via_relay(&self, request: &Request<h2::RecvStream>) -> bool {
+        let headers = request.headers();
+        let proof = headers.get(RELAY_SECRET_HEADER).and_then(|value| value.to_str().ok());
+        let relay_host = headers.get(RELAY_HOST_HEADER).and_then(|value| value.to_str().ok());
+        proof.is_some_and(|proof| self.proof.matches(proof))
+            && relay_host == self.relay.host_str()
+            && headers.get_all(RELAY_SECRET_HEADER).iter().count() == 1
+    }
+
+    fn begin(&self, req: &EdgeRequest, email: &EmailOtp, now: Instant) -> Result<Response<Bytes>, AuthError> {
+        let path = req.request.uri().path_and_query().cloned().ok_or(AuthError::Invalid("missing return path"))?;
+        let state = Secret::random()?;
+        let browser = Secret::random()?;
+        let mut broker = Url::parse(AUTHORIZE_URL).expect("invariant: the broker authorize URL is valid");
+        broker.query_pairs_mut().append_pair("hostname", &self.quick_host).append_pair("state", state.expose());
+        let cookie = cookies::pending_cookie(&state, &browser, PENDING_TTL.as_secs());
+        let mut flow = email.flow.lock().expect("invariant: authentication flow mutex is not poisoned");
+        flow.begin(path, state, browser, now)?;
+        let mut response = text_response(StatusCode::FOUND, "");
+        set_header(&mut response, header::LOCATION, broker.as_str())?;
+        set_header(&mut response, header::SET_COOKIE, &cookie)?;
+        Ok(response)
+    }
+
+    async fn callback(&self, req: &mut EdgeRequest, email: &EmailOtp) -> Result<Response<Bytes>, AuthError> {
+        validate_callback(&req.request, req.exchange, &self.quick_host)?;
+        let body = read_callback(req.request.body_mut()).await?;
+        let form: CallbackForm = serde_urlencoded::from_bytes(&body)
+            .map_err(|_| AuthError::Invalid("expected exactly one state and assertion field"))?;
+        let state = Secret::nonce(&form.state)?;
+        {
+            let mut flow = email.flow.lock().expect("invariant: authentication flow mutex is not poisoned");
+            flow.expire(Instant::now());
+            flow.awaiting_callback(&state, Instant::now())?;
+        }
+        let assertion = email.broker.resolve(&form.assertion).await?;
+        // Why: key discovery can await IO; assertion expiry must use the clock after that wait.
+        let identity = assertion.validate(&self.quick_host, &state, &email.rules, unix_seconds()?)?;
+        let ticket = Secret::random()?;
+        let mut finish = self.relay.clone();
+        finish.set_path(FINISH_PATH);
+        finish.query_pairs_mut().append_pair("ticket", ticket.expose());
+        {
+            let mut flow = email.flow.lock().expect("invariant: authentication flow mutex is not poisoned");
+            flow.expire(Instant::now());
+            flow.accept_callback(&state, ticket, identity, Instant::now())?;
+        }
+        // Why: the broker's cross-site form flow requires a 200 landing page before navigating to workers.dev.
+        let location = finish.as_str().replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+        let body = format!(
+            "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={location}\"><title>Signing you in</title><p>Signing you in… <a href=\"{location}\">continue</a></p>"
+        );
+        let mut response = text_response(StatusCode::OK, &body);
+        set_header(&mut response, header::CONTENT_TYPE, "text/html; charset=utf-8")?;
+        Ok(response)
+    }
+
+    fn finish(req: &EdgeRequest, email: &EmailOtp) -> Result<Response<Bytes>, AuthError> {
+        if req.request.method() != Method::GET || req.exchange != Exchange::Http {
+            return Err(AuthError::Invalid("login finish requires GET"));
+        }
+        let ticket = finish_ticket(req.request.uri())?;
+        let session = Secret::random()?;
+        let now = Instant::now();
+        let mut flow = email.flow.lock().expect("invariant: authentication flow mutex is not poisoned");
+        flow.expire(now);
+        let state = flow.finish_state(&ticket, now)?;
+        let browser = cookies::find(req.request.headers(), &cookies::pending_name(state))?.ok_or(AuthError::Browser)?;
+        let finished = flow.finish(&ticket, &browser, session.clone(), now, unix_seconds()?)?;
+        let mut response = text_response(StatusCode::FOUND, "");
+        set_header(&mut response, header::LOCATION, finished.return_path.as_str())?;
+        set_header(&mut response, header::SET_COOKIE, &cookies::session_cookie(&session, finished.lifetime))?;
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&cookies::clear_pending(&finished.state))
+                .expect("invariant: generated cookie contains only validated text"),
+        );
+        Ok(response)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallbackForm {
+    state: String,
+    assertion: String,
+}
+
+fn validate_callback(request: &Request<h2::RecvStream>, exchange: Exchange, hostname: &str) -> Result<(), AuthError> {
+    let host = request.uri().authority().map(Authority::host).map(str::to_owned).or_else(|| {
+        request
+            .headers()
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<Authority>().ok())
+            .map(|authority| authority.host().to_owned())
+    });
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<mime::Mime>().ok());
+    if request.method() != Method::POST
+        || exchange != Exchange::Http
+        || request.uri().query().is_some()
+        || host.as_deref() != Some(hostname)
+        || content_type.is_none_or(|content_type| content_type.essence_str() != "application/x-www-form-urlencoded")
+    {
+        return Err(AuthError::Invalid("invalid broker callback request"));
+    }
+    Ok(())
+}
+
+async fn read_callback(body: &mut h2::RecvStream) -> Result<Vec<u8>, AuthError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(std::io::Error::other)?;
+        body.flow_control().release_capacity(chunk.len()).map_err(std::io::Error::other)?;
+        if chunk.len() > MAX_CALLBACK_BYTES.saturating_sub(bytes.len()) {
+            return Err(AuthError::BodyTooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn finish_ticket(uri: &Uri) -> Result<Secret, AuthError> {
+    let query = uri.query().ok_or(AuthError::Ticket)?;
+    let fields: Vec<(String, String)> = serde_urlencoded::from_str(query).map_err(|_| AuthError::Ticket)?;
+    if fields.len() != 1 || fields[0].0 != "ticket" {
+        return Err(AuthError::Ticket);
+    }
+    Secret::nonce(&fields[0].1)
+}
+
+fn unix_seconds() -> Result<u64, AuthError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| AuthError::Invalid("system clock predates the Unix epoch"))
+}
+
+fn text_response(status: StatusCode, text: &str) -> Response<Bytes> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+        .header(header::CONTENT_LENGTH, text.len())
+        .body(Bytes::copy_from_slice(text.as_bytes()))
+        .expect("invariant: authentication response headers are valid literals")
+}
+
+fn set_header(response: &mut Response<Bytes>, name: header::HeaderName, value: &str) -> Result<(), AuthError> {
+    let value =
+        HeaderValue::from_str(value).map_err(|_| AuthError::Invalid("invalid authentication response header"))?;
+    response.headers_mut().insert(name, value);
+    Ok(())
+}
+
+fn error_response(error: &AuthError) -> Response<Bytes> {
+    let status = match error {
+        AuthError::Capacity => StatusCode::TOO_MANY_REQUESTS,
+        AuthError::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        AuthError::Network(_) | AuthError::Json(_) | AuthError::Key => StatusCode::SERVICE_UNAVAILABLE,
+        AuthError::Random(_) | AuthError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        AuthError::Invalid(_)
+        | AuthError::Pending
+        | AuthError::Ticket
+        | AuthError::Browser
+        | AuthError::Recipient
+        | AuthError::Assertion(_) => StatusCode::FORBIDDEN,
+    };
+    text_response(status, "sign-in failed; start a new login from the fixed HTTP URL\n")
+}
+
+async fn send_auth_response(mut respond: h2::server::SendResponse<Bytes>, response: Response<Bytes>, head_only: bool) {
+    let head = origin_response(response.status(), response.headers());
+    let empty = head_only || response.body().is_empty();
+    let send = match respond.send_response(head, empty) {
+        Ok(send) => send,
+        Err(err) => return tracing::debug!(%err, "client left before authentication response"),
+    };
+    if empty {
+        return;
+    }
+    let mut writer = H2Writer::new(send);
+    if let Err(err) = writer.send_bytes(response.into_body()).await {
+        return tracing::debug!(%err, "client left during authentication response");
+    }
+    if let Err(err) = tokio::io::AsyncWriteExt::shutdown(&mut writer).await {
+        tracing::debug!(%err, "authentication response stream could not finish");
+    }
+}
+
+#[cfg(test)]
+#[path = "guarded_ingress_tests.rs"]
+mod tests;

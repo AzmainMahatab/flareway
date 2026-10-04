@@ -54,6 +54,9 @@ pub struct Profile {
     pub program: String,
     pub user: Option<String>,
     pub identity: Option<String>,
+    // Why: existing managed profiles omit this optional path and must still render byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_file: Option<String>,
     pub syntax: CommandSyntax,
 }
 
@@ -66,6 +69,9 @@ impl Profile {
         }
         if let Some(identity) = &self.identity {
             validate_path_argument(identity)?;
+        }
+        if let Some(path) = &self.secret_file {
+            validate_path_argument(path)?;
         }
         Ok(target)
     }
@@ -83,7 +89,11 @@ impl Profile {
         let program = command_argument(&self.program, self.syntax)?;
         let url = command_argument(&target.0.to_string(), self.syntax)?;
         // Why: OpenSSH expands percent tokens after reading the command; URL escapes and path percents are literal.
-        let command = format!("{program} proxy {url}").replace('%', "%%");
+        let mut command = format!("{program} proxy {url}");
+        if let Some(path) = &self.secret_file {
+            write!(command, " --ssh-secret-file {}", command_argument(path, self.syntax)?)?;
+        }
+        let command = command.replace('%', "%%");
         writeln!(text, "    ProxyCommand {command}")?;
         Ok(text)
     }
@@ -304,6 +314,7 @@ mod tests {
             program: "/space path/flareway".into(),
             user: Some("dev user".into()),
             identity: Some("/keys/my % key".into()),
+            secret_file: None,
             syntax: CommandSyntax::Posix,
         }
     }

@@ -1,5 +1,5 @@
 // flareway relay: serves a fixed workers.dev URL by forwarding every request to the current tunnel hostname.
-// Bindings: TARGET (plain text), the tunnel base URL, e.g. https://example.trycloudflare.com
+// Bindings: TARGET, and optional RELAY_SECRET / SSH_SECRET encrypted text.
 const OFFLINE_HTML = `<!doctype html><meta charset="utf-8"><title>Tunnel offline</title>
 <body style="font-family:system-ui;max-width:32rem;margin:4rem auto;padding:0 1rem">
 <h1>Tunnel offline</h1><p>The flareway connector behind this address is not running right now.</p></body>`;
@@ -7,14 +7,27 @@ const OFFLINE_HTML = `<!doctype html><meta charset="utf-8"><title>Tunnel offline
 export default {
   /**
    * @param {Request} request
-   * @param {{TARGET: string}} env
+   * @param {{TARGET: string, RELAY_SECRET?: string, SSH_SECRET?: string}} env
    * @returns {Promise<Response>}
    */
   async fetch(request, env) {
     const inbound = new URL(request.url);
+    if (env.SSH_SECRET && isSshPath(inbound.pathname)) {
+      const supplied = request.headers.get(SSH_SECRET_HEADER);
+      if (!supplied || !(await sameSecret(supplied, env.SSH_SECRET))) {
+        return new Response("SSH secret required\n", { status: 403, headers: { "cache-control": "no-store" } });
+      }
+    }
     const target = new URL(env.TARGET);
     const upstream = upstreamUrl(inbound, target);
     const headers = new Headers(request.headers);
+    headers.delete(RELAY_SECRET_HEADER);
+    headers.delete(SSH_SECRET_HEADER);
+    headers.delete(RELAY_HOST_HEADER);
+    if (env.RELAY_SECRET) {
+      headers.set(RELAY_SECRET_HEADER, env.RELAY_SECRET);
+      headers.set(RELAY_HOST_HEADER, inbound.host);
+    }
     headers.set("x-forwarded-host", inbound.host);
     headers.set("x-forwarded-proto", "https");
     const client = request.headers.get("cf-connecting-ip");
@@ -42,6 +55,26 @@ export default {
 };
 
 const CONNECTOR_MARKER = "x-flareway-connector";
+const RELAY_SECRET_HEADER = "x-flareway-relay-secret";
+const RELAY_HOST_HEADER = "x-flareway-relay-host";
+const SSH_SECRET_HEADER = "x-flareway-ssh-secret";
+const SSH_PATH = "/.flareway/ssh";
+
+/** @param {string} path @returns {boolean} */
+function isSshPath(path) {
+  return path === SSH_PATH || path.startsWith(`${SSH_PATH}/`);
+}
+
+/** @param {string} supplied @param {string} expected @returns {Promise<boolean>} */
+async function sameSecret(supplied, expected) {
+  // Why: fixed-length digests avoid leaking the length or first mismatched byte in Workers' native comparison.
+  const encoder = new TextEncoder();
+  const [left, right] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(supplied)),
+    crypto.subtle.digest("SHA-256", encoder.encode(expected)),
+  ]);
+  return crypto.subtle.timingSafeEqual(left, right);
+}
 
 /**
  * @param {URL} inbound

@@ -12,6 +12,8 @@ use tracing::info;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
+    #[error("setting up the tunnel failed: {0:#}")]
+    Setup(anyhow::Error),
     #[error("tunnel stopped: {source}")]
     Tunnel { source: EdgeError, connected: bool },
     #[error("publishing the tunnel failed: {0:#}")]

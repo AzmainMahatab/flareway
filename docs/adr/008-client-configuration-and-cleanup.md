@@ -43,6 +43,9 @@ do not share our locks; concurrent such changes remain outside the ownership con
 Account arguments share one validated loader. `--api-token-file` reads a plain token with optional final CR/LF;
 it conflicts with argv/environment token sources. The token never appears in profile metadata or diagnostics.
 
+[ADR 009](009-optional-authentication.md) adds optional SSH relay secrets. Profiles retain only the canonical
+secret-file path and render it into the proxy command with the same argument and percent escaping rules.
+
 ## References
 
 - [OpenSSH configuration, Include, ProxyCommand and tokens](https://man.openbsd.org/ssh_config)

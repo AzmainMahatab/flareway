@@ -28,6 +28,33 @@ flareway serve --name mybox --http 8080 --ssh 22
 Instead of the token environment variable, `--api-token-file PATH` reads a file containing only the token and an
 optional final newline. Use exactly one token source; the dashboard-format file used by the live test is separate.
 
+## Optional protection
+
+HTTP is public by default. To require Cloudflare email OTP at the fixed URL:
+
+```sh
+flareway serve --name mybox --http 8080 --allow-email dev@example.com
+flareway serve --name team --http 8080 --allow-email '*@example.com' --allow-email guest@other.example
+```
+
+Cloudflare sends the code; no mail domain or sending service is needed. Rules match exact addresses or an exact
+domain (a domain rule excludes its subdomains). Login returns to the original path on the fixed URL. Sessions
+last at most four hours, end earlier when the Cloudflare identity expires, and disappear when the connector restarts.
+Sign in with an ordinary HTTP GET before making API requests or opening an application WebSocket.
+
+To add a shared secret before SSH's normal key authentication, put a random secret of 32–256 visible ASCII
+characters in a private file. Give the client the same file through a secure channel:
+
+```sh
+flareway serve --name mybox --ssh 22 --ssh-secret-file ./secrets/ssh-secret
+flareway proxy mybox.example.workers.dev --ssh-secret-file ./secrets/ssh-secret
+flareway ssh add mybox mybox.example.workers.dev --user user --ssh-secret-file ./secrets/ssh-secret
+```
+
+The SSH profile stores the file's absolute path, never its contents. Either protection option also blocks origin
+traffic sent directly to the random quick hostname; readiness and the signed broker callback remain reachable.
+Changing HTTP between public and OTP mode provisions a matching quick tunnel and keeps the same relay URL.
+
 ## Temporary URL (no account)
 
 ```sh
@@ -108,7 +135,8 @@ ordinary builds need no extra tools. `scripts/gen-proto.sh` regenerates them.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-bun test ./crates/flareway-relay/tests/relay.test.js
+bun install --cwd ./crates/flareway-relay --frozen-lockfile
+bun test --cwd ./crates/flareway-relay
 ```
 
 An opt-in test provisions an account-free quick tunnel, waits for all four registrations, gracefully unregisters
@@ -137,6 +165,24 @@ are passed in the test process's environment. The test uses temporary state and 
 Worker after success or a reported test failure, and verifies deletion. Logs default to
 `scratch/resilience/live`; an abrupt process termination can leave the Worker named in those logs for manual
 cleanup. This test requires explicit account authorization and remains ignored by the ordinary suite.
+
+The authentication variant verifies public → SSH-secret → OTP → public mode on the same URL, rejects
+missing/wrong SSH secrets and direct quick-host access, and checks real SSH/SFTP and generated OpenSSH aliases
+in each mode. Cloudflare's settings API must confirm the encrypted bindings disappear when protection is disabled:
+
+```sh
+uv run tools/live_relay.py --token-file ./scratch/token.txt --auth
+```
+
+It sends no email. Signature, claim, cookie, browser-binding, replay and expiry tests run automatically in the
+ordinary Rust suite; relay gates also run in the vendor's `workerd` runtime through Miniflare. The test package
+pins a current stable `workerd` because stable Miniflare bundles a binary older than the deployment compatibility date.
+
+For the real broker login, add `--browser-email YOUR_AUTHORIZED_EMAIL`. Once the fixture is ready,
+`browser-login.json` in its log directory contains the test URL. Open it in a browser, enter the email code, and
+leave the browser at the returned test page. The fixture waits up to eight minutes for that authenticated origin
+request, then unregisters and deletes its Worker. Fully unattended broker testing additionally requires an
+authorized inbox reader; a disposable address by itself does not remove that requirement.
 
 ## Predecessor
 

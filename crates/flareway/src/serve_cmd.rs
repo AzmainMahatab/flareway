@@ -1,13 +1,14 @@
 use anyhow::Context;
 use clap::Args;
-use flareway_edge::quick::{self, QuickTunnel};
+use flareway_edge::quick::{self, AuthMode, QuickTunnel};
 use flareway_relay::api::CloudflareApi;
-use flareway_relay::worker::{Relay, WorkerName, relay_url};
+use flareway_relay::worker::{Relay, RelaySettings, WorkerName, relay_url};
 use http::Uri;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::account::AccountArgs;
+use crate::auth_options::{AuthArgs, AuthConfig};
 use crate::expose::ExposeArgs;
 use crate::ready::{Lookup, READY_DEADLINE, wait_until_ready};
 use crate::session::SessionError;
@@ -23,6 +24,8 @@ pub struct ServeArgs {
     expose: ExposeArgs,
     #[command(flatten)]
     account: AccountArgs,
+    #[command(flatten)]
+    auth: AuthArgs,
 }
 
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
@@ -30,6 +33,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 }
 
 async fn run_command(args: ServeArgs, shutdown: CancellationToken) -> anyhow::Result<()> {
+    let auth = AuthConfig::load(args.auth)?;
     let store = StateStore::open(&platform::state_root()?, args.account.account_id, &args.name)?;
     let http = http_client()?;
     let api = CloudflareApi::new(http.clone(), args.account.load()?);
@@ -42,7 +46,7 @@ async fn run_command(args: ServeArgs, shutdown: CancellationToken) -> anyhow::Re
         return Ok(());
     };
     let public_url = relay_url(&args.name, &subdomain).parse::<Uri>().context("relay URL")?;
-    let runtime = Runtime { store, http, relay, name: args.name, expose: args.expose, public_url };
+    let runtime = Runtime { store, http, relay, name: args.name, expose: args.expose, public_url, auth };
     supervise(&runtime, shutdown).await
 }
 
@@ -50,6 +54,7 @@ async fn run_command(args: ServeArgs, shutdown: CancellationToken) -> anyhow::Re
 trait ServeRuntime {
     fn load(&self) -> anyhow::Result<Option<ServeState>>;
     fn save(&self, state: &ServeState) -> anyhow::Result<()>;
+    fn auth_mode(&self) -> AuthMode;
     async fn provision(&self) -> anyhow::Result<QuickTunnel>;
     async fn run(&self, state: &mut ServeState, shutdown: CancellationToken) -> Result<(), SessionError>;
 }
@@ -62,10 +67,16 @@ async fn supervise(runtime: &impl ServeRuntime, shutdown: CancellationToken) -> 
         state
     } else {
         let Some(quick) = session::unless_cancelled(&shutdown, runtime.provision()).await? else { return Ok(()) };
-        let state = ServeState { quick, deployed_hostname: None };
+        let state = ServeState { quick, deployed_hostname: None, relay_secret: None, deployed_fingerprint: None };
         runtime.save(&state)?;
         state
     };
+    if state.quick.auth_mode != runtime.auth_mode() {
+        let Some(quick) = session::unless_cancelled(&shutdown, runtime.provision()).await? else { return Ok(()) };
+        state.quick = quick;
+        runtime.save(&state)?;
+        reusable = false;
+    }
     while !shutdown.is_cancelled() {
         let outcome = runtime.run(&mut state, shutdown.clone()).await;
         match outcome {
@@ -93,6 +104,7 @@ struct Runtime {
     name: WorkerName,
     expose: ExposeArgs,
     public_url: Uri,
+    auth: AuthConfig,
 }
 
 impl ServeRuntime for Runtime {
@@ -102,22 +114,32 @@ impl ServeRuntime for Runtime {
     fn save(&self, state: &ServeState) -> anyhow::Result<()> {
         self.store.save(state)
     }
+    fn auth_mode(&self) -> AuthMode {
+        self.auth.mode()
+    }
     async fn provision(&self) -> anyhow::Result<QuickTunnel> {
-        let quick = quick::provision(&self.http).await.context("provisioning a quick tunnel")?;
+        let quick = quick::provision(&self.http, self.auth.mode()).await.context("provisioning a quick tunnel")?;
         info!(hostname = %quick.hostname, "quick tunnel provisioned");
         Ok(quick)
     }
     async fn run(&self, state: &mut ServeState, shutdown: CancellationToken) -> Result<(), SessionError> {
-        session::run(state.quick.credentials.clone(), self.expose.ingress(), shutdown, || self.publish(state)).await
+        if self.auth.prepare(state).map_err(SessionError::Setup)? {
+            self.store.save(state).map_err(SessionError::Setup)?;
+        }
+        let ingress = self.auth.ingress(self.expose.ingress(), state, &self.public_url).map_err(SessionError::Setup)?;
+        session::run(state.quick.credentials.clone(), ingress, shutdown, || self.publish(state)).await
     }
 }
 
 impl Runtime {
     async fn publish(&self, state: &mut ServeState) -> anyhow::Result<()> {
+        let settings =
+            RelaySettings { relay_secret: state.relay_secret.clone(), ssh_secret: self.auth.ssh_secret.clone() };
         ensure_relay_target(
             state,
+            &settings.fingerprint(),
             |target| async move {
-                self.relay.deploy(&self.name, &target).await.context("deploying the relay Worker")?;
+                self.relay.deploy(&self.name, &target, &settings).await.context("deploying the relay Worker")?;
                 info!(worker = %self.name, %target, "relay Worker deployed");
                 Ok(())
             },
@@ -126,7 +148,7 @@ impl Runtime {
         .await?;
         let relay_host = self.public_url.host().context("relay URL has no hostname")?;
         wait_until_ready(relay_host, &Lookup::System, READY_DEADLINE).await?;
-        for line in self.expose.announcement(&self.public_url)? {
+        for line in self.expose.announcement(&self.public_url, self.auth.ssh_secret.is_some())? {
             // Why: URL and SSH announcements are the command's data output, separate from diagnostics.
             println!("{line}");
         }
@@ -136,6 +158,7 @@ impl Runtime {
 
 async fn ensure_relay_target<F, Fut>(
     state: &mut ServeState,
+    fingerprint: &str,
     deploy: F,
     save: impl FnOnce(&ServeState) -> anyhow::Result<()>,
 ) -> anyhow::Result<()>
@@ -143,12 +166,13 @@ where
     F: FnOnce(Uri) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
-    if !state.needs_deploy() {
+    if !state.needs_deploy(fingerprint) {
         return Ok(());
     }
     let target = state.quick.url().parse().context("quick tunnel URL")?;
     deploy(target).await?;
     state.deployed_hostname = Some(state.quick.hostname.clone());
+    state.deployed_fingerprint = Some(fingerprint.to_owned());
     save(state)
 }
 
@@ -179,11 +203,13 @@ mod tests {
         started: RefCell<Vec<(String, Option<String>)>>,
         provisions: Cell<usize>,
         load_error: bool,
+        mode: AuthMode,
     }
 
     fn quick(host: &str) -> QuickTunnel {
         QuickTunnel {
             hostname: host.into(),
+            auth_mode: flareway_edge::quick::AuthMode::Public,
             credentials: TunnelCredentials {
                 account_tag: "test".into(),
                 tunnel_id: Uuid::from_u128(1),
@@ -197,15 +223,21 @@ mod tests {
             saved: RefCell::new(saved.then(|| ServeState {
                 quick: quick("saved.trycloudflare.com"),
                 deployed_hostname: Some("saved.trycloudflare.com".into()),
+                relay_secret: None,
+                deployed_fingerprint: Some("test-deployment".into()),
             })),
             outcomes: RefCell::new(outcomes.into_iter().collect()),
             started: RefCell::new(Vec::new()),
             provisions: Cell::new(0),
             load_error: false,
+            mode: AuthMode::Public,
         }
     }
 
     impl ServeRuntime for ScriptedRuntime {
+        fn auth_mode(&self) -> AuthMode {
+            self.mode
+        }
         fn load(&self) -> anyhow::Result<Option<ServeState>> {
             anyhow::ensure!(!self.load_error, "corrupt state");
             Ok(self.saved.borrow().clone())
@@ -216,7 +248,9 @@ mod tests {
         }
         fn provision(&self) -> impl Future<Output = anyhow::Result<QuickTunnel>> {
             self.provisions.set(self.provisions.get() + 1);
-            std::future::ready(Ok(quick("replacement.trycloudflare.com")))
+            let mut quick = quick("replacement.trycloudflare.com");
+            quick.auth_mode = self.mode;
+            std::future::ready(Ok(quick))
         }
         fn run(
             &self,
@@ -258,6 +292,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changing_broker_mode_replaces_the_saved_tunnel_before_serving() {
+        let mut runtime = runtime(true, [Outcome::Stop]);
+        runtime.mode = AuthMode::Otp;
+        supervise(&runtime, CancellationToken::new()).await.expect("stopped");
+        assert_eq!(runtime.provisions.get(), 1);
+        assert_eq!(runtime.saved.borrow().as_ref().expect("saved").quick.auth_mode, AuthMode::Otp);
+        assert_eq!(runtime.started.borrow()[0].0, "replacement.trycloudflare.com");
+    }
+
+    #[tokio::test]
     async fn replaces_permanently_refused_saved_credentials_and_preserves_the_previous_relay_target() {
         let runtime = runtime(true, [Outcome::Refuse { connected: false }, Outcome::Stop]);
         supervise(&runtime, CancellationToken::new()).await.expect("recovered");
@@ -266,7 +310,7 @@ mod tests {
             runtime.started.borrow()[1],
             ("replacement.trycloudflare.com".into(), Some("saved.trycloudflare.com".into()))
         );
-        assert!(runtime.saved.borrow().as_ref().expect("saved replacement").needs_deploy());
+        assert!(runtime.saved.borrow().as_ref().expect("saved replacement").needs_deploy("test-deployment"));
     }
 
     #[tokio::test]
@@ -317,12 +361,15 @@ mod tests {
         let mut state = ServeState {
             quick: quick("new.trycloudflare.com"),
             deployed_hostname: Some("old.trycloudflare.com".into()),
+            relay_secret: None,
+            deployed_fingerprint: Some("test-deployment".into()),
         };
         let deployed = Cell::new(0);
         let saved = Cell::new(0);
         for _ in 0..2 {
             ensure_relay_target(
                 &mut state,
+                "test-deployment",
                 |target| {
                     assert_eq!(target, "https://new.trycloudflare.com".parse::<Uri>().expect("URI"));
                     deployed.set(deployed.get() + 1);
@@ -346,15 +393,18 @@ mod tests {
         let mut state = ServeState {
             quick: quick("new.trycloudflare.com"),
             deployed_hostname: Some("old.trycloudflare.com".into()),
+            relay_secret: None,
+            deployed_fingerprint: Some("test-deployment".into()),
         };
         let outcome = ensure_relay_target(
             &mut state,
+            "test-deployment",
             |_| async { anyhow::bail!("deploy refused") },
             |_| panic!("must not save a failed deployment"),
         )
         .await;
         assert!(outcome.is_err());
         assert_eq!(state.deployed_hostname.as_deref(), Some("old.trycloudflare.com"));
-        assert!(state.needs_deploy());
+        assert!(state.needs_deploy("test-deployment"));
     }
 }

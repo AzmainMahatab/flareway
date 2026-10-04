@@ -1,0 +1,11 @@
+{
+  "name": "flareway-relay-tests",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "miniflare": "4.20260730.0"
+  },
+  "overrides": {
+    "workerd": "1.20261004.1"
+  }
+}

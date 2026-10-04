@@ -25,6 +25,8 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 // Why: the local controller checks SSH and SFTP with a 60 s protocol deadline.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(65);
 const HTTP_MARKER: &str = "flareway-recovery-http";
+// Why: matches the controller's human-assisted login budget, below the pending-login lifetime.
+const BROWSER_DEADLINE: Duration = Duration::from_mins(8);
 
 #[derive(Deserialize)]
 struct Envelope<T> {
@@ -70,6 +72,8 @@ struct Settings {
 enum Binding {
     #[serde(rename = "plain_text")]
     PlainText { name: String, text: String },
+    #[serde(rename = "secret_text")]
+    SecretText { name: String },
     #[serde(other)]
     Other,
 }
@@ -128,9 +132,21 @@ impl Inspector {
         let settings: Settings = self.get(&format!("workers/scripts/{name}/settings")).await?;
         let target = settings.bindings.iter().find_map(|binding| match binding {
             Binding::PlainText { name, text } if name == "TARGET" => Some(text),
-            Binding::PlainText { .. } | Binding::Other => None,
+            Binding::PlainText { .. } | Binding::SecretText { .. } | Binding::Other => None,
         });
         ensure!(target == Some(&state.quick.url()), "Worker TARGET does not match persisted credentials");
+        Ok(())
+    }
+
+    async fn check_secret_bindings(&self, name: &WorkerName, protected: bool) -> anyhow::Result<()> {
+        let settings: Settings = self.get(&format!("workers/scripts/{name}/settings")).await?;
+        for expected in ["RELAY_SECRET", "SSH_SECRET"] {
+            let present = settings
+                .bindings
+                .iter()
+                .any(|binding| matches!(binding, Binding::SecretText { name } if name == expected));
+            ensure!(present == protected, "unexpected encrypted binding presence: {expected}");
+        }
         Ok(())
     }
 }
@@ -138,6 +154,16 @@ impl Inspector {
 #[tokio::test]
 #[ignore = "needs account credentials; creates and deletes one flareway-test- Worker; run tools/live_relay.py"]
 async fn live_relay_reuses_state_and_recovers() -> anyhow::Result<()> {
+    run_fixture(false).await
+}
+
+#[tokio::test]
+#[ignore = "needs account credentials; run tools/live_relay.py --auth; deletes the exact disposable Worker"]
+async fn live_relay_authentication() -> anyhow::Result<()> {
+    run_fixture(true).await
+}
+
+async fn run_fixture(authentication: bool) -> anyhow::Result<()> {
     let account = parse_account(&std::env::var("CLOUDFLARE_ACCOUNT_ID")?)?;
     let token = std::env::var("CLOUDFLARE_API_TOKEN")?;
     let name: WorkerName = format!("flareway-test-{}", Uuid::new_v4().simple()).parse()?;
@@ -145,7 +171,13 @@ async fn live_relay_reuses_state_and_recovers() -> anyhow::Result<()> {
     let cli =
         crate::Cli::try_parse_from(["flareway", "--log-dir", &logs, "serve", "--name", name.as_str(), "--http", "1"])?;
     crate::logging::init(&cli.logging, "live-relay", "info")?;
-    let http = reqwest::Client::builder().timeout(REQUEST_DEADLINE).build()?;
+    let request_deadline = if std::env::var_os("FLAREWAY_LIVE_BROWSER").is_some() {
+        BROWSER_DEADLINE + REQUEST_DEADLINE
+    } else {
+        REQUEST_DEADLINE
+    };
+    let http =
+        reqwest::Client::builder().timeout(request_deadline).redirect(reqwest::redirect::Policy::none()).build()?;
     let credentials = Credentials { account_id: account.simple().to_string(), api_token: token };
     let relay = Relay::new(CloudflareApi::new(http.clone(), credentials.clone()));
     let inspector = Inspector { http: http.clone(), credentials };
@@ -156,7 +188,11 @@ async fn live_relay_reuses_state_and_recovers() -> anyhow::Result<()> {
     info!(worker = %name, %url, "starting disposable relay recovery test");
 
     let result = async {
-        exercise(root.path(), account, &name, &url, &http, &relay, &inspector).await?;
+        if authentication {
+            exercise_auth(root.path(), account, &name, &url, &http, &relay, &inspector).await?;
+        } else {
+            exercise(root.path(), account, &name, &url, &http, &relay, &inspector).await?;
+        }
         verify_cleanup(root.path(), account, &name, &inspector).await
     }
     .await;
@@ -284,12 +320,18 @@ async fn run_lifetime(
             ssh: Some(std::env::var("FLAREWAY_LIVE_SSH")?.parse()?),
         },
         public_url: url.clone(),
+        auth: AuthConfig::load(auth_args(phase)?)?,
     };
     let shutdown = CancellationToken::new();
     let _cancel_on_exit = shutdown.clone().drop_guard();
     let running = supervise(&runtime, shutdown.clone());
     tokio::pin!(running);
-    let checks = timeout(STARTUP_DEADLINE, async {
+    let deadline = if phase == "otp" && std::env::var_os("FLAREWAY_LIVE_BROWSER").is_some() {
+        STARTUP_DEADLINE + BROWSER_DEADLINE
+    } else {
+        STARTUP_DEADLINE
+    };
+    let checks = timeout(deadline, async {
         check_services(&runtime, phase, previous_hostname).await?;
         if phase == "initial" {
             let output = cleanup_process(root, name, None).await?;
@@ -319,18 +361,72 @@ async fn run_lifetime(
     Ok(state)
 }
 
+async fn exercise_auth(
+    root: &Path,
+    account: Uuid,
+    name: &WorkerName,
+    url: &Uri,
+    http: &reqwest::Client,
+    relay: &Relay,
+    inspector: &Inspector,
+) -> anyhow::Result<()> {
+    let public = run_lifetime(root, account, name, url, http, relay, "initial", None).await?;
+    let secret = run_lifetime(root, account, name, url, http, relay, "secret", None).await?;
+    ensure!(secret.quick == public.quick, "SSH protection changed public quick credentials");
+    ensure!(secret.relay_secret.is_some(), "SSH protection omitted relay provenance");
+    ensure!(secret.deployed_fingerprint != public.deployed_fingerprint, "SSH settings did not redeploy");
+    inspector.check_secret_bindings(name, true).await?;
+    let otp = run_lifetime(root, account, name, url, http, relay, "otp", Some(&secret.quick.hostname)).await?;
+    ensure!(otp.quick.auth_mode == AuthMode::Otp, "OTP was not requested from the broker API");
+    ensure!(
+        otp.quick.credentials.tunnel_id != public.quick.credentials.tunnel_id,
+        "broker mode reused a public tunnel"
+    );
+    inspector.check_target(name, &otp).await?;
+    let public_again =
+        run_lifetime(root, account, name, url, http, relay, "public-again", Some(&otp.quick.hostname)).await?;
+    ensure!(public_again.quick.auth_mode == AuthMode::Public, "disabling OTP retained broker mode");
+    ensure!(
+        public_again.quick.credentials.tunnel_id != otp.quick.credentials.tunnel_id,
+        "disabling OTP reused protected credentials"
+    );
+    ensure!(public_again.relay_secret.is_none(), "disabling protection retained relay proof");
+    inspector.check_target(name, &public_again).await?;
+    inspector.check_secret_bindings(name, false).await?;
+    let deployments = inspector.deployments(name).await?;
+    ensure!(deployments.deployments.len() == 4, "auth changes should create one deployment each");
+    info!("public, SSH-protected, OTP-protected and restored public sessions verified on the same relay URL");
+    Ok(())
+}
+
+fn auth_args(phase: &str) -> anyhow::Result<AuthArgs> {
+    match phase {
+        "initial" | "reuse" | "recovery" | "public-again" => Ok(AuthArgs::default()),
+        "secret" => Ok(AuthArgs {
+            allow_email: vec![],
+            ssh_secret_file: Some(std::env::var("FLAREWAY_LIVE_SECRET_FILE")?.into()),
+        }),
+        "otp" => Ok(AuthArgs {
+            allow_email: vec![std::env::var("FLAREWAY_LIVE_EMAIL")?.parse()?],
+            ssh_secret_file: Some(std::env::var("FLAREWAY_LIVE_SECRET_FILE")?.into()),
+        }),
+        _ => anyhow::bail!("unknown live-test phase"),
+    }
+}
+
 async fn check_services(runtime: &Runtime, phase: &str, previous_hostname: Option<&str>) -> anyhow::Result<()> {
     loop {
-        let checkpoint_ready = runtime
-            .store
-            .load()?
-            .is_some_and(|state| !state.needs_deploy() && previous_hostname != Some(state.quick.hostname.as_str()));
+        let checkpoint_ready = runtime.store.load()?.is_some_and(|state| {
+            let settings =
+                RelaySettings { relay_secret: state.relay_secret.clone(), ssh_secret: runtime.auth.ssh_secret.clone() };
+            !state.needs_deploy(&settings.fingerprint()) && previous_hostname != Some(state.quick.hostname.as_str())
+        });
         if checkpoint_ready {
             let response = runtime.http.get(runtime.public_url.to_string()).send().await?;
             let status = response.status();
             let offline = response.headers().get("x-flareway-offline-reason").cloned();
             let body = response.text().await?;
-            if status.is_success() && body == HTTP_MARKER {
+            if (phase == "otp" && status == http::StatusCode::FOUND) || (status.is_success() && body == HTTP_MARKER) {
                 break;
             }
             warn!(phase, %status, ?offline, "relay has not reached the HTTP origin yet");
@@ -339,6 +435,11 @@ async fn check_services(runtime: &Runtime, phase: &str, previous_hostname: Optio
     }
     let host = runtime.public_url.host().context("relay URL has no hostname")?;
     wait_until_ready(host, &Lookup::System, READY_DEADLINE).await?;
+    if matches!(phase, "secret" | "otp") {
+        let state = runtime.store.load()?.context("protected state missing")?;
+        let direct = runtime.http.get(state.quick.url()).send().await?;
+        ensure!(direct.status() == http::StatusCode::FORBIDDEN, "direct quick URL bypassed protection");
+    }
     let controller = std::env::var("FLAREWAY_LIVE_CONTROLLER")?.parse::<reqwest::Url>()?;
     ensure!(controller.scheme() == "http" && controller.host_str() == Some("127.0.0.1"), "controller must be local");
     let response = runtime

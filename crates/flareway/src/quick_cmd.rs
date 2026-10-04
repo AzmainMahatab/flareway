@@ -21,7 +21,7 @@ pub async fn run(args: QuickArgs) -> anyhow::Result<()> {
 async fn run_command(args: QuickArgs, shutdown: CancellationToken) -> anyhow::Result<()> {
     let http = http_client()?;
     let Some(quick) = session::unless_cancelled(&shutdown, async {
-        quick::provision(&http).await.context("provisioning a quick tunnel")
+        quick::provision(&http, quick::AuthMode::Public).await.context("provisioning a quick tunnel")
     })
     .await?
     else {
@@ -33,7 +33,7 @@ async fn run_command(args: QuickArgs, shutdown: CancellationToken) -> anyhow::Re
     let credentials = quick.credentials.clone();
     session::run(credentials, ingress, shutdown, move || async move {
         wait_until_ready(&quick.hostname, &Lookup::Cloudflare, READY_DEADLINE).await?;
-        for line in args.expose.announcement(&public_url)? {
+        for line in args.expose.announcement(&public_url, false)? {
             // Why: URL and SSH announcements are the command's data output, separate from diagnostics.
             println!("{line}");
         }

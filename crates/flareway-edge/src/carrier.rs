@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use flareway_auth::{SSH_SECRET_HEADER, Secret};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use http::Uri;
@@ -19,6 +20,7 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_util::sync::CancellationToken;
 
@@ -40,7 +42,10 @@ pub enum CarrierError {
 }
 
 /// Opens a carrier WebSocket to an `https://` URL.
-pub async fn connect(url: &Uri) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
+pub async fn connect(
+    url: &Uri,
+    secret: Option<&Secret>,
+) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
     let invalid = || CarrierError::InvalidUrl(url.to_string());
     if url.scheme_str() != Some("https") {
         return Err(invalid());
@@ -58,8 +63,23 @@ pub async fn connect(url: &Uri) -> Result<WebSocketStream<TlsStream<TcpStream>>,
         .path_and_query(url.path_and_query().map_or("/", http::uri::PathAndQuery::as_str))
         .build()
         .map_err(|_| invalid())?;
-    let (socket, _response) = tokio_tungstenite::client_async(ws_url, tls).await?;
+    let request = handshake_request(ws_url, secret)?;
+    let (socket, _response) = tokio_tungstenite::client_async(request, tls).await?;
     Ok(socket)
+}
+
+fn handshake_request(
+    url: Uri,
+    secret: Option<&Secret>,
+) -> Result<tungstenite::handshake::client::Request, CarrierError> {
+    let mut request = url.into_client_request()?;
+    if let Some(secret) = secret {
+        let mut value =
+            http::HeaderValue::from_str(secret.expose()).expect("invariant: secrets contain only visible ASCII");
+        value.set_sensitive(true);
+        request.headers_mut().insert(SSH_SECRET_HEADER, value);
+    }
+    Ok(request)
 }
 
 fn public_tls_config() -> Arc<ClientConfig> {
@@ -197,6 +217,16 @@ fn is_closed(err: &tungstenite::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handshake_carries_the_secret_only_in_a_sensitive_header() {
+        let secret = Secret::random().expect("secret");
+        let url = "wss://relay.example/.flareway/ssh".parse().expect("URL");
+        let request = handshake_request(url, Some(&secret)).expect("handshake");
+        assert_eq!(request.headers()[SSH_SECRET_HEADER].to_str().expect("header"), secret.expose());
+        assert!(request.headers()[SSH_SECRET_HEADER].is_sensitive());
+        assert!(!format!("{request:?}").contains(secret.expose()));
+    }
     use tokio::io::duplex;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
@@ -342,6 +372,6 @@ mod tests {
     #[tokio::test]
     async fn rejects_non_https_urls() {
         let url: Uri = "http://example.com/x".parse().expect("valid uri");
-        assert!(matches!(connect(&url).await, Err(CarrierError::InvalidUrl(_))));
+        assert!(matches!(connect(&url, None).await, Err(CarrierError::InvalidUrl(_))));
     }
 }

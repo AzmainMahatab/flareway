@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use flareway_auth::Secret;
 use flareway_edge::quick::QuickTunnel;
 use flareway_relay::worker::WorkerName;
 use serde::{Deserialize, Serialize};
@@ -16,11 +17,16 @@ use uuid::Uuid;
 pub struct ServeState {
     pub quick: QuickTunnel,
     pub deployed_hostname: Option<String>,
+    #[serde(default)]
+    pub relay_secret: Option<Secret>,
+    #[serde(default)]
+    pub deployed_fingerprint: Option<String>,
 }
 
 impl ServeState {
-    pub fn needs_deploy(&self) -> bool {
+    pub fn needs_deploy(&self, fingerprint: &str) -> bool {
         self.deployed_hostname.as_deref() != Some(self.quick.hostname.as_str())
+            || self.deployed_fingerprint.as_deref() != Some(fingerprint)
     }
 }
 
@@ -28,6 +34,7 @@ pub struct StateStore {
     path: PathBuf,
     // Why: the OS lock lasts for the serve lifetime and is released even if the process crashes.
     _lock: File,
+    private_files: crate::platform::PrivateFiles,
 }
 
 impl StateStore {
@@ -43,7 +50,7 @@ impl StateStore {
             .open(directory.join(format!("{name}.lock")))
             .context("opening the tunnel state lock")?;
         lock.try_lock().context("locking the tunnel state; another serve process may own this account and name")?;
-        Ok(Self { path, _lock: lock })
+        Ok(Self { path, _lock: lock, private_files: crate::platform::PrivateFiles::resolve()? })
     }
 
     pub fn load(&self) -> anyhow::Result<Option<ServeState>> {
@@ -62,6 +69,7 @@ impl StateStore {
         let directory = self.path.parent().expect("invariant: state paths have an account directory");
         // Why: a same-directory temporary file makes replacement atomic and leaves existing state intact on failure.
         let mut file = NamedTempFile::new_in(directory).context("creating temporary tunnel state")?;
+        self.private_files.protect(file.path()).context("protecting tunnel credentials")?;
         serde_json::to_writer_pretty(&mut file, state).context("serializing tunnel state")?;
         file.as_file().sync_all().context("syncing tunnel state")?;
         file.persist(&self.path).context("replacing saved tunnel state")?;
@@ -88,6 +96,7 @@ mod tests {
         ServeState {
             quick: QuickTunnel {
                 hostname: host.into(),
+                auth_mode: flareway_edge::quick::AuthMode::Public,
                 credentials: TunnelCredentials {
                     account_tag: "test-account".into(),
                     tunnel_id: Uuid::from_u128(1),
@@ -95,6 +104,8 @@ mod tests {
                 },
             },
             deployed_hostname: None,
+            relay_secret: None,
+            deployed_fingerprint: None,
         }
     }
 
@@ -107,12 +118,13 @@ mod tests {
         let mut first = state("first.trycloudflare.com");
         store.save(&first).expect("save credentials");
         first.deployed_hostname = Some(first.quick.hostname.clone());
+        first.deployed_fingerprint = Some("test-deployment".into());
         store.save(&first).expect("save deployment");
         drop(store);
         let store = StateStore::open(directory.path(), Uuid::from_u128(2), &name).expect("reopen");
         let loaded = store.load().expect("read").expect("state");
         assert_eq!(loaded.quick, first.quick);
-        assert!(!loaded.needs_deploy());
+        assert!(!loaded.needs_deploy("test-deployment"));
         let second = state("second.trycloudflare.com");
         store.save(&second).expect("replace");
         assert_eq!(store.load().expect("read").expect("state").quick, second.quick);
@@ -139,13 +151,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_changed_hostname_needs_deployment() {
+    fn changed_hostname_or_settings_need_deployment() {
         let mut state = state("first.trycloudflare.com");
-        assert!(state.needs_deploy());
+        assert!(state.needs_deploy("test-deployment"));
         state.deployed_hostname = Some(state.quick.hostname.clone());
-        assert!(!state.needs_deploy());
+        state.deployed_fingerprint = Some("test-deployment".into());
+        assert!(!state.needs_deploy("test-deployment"));
+        assert!(state.needs_deploy("changed-settings"));
         state.quick.hostname = "second.trycloudflare.com".into();
-        assert!(state.needs_deploy());
+        assert!(state.needs_deploy("test-deployment"));
     }
 
     #[test]
@@ -160,5 +174,20 @@ mod tests {
         assert!(StateStore::open(directory.path(), Uuid::nil(), &name).is_err());
         drop(store);
         assert!(StateStore::open(directory.path(), Uuid::nil(), &name).is_ok());
+    }
+
+    #[test]
+    fn previous_public_state_is_preserved_and_new_secrets_are_redacted() {
+        let mut json = serde_json::to_value(state("test.trycloudflare.com")).expect("state");
+        let object = json.as_object_mut().expect("object");
+        object.remove("relay_secret");
+        object.remove("deployed_fingerprint");
+        object["quick"].as_object_mut().expect("quick").remove("auth_mode");
+        let mut state: ServeState = serde_json::from_value(json).expect("old state");
+        assert_eq!(state.quick.auth_mode, flareway_edge::quick::AuthMode::Public);
+        assert!(state.needs_deploy("new-script"));
+        let proof = Secret::random().expect("proof");
+        state.relay_secret = Some(proof.clone());
+        assert!(!format!("{state:?}").contains(proof.expose()));
     }
 }

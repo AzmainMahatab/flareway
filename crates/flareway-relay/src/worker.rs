@@ -2,10 +2,14 @@
 
 use std::str::FromStr;
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use flareway_auth::Secret;
 use http::Uri;
 use reqwest::Method;
 use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::api::{ApiError, CloudflareApi};
 
@@ -15,6 +19,27 @@ const MAIN_MODULE: &str = "relay.js";
 const COMPATIBILITY_DATE: &str = "2026-09-01";
 /// Tag on every Worker flareway uploads, so cleanup never touches anything else in the account.
 pub const WORKER_TAG: &str = "flareway";
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RelaySettings {
+    pub relay_secret: Option<Secret>,
+    pub ssh_secret: Option<Secret>,
+}
+
+impl RelaySettings {
+    /// Includes executable content and secrets so unchanged hostnames do not hide deployment changes.
+    ///
+    /// # Panics
+    /// Only if serialization of the plain settings fields fails.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(RELAY_SCRIPT);
+        hash.update(COMPATIBILITY_DATE);
+        hash.update(serde_json::to_vec(self).expect("invariant: relay settings contain serializable secrets"));
+        URL_SAFE_NO_PAD.encode(hash.finalize())
+    }
+}
 // Why: Workers script names are DNS labels on workers.dev, limited to 63 characters.
 const MAX_WORKER_NAME: usize = 63;
 
@@ -60,7 +85,9 @@ impl std::fmt::Display for WorkerName {
 struct Metadata<'a> {
     main_module: &'a str,
     compatibility_date: &'a str,
-    bindings: [Binding<'a>; 1],
+    bindings: Vec<Binding<'a>>,
+    // Why: version uploads replace the full binding set; omitted secrets must disappear when protection is disabled.
+    keep_bindings: [&'a str; 0],
     tags: [&'a str; 1],
 }
 
@@ -87,6 +114,23 @@ struct AccountSubdomain {
 struct Script {
     id: String,
     tags: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct UploadedVersion {
+    id: Uuid,
+}
+
+#[derive(Serialize)]
+struct Deployment {
+    strategy: &'static str,
+    versions: [DeploymentVersion; 1],
+}
+
+#[derive(Serialize)]
+struct DeploymentVersion {
+    version_id: Uuid,
+    percentage: u8,
 }
 
 fn verify_owner(scripts: &[Script], name: &WorkerName) -> Result<bool, ApiError> {
@@ -120,12 +164,22 @@ impl Relay {
     /// # Panics
     ///
     /// Never in practice: the only `expect` serializes a struct of plain strings to JSON.
-    pub async fn deploy(&self, name: &WorkerName, target: &Uri) -> Result<(), ApiError> {
+    pub async fn deploy(&self, name: &WorkerName, target: &Uri, settings: &RelaySettings) -> Result<(), ApiError> {
+        let scripts: Vec<Script> =
+            self.api.send("check relay ownership", self.api.account_request(Method::GET, "workers/scripts")).await?;
+        let exists = verify_owner(&scripts, name)?;
         let target = target.to_string();
+        let mut bindings = vec![Binding { kind: "plain_text", name: "TARGET", text: target.trim_end_matches('/') }];
+        for (name, secret) in [("RELAY_SECRET", &settings.relay_secret), ("SSH_SECRET", &settings.ssh_secret)] {
+            if let Some(secret) = secret {
+                bindings.push(Binding { kind: "secret_text", name, text: secret.expose() });
+            }
+        }
         let metadata = Metadata {
             main_module: MAIN_MODULE,
             compatibility_date: COMPATIBILITY_DATE,
-            bindings: [Binding { kind: "plain_text", name: "TARGET", text: target.trim_end_matches('/') }],
+            bindings,
+            keep_bindings: [],
             tags: [WORKER_TAG],
         };
         let metadata = serde_json::to_string(&metadata).expect("invariant: metadata is plain serializable data");
@@ -133,8 +187,24 @@ impl Relay {
             MAIN_MODULE,
             Part::text(RELAY_SCRIPT).file_name(MAIN_MODULE).mime_str("application/javascript+module")?,
         );
-        let upload = self.api.account_request(Method::PUT, &format!("workers/scripts/{name}")).multipart(form);
-        self.api.send_unit("upload the relay Worker", upload).await?;
+        if exists {
+            let upload =
+                self.api.account_request(Method::POST, &format!("workers/scripts/{name}/versions")).multipart(form);
+            let version: UploadedVersion = self.api.send("upload the relay version", upload).await?;
+            let deployment = Deployment {
+                strategy: "percentage",
+                versions: [DeploymentVersion { version_id: version.id, percentage: 100 }],
+            };
+            let deploy = self
+                .api
+                .account_request(Method::POST, &format!("workers/scripts/{name}/deployments"))
+                .json(&deployment);
+            self.api.send_unit("deploy the relay version", deploy).await?;
+        } else {
+            // Why: Cloudflare's version API requires an existing Worker; its initial upload creates and deploys it.
+            let upload = self.api.account_request(Method::PUT, &format!("workers/scripts/{name}")).multipart(form);
+            self.api.send_unit("create the relay Worker", upload).await?;
+        }
 
         let toggle = SubdomainToggle { enabled: true, previews_enabled: false };
         let enable = self.api.account_request(Method::POST, &format!("workers/scripts/{name}/subdomain")).json(&toggle);
@@ -163,6 +233,18 @@ pub fn relay_url(name: &WorkerName, account_subdomain: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_changes_invalidate_the_deployment_checkpoint() {
+        let public = RelaySettings::default();
+        let protected = RelaySettings { relay_secret: Some(Secret::random().expect("proof")), ssh_secret: None };
+        assert_ne!(public.fingerprint(), protected.fingerprint());
+        let mut changed = protected.clone();
+        changed.ssh_secret = Some(Secret::random().expect("SSH key"));
+        assert_ne!(protected.fingerprint(), changed.fingerprint());
+        assert_eq!(changed.fingerprint(), changed.fingerprint());
+        assert!(!format!("{changed:?}").contains(changed.ssh_secret.as_ref().expect("secret").expose()));
+    }
 
     #[test]
     fn cleanup_requires_an_exact_name_and_ownership_tag() {
@@ -198,7 +280,8 @@ mod tests {
         let metadata = Metadata {
             main_module: MAIN_MODULE,
             compatibility_date: COMPATIBILITY_DATE,
-            bindings: [Binding { kind: "plain_text", name: "TARGET", text: "https://x.trycloudflare.com" }],
+            bindings: vec![Binding { kind: "plain_text", name: "TARGET", text: "https://x.trycloudflare.com" }],
+            keep_bindings: [],
             tags: [WORKER_TAG],
         };
         let json: serde_json::Value = serde_json::to_value(&metadata).expect("serializable");
@@ -206,5 +289,6 @@ mod tests {
         assert_eq!(json["bindings"][0]["type"], "plain_text");
         assert_eq!(json["bindings"][0]["name"], "TARGET");
         assert_eq!(json["tags"][0], "flareway");
+        assert_eq!(json["keep_bindings"], serde_json::json!([]));
     }
 }

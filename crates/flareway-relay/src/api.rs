@@ -11,7 +11,7 @@ const MAX_ERROR_BODY_CHARS: usize = 300;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
-    #[error("Worker {0} is not tagged as owned by flareway; refusing to delete it")]
+    #[error("Worker {0} is not tagged as owned by flareway; refusing to modify it")]
     UnmanagedWorker(String),
     #[error("Cloudflare API request failed: {0}")]
     Transport(#[from] reqwest::Error),

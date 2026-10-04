@@ -23,10 +23,12 @@ account, and only for the fixed URL. Quick tunnels need no account at all.
 - **Steps:**
   1. Read the account's `workers.dev` subdomain. This fails fast on a bad token.
   2. Load saved quick-tunnel credentials for this account and `NAME`, or provision and save a tunnel when no state
-     exists. Run 4 HA connections.
-  3. After the first registration, upload the Worker `NAME` only when its hostname differs from the last successful
-     deployment (including an initial deployment). Set `TARGET` to the quick tunnel URL, tag it `flareway`, and
-     enable its `workers.dev` route. Save the deployed hostname after both API operations succeed.
+     exists. Replace saved credentials when their broker mode differs from the requested HTTP policy. Run 4 HA connections.
+  3. After the first registration, upload the Worker `NAME` when its hostname or deployment fingerprint differs
+     from the last successful deployment. The fingerprint includes the embedded script, compatibility date and
+     secret bindings. Require the exact Worker's `flareway` tag if it exists. An initial upload creates a new
+     Worker; updates upload and deploy a complete version without inherited bindings. Set `TARGET`, tag it
+     `flareway`, enable `workers.dev`, then save the checkpoint.
   4. Wait until `/.flareway/ready` on the fixed URL has answered `204` for 15 s with no failure (deadline 120 s).
   5. Print `HTTP: https://NAME.SUB.workers.dev` and/or the `ssh` command line.
 - **Recovery:** a permanent registration refusal of saved credentials or a tunnel that already registered
@@ -34,10 +36,10 @@ account, and only for the fixed URL. Quick tunnels need no account at all.
   A freshly provisioned tunnel refused before any registration exits non-zero, preventing a provisioning loop.
   Transient connection failures reuse credentials with backoff. Provisioning, state, deployment and readiness
   failures are reported rather than triggering credential replacement.
-- **State:** `<state-root>/tunnels/<account-id>/<NAME>.json` stores the quick hostname and credentials plus the last
-  deployed hostname. Replacement is atomic. The command holds a nonblocking OS lock on `<NAME>.lock` for its
+- **State:** `<state-root>/tunnels/<account-id>/<NAME>.json` stores the quick hostname, credentials, broker mode,
+  relay proof and deployment checkpoint. Replacement is atomic. The command holds a nonblocking OS lock on `<NAME>.lock` for its
   lifetime. Missing files are expected; malformed or unreadable files are errors. Unix account directories use
-  mode `0700`, and the temporary credential file uses `0600`; Windows inherits the user's directory ACL.
+  mode `0700`, and credential files use `0600`; Windows files grant only the owner, SYSTEM and Administrators.
   Deployment state assumes the Worker remains under flareway's control. If it is edited or deleted externally,
   remove this name's state file while flareway is stopped to force provisioning and deployment on the next run.
 - **Exit:** Ctrl-C cancels setup and publishing, unregisters the tunnel, and exits 0. Deploy and readiness failures
@@ -52,6 +54,41 @@ account, and only for the fixed URL. Quick tunnels need no account at all.
 - **101 responses** are returned untouched.
 - **Responses without `x-flareway-connector`** get the 502 offline page, with `x-flareway-offline-reason`.
   Otherwise the marker is stripped, and a `Location` header on the tunnel host is rewritten to the fixed host.
+
+### HTTP authentication and SSH shared secrets
+
+`serve --allow-email RULE` requires `--http`; repeat it for up to 100 rules. A rule is a normalized bare ASCII
+email address or `*@domain`; domain rules match that exact DNS domain, excluding subdomains. With no rules,
+HTTP remains public. OTP tunnels are provisioned with `auth_mode: "otp"`; switching broker mode replaces the
+quick tunnel before registration. The fixed relay name remains unchanged.
+
+`--ssh-secret-file PATH` on `serve` requires `--ssh`. On `proxy` and `ssh add`, it supplies the client secret.
+The file contains 32–256 visible ASCII bytes plus an optional LF or CRLF. Secrets are absent from argv,
+diagnostics and managed SSH metadata; profiles store a canonical absolute file path. The Worker keeps secrets
+in encrypted `secret_text` bindings and compares SHA-256 digests using the native constant-time comparison.
+The gate matches `/.flareway/ssh` and whole descendant segments and refuses incorrect keys with `403`.
+
+When either option is enabled, origin traffic requires a connector-generated relay proof and the relay host.
+The Worker overwrites those headers and strips the client SSH key before forwarding; the HTTP origin adapter
+removes authentication headers and cookies in every mode. Direct quick-host access receives `403`.
+Readiness remains public; the broker callback is separately authenticated by its assertion.
+
+For an unauthenticated HTTP GET/HEAD, the connector creates a ten-minute state and independent random browser
+binding, then redirects to the Cloudflare broker. Other HTTP methods and application WebSockets receive `401`
+until the browser signs in. Only actual TCP routes are exempt from HTTP authentication.
+
+The callback is exactly `POST /.cloudflared/qt-auth/callback` on the quick host, without a query, with a form body
+at most 4 KiB containing exactly `state` and `assertion`. Its ES256 JWT must have the broker issuer and audience,
+the matching state/host/type, an allowed email, a valid Access identity expiry, and an assertion lifetime at most
+120 seconds. Expiry is strict; `iat`/`nbf` allow 30 seconds of future clock skew. The fixed broker JWKS endpoint
+has a five-second timeout, 1 MiB body bound, 24-hour cache and one-minute unknown-key refresh cooldown.
+
+A valid callback returns a `200` HTML landing page navigating to the fixed host's `/.flareway/auth/finish`.
+The ticket lasts 60 seconds, requires its corresponding browser cookie, and is consumed once. Finish sets a
+Secure, HttpOnly, SameSite=Lax, host-only session cookie and redirects to the original local path/query.
+Sessions last at most four hours or the remaining Access identity lifetime, whichever is shorter. Pending
+states, tickets and sessions live in bounded process-local stores shared by all HA connections; restart ends
+them. Authentication responses use `no-store` and `no-referrer`.
 
 ### `flareway quick`
 
@@ -77,7 +114,7 @@ account, and only for the fixed URL. Quick tunnels need no account at all.
 
 ### `flareway proxy`
 
-`flareway proxy TARGET` bridges stdin and stdout to a carrier WebSocket.
+`flareway proxy TARGET [--ssh-secret-file PATH]` bridges stdin and stdout to a carrier WebSocket.
 
 - **`TARGET`** is either a hostname, meaning `https://HOST/.flareway/ssh`, or an `https://` URL. A URL with no path,
   or with just `/`, gets the SSH path; a URL with any other path is used as given. Any other scheme is an error.
@@ -91,8 +128,9 @@ account, and only for the fixed URL. Quick tunnels need no account at all.
 
 ### SSH profile commands
 
-`flareway ssh add ALIAS TARGET [--user USER] [--identity-file PATH] [--config PATH] [--program PATH]` upserts an
-alias; `flareway ssh remove ALIAS [--config PATH]` removes it. `TARGET` follows the proxy command's contract.
+`flareway ssh add ALIAS TARGET [--user USER] [--identity-file PATH] [--ssh-secret-file PATH] [--config PATH]
+[--program PATH]` upserts an alias; `flareway ssh remove ALIAS [--config PATH]` removes it. `TARGET` follows
+the proxy command's contract.
 Aliases start with a lowercase letter or digit and contain lowercase letters, digits, dots, hyphens or underscores.
 Executable and identity paths are resolved to existing absolute paths. The executable defaults to the current binary.
 
@@ -105,7 +143,7 @@ prevent different processes acquiring different lock inodes. External editors do
 
 Control characters, Host patterns, malformed metadata, modified managed content, moved/duplicated Include markers,
 symlink files and nonregular files fail explicitly. Include paths reject glob/percent characters and `${...}`;
-identity paths reject `${...}`. Proxy arguments use the platform's command grammar and literal percents are
+identity and secret-file paths reject `${...}`. Proxy arguments use the platform's command grammar and literal percents are
 escaped for OpenSSH. Config/Include files are atomically replaced from synced, protected temporary files. Unix
 files use `0600`; Windows ACL inheritance is removed, with full access for the current user, SYSTEM and
 Administrators. Newly created Unix config directories use `0700`; existing parent directory permissions are preserved.

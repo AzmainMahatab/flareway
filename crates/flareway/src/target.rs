@@ -1,5 +1,5 @@
-use crate::expose::SSH_PATH;
 use anyhow::Context;
+use flareway_edge::service::SSH_PATH;
 use http::Uri;
 use http::uri::{Authority, PathAndQuery, Scheme};
 use std::str::FromStr;

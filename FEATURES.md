@@ -6,7 +6,7 @@
 - **Fixed free URL:** `flareway serve --name N` gives `https://N.<account>.workers.dev`:
   - A relay Worker is deployed through the REST API. Saved quick-tunnel credentials are reused on restart;
     permanent registration refusal provisions a replacement and re-points the same Worker. An unchanged,
-    successfully deployed target needs no upload. It needs a free account and a token with Workers Scripts: Edit.
+    successfully deployed target and settings need no upload. It needs a free account and a token with Workers Scripts: Edit.
   - The Worker forwards `X-Forwarded-Host` and `X-Forwarded-Proto`, and the client IP as `X-Flareway-Client-IP`.
   - It rewrites redirects that point at the tunnel hostname onto the fixed host.
   - WebSockets (and so SSH) pass through untouched.
@@ -34,11 +34,19 @@
 - **Graceful stop:** Ctrl-C unregisters every connection and drains in-flight requests for up to 30 s.
 - **Persistent state:** atomic credential and deployment-state replacement, isolated per account and Worker name,
   with an OS lock preventing simultaneous owners. Missing state provisions a tunnel; malformed state is an error.
+- **Email OTP:** `serve --allow-email RULE` protects HTTP through Cloudflare's quick-tunnel broker. Exact addresses
+  and exact-domain wildcards are supported. Login tickets are browser-bound and single-use; sessions are capped
+  at four hours and the Access identity expiry. Broker signature, issuer, audience, hostname, state and email
+  policy are checked before login. Authentication headers and cookies are removed before forwarding to HTTP.
+- **SSH shared secret:** `serve`, `proxy` and `ssh add` accept `--ssh-secret-file`. The relay rejects missing/wrong
+  secrets before connecting upstream; SSH keys still authenticate normally. Profiles store only a file path.
+- **Protected origins:** optional protection requires a relay proof before any origin service, blocking direct
+  quick-host bypass. Readiness and the signed broker callback have explicit exceptions. Tunnel state files have
+  private permissions on both Unix and Windows.
 - **Diagnostics:** independently filtered stderr and daily rotating file logs, with configurable location and retention.
 - **Post-quantum TLS** to the edge (X25519MLKEM768 is preferred).
 
 ## Planned
 
 See [docs/ROADMAP.md](docs/ROADMAP.md):
-- email-OTP protection;
 - the QUIC transport.

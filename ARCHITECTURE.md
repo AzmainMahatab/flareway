@@ -16,7 +16,8 @@
 |---|---|
 | `flareway-proto` | Code generated from `proto/*.capnp` (the `cloudflared` tunnel RPC and Cap'n Proto `rpc.capnp`). Committed; regenerate with `scripts/gen-proto.sh`. |
 | `flareway-edge` | The connector library. It has no CLI, config files or global state, so it runs the same in a daemon, a test or another program. |
-| `flareway-relay` | The Cloudflare v4 REST client, scoped to one account, and the relay Worker (`relay.js`, embedded with `include_str!`): subdomain lookup, upload with the `TARGET` binding and the `flareway` tag, `workers.dev` enablement, delete. |
+| `flareway-auth` | Pure browser login transitions, typed email policy, secure cookies and secrets; an explicit broker key-resolution adapter and signature/claim validator. No edge transport, CLI, origin or filesystem dependency. |
+| `flareway-relay` | The Cloudflare v4 REST client, scoped to one account, and the relay Worker (`relay.js`, embedded with `include_str!`): subdomain lookup, upload with `TARGET`, optional encrypted secrets and the `flareway` tag, `workers.dev` enablement, delete. |
 | `flareway` | The binary: `serve`, `quick`, `proxy`, `ssh` and `cleanup`. `expose` holds origins and routes. `serve_cmd` composes recovery, storage and deployment; `session` owns cancellation. `ssh_config` renders profiles and owns their file transaction; `account` loads credentials; `target` parses carrier endpoints. `ready` probes readiness; `state` stores tunnel checkpoints and locks; `platform` supplies paths, command grammar and permissions; `logging` configures console/file sinks. |
 
 ## `flareway-edge` modules
@@ -60,7 +61,9 @@ bridge), see [docs/research/feasibility.md](docs/research/feasibility.md).
 - Stream handlers run in a `JoinSet` owned by that task, so dropping the connection aborts them.
 - The control stream runs as its own handler. It reports the registration result over a `oneshot` channel, then
   waits for the shared `CancellationToken` and unregisters.
-- There is no shared mutable state. The credentials, identity and ingress sit behind `Arc` and are immutable.
+- Credentials and ingress configuration sit behind `Arc` and are immutable. Optional authentication shares a
+  bounded login/session state machine under one short-lived mutex across all HA connections. No transition
+  awaits IO. Broker key refresh has its own async mutex so concurrent callbacks share one bounded fetch.
 - Each keeper owns its discovered address snapshot and retry state. A full unsuccessful address cycle triggers
   explicit rediscovery; no lock or refresh disrupts another keeper's healthy connection.
 - The CLI owns one interrupt future for the whole command. A session polls its tunnel and publisher together;
@@ -72,16 +75,34 @@ bridge), see [docs/research/feasibility.md](docs/research/feasibility.md).
 ## Credential and relay lifecycle
 
 `StateStore` locks a per-account, per-name lock file for the command lifetime. It loads validated `QuickTunnel`
-data and a separately recorded deployed hostname. Saving writes and syncs a same-directory temporary file,
+data, broker mode, relay proof and a deployment fingerprint. Saving protects, writes and syncs a same-directory temporary file,
 then atomically replaces the JSON file. This keeps partial writes from corrupting existing state.
 
 Saved credentials are tried before provisioning. A permanent refusal closes the old session before a replacement
 is provisioned and saved. Its first successful registration starts publishing: deployment happens only for a
-changed or previously undeployed hostname, and successful deployment is saved before readiness polling. Thus a
+changed hostname, relay script or secret bindings, and successful deployment is saved before readiness polling. Thus a
 restart after an interrupted deployment repeats an idempotent upload, while a restart after a completed deployment
 can skip it. A freshly provisioned tunnel refused before registration exits instead of repeatedly provisioning.
 
 See [ADR 007](docs/adr/007-credential-lifecycle.md) for the state and recovery boundaries.
+
+## Optional authentication
+
+`GuardedIngress` composes an inner ingress with relay provenance and optional email OTP. Readiness is public;
+only the exact broker callback accepts direct requests without the relay proof. HTTP sign-in and finish are
+connector services; actual TCP routes bypass email login while retaining the Worker SSH gate.
+
+The Worker owns `RELAY_SECRET` and `SSH_SECRET` as encrypted bindings. It overwrites provenance headers,
+checks the SSH key before an upstream fetch, and removes the client key. The guard validates its proof
+and relay host before dispatch. The HTTP origin adapter removes authentication headers and cookies in every
+mode, so stale browser cookies and bindings never reach HTTP or application WebSocket origins.
+
+The browser receives a pending cookie on the fixed host. The broker posts an assertion to the quick hostname;
+signature and policy verification produce a short-lived ticket and a 200 landing page. Navigation to the
+fixed host's finish endpoint requires both that ticket and the independent browser binding, consumes them,
+sets an opaque session cookie, and returns to the original local path. A quick host cannot set the fixed
+host's session cookie. Domain transitions stay in this small adapter; the flow kernel receives explicit time,
+random values and parsed paths and can run headlessly. See [ADR 009](docs/adr/009-optional-authentication.md).
 
 ## Client configuration and cleanup
 
