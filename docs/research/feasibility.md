@@ -4,6 +4,9 @@
 > The project name and repo aren't chosen yet. Read this whole file before writing code: it records the decisions, the
 > reasons for them, the reverse-engineered protocol, and live test results you would otherwise have to redo.
 
+> Rust relay review, 2026-10-05: see [Rust relay migration findings](rust-relay.md) for the current source scope,
+> generated JavaScript/Wasm distinction, free-plan budgets, tradeoffs and measurements needed before migration.
+
 ---
 
 ## 1. What we're building
@@ -38,7 +41,7 @@ The only real limitations are the Cloudflare free-tier limits in §9, and those 
 | D5 | **Rejected: Workers VPC.** | It is "free during open beta" (beta since 2025-09-25) with no post-beta pricing published. Precedent: Hyperdrive was beta-free, then **paid-only at GA**, and only gained a Free allowance a year later (April 2025). The user will not build on something whose free status may expire. |
 | D6 | **Rejected: Worker → `<tunnel-uuid>.cfargotunnel.com` directly** ("option B"). | Live test: the edge returns `403 "error code: 1102"` over both http and https. The hostname resolves only to the private ULA address `fd10:aec2:5dae::`. It's a dead end. |
 | D7 | **Rejected: compiling Go cloudflared to WASM.** | Mainline Go has no `wasip2` port (golang/go#65333, Backlog), and `wasip1` can't dial sockets. `wasmtime-py` itself ships a 22 MB native DLL. It gains nothing. |
-| D8 | **Write the relay Worker as about 10 lines of JS, embedded in the Rust binary** (`include_str!`), not `workers-rs`. | `workers-rs` still ships generated JS glue plus a wasm binary, adds a second toolchain and a bigger upload, and risks cold-start CPU against the 10 ms Free limit. It also needs re-verifying that pass-through stays native. Revisit only if the Worker gains real logic (auth, multiplexing). |
+| D8 | **Keep the relay Worker as a small JS module embedded in the Rust binary** (`include_str!`). | Rust/Wasm is feasible but adds build and packaging work without a measured runtime benefit. Startup and request CPU have separate limits; native pass-through appears possible through the SDK. See the [2026-10-05 review](rust-relay.md) before revisiting for substantial shared logic or Rust source consistency. |
 | D9 | **Start with the HTTP/2 transport and add QUIC (quinn) next.** | HTTP/2 was proven by the pure-Python spike and is simpler. QUIC is cloudflared's default, and libcfd shows it works in Rust with quinn and rustls. UDP and ICMP routing would need QUIC datagrams, but they're out of scope. |
 
 ### 2.1 Why Rust
