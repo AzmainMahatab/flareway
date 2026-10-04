@@ -1,0 +1,59 @@
+name: Cloudflared drift
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Why: weekly inspection catches upstream changes without daily source downloads; avoid the hourly peak.
+    - cron: "23 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudflared-drift
+  cancel-in-progress: false
+
+env:
+  # Why: this is the source revision reviewed for native QUIC and the current broker contracts (ADR 010).
+  CLOUDFLARED_BASELINE: 059f86a8ddde4f0d71fc97e85dc58522d8baa43a
+
+jobs:
+  drift:
+    runs-on: ubuntu-24.04
+    # Why: only a shallow checkout, one revision fetch and a source diff are required.
+    timeout-minutes: 10
+    steps:
+      - name: Check out current cloudflared
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: cloudflare/cloudflared
+          ref: master
+          path: scratch/cloudflared
+          persist-credentials: false
+      - name: Compare the reviewed protocol and broker sources
+        working-directory: scratch/cloudflared
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          git fetch --no-tags --depth=1 origin "$CLOUDFLARED_BASELINE"
+          git rev-parse HEAD
+          git diff --exit-code "$CLOUDFLARED_BASELINE" HEAD -- \
+            connection/control.go \
+            connection/header.go \
+            connection/http2.go \
+            connection/protocol.go \
+            connection/quic_connection.go \
+            connection/quic.go \
+            cmd/cloudflared/tunnel/quick_tunnel.go \
+            edgediscovery/ \
+            features/features.go \
+            quicktunnelauth/ \
+            quic/constants.go \
+            quic/safe_stream.go \
+            tlsconfig/cloudflare_ca.go \
+            tunnelrpc/proto/tunnelrpc.capnp \
+            tunnelrpc/proto/quic_metadata_protocol.capnp \
+            tunnelrpc/registration_client.go \
+            tunnelrpc/registration_server.go \
+            tunnelrpc/pogs/ \
+            tunnelrpc/quic/

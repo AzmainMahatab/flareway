@@ -47,8 +47,10 @@
   private permissions on both Unix and Windows.
 - **Diagnostics:** independently filtered stderr and daily rotating file logs, with configurable location and retention.
 - **Post-quantum TLS** to the edge (X25519MLKEM768 is preferred).
+- **Automation definitions:** CI, weekly upstream drift/live-edge checks, and release archives/checksums are supplied
+  in `.github/workflows/`. Workflow execution and platform build verification are pending; see [docs/CI.md](docs/CI.md).
 
 ## Planned
 
 See [docs/ROADMAP.md](docs/ROADMAP.md):
-- CI, protocol drift checks, scheduled live tests and release builds.
+- Execute the new workflows and verify their platform release builds.

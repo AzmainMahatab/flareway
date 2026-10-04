@@ -127,3 +127,15 @@ The platform adapter resolves paths, selects POSIX or Windows argument quoting a
 Cleanup holds the same tunnel-state lock as `serve`. The relay API checks the exact remote script's ownership tag
 before a non-forced delete. Local credentials are removed only after remote success or confirmed absence, and the
 lock file remains. See [ADR 008](docs/adr/008-client-configuration-and-cleanup.md) for boundaries and limitations.
+
+## Build and integration automation
+
+`rust-toolchain.toml` pins the compiler and components; Cargo and Bun consume their committed lockfiles.
+`.github/workflows/ci.yml` separates native Rust platform gates, the real workerd runtime tests and tooling lint.
+The release workflow calls those gates before compiling and packaging native binaries on matching runners.
+Release metadata comes from `cargo metadata`, and version tags are checked against the parsed package version.
+
+Scheduled checks stay separate from ordinary CI: the drift workflow compares selected cloudflared protocol,
+configuration, certificate and broker sources against the reviewed revision; the live workflow runs the existing
+account-free HTTP/2, QUIC and fallback fixtures. Neither consumes account credentials or sends email.
+Workflow execution is pending. See [ADR 011](docs/adr/011-build-and-integration-automation.md) and [docs/CI.md](docs/CI.md).

@@ -1,0 +1,131 @@
+name: Release builds
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-builds-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: checks
+    runs-on: ${{ matrix.os }}
+    # Why: release LTO and AWS-LC compilation take longer than the ordinary workspace gate.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            binary: flareway
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            binary: flareway
+            archive: tar.gz
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            binary: flareway.exe
+            archive: zip
+          - os: macos-15
+            target: aarch64-apple-darwin
+            binary: flareway
+            archive: tar.gz
+    env:
+      RELEASE_TARGET: ${{ matrix.target }}
+      RELEASE_BINARY: ${{ matrix.binary }}
+      RELEASE_ARCHIVE: ${{ matrix.archive }}
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show
+      - name: Validate the release version
+        id: version
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $metadataText = cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $metadata = ($metadataText -join "`n") | ConvertFrom-Json
+          $packages = @($metadata.packages | Where-Object name -EQ 'flareway')
+          if ($packages.Count -ne 1) { throw 'Expected exactly one flareway package' }
+          $version = $packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Release tag must match Cargo version v$version"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Install the native musl compiler
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools
+      - name: Install the target standard library
+        run: rustup target add $env:RELEASE_TARGET
+      - name: Build the release binary
+        run: cargo build --locked --release -p flareway --target $env:RELEASE_TARGET
+      - name: Smoke test the native binary
+        run: |
+          $binary = Join-Path "target/$env:RELEASE_TARGET/release" $env:RELEASE_BINARY
+          & $binary --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package the binary and documentation
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = 'flareway-{0}-{1}' -f $env:RELEASE_VERSION,$env:RELEASE_TARGET
+          $stage = Join-Path 'scratch/release/staging' $package
+          $artifacts = 'scratch/release/artifacts'
+          New-Item -ItemType Directory -Path $stage,$artifacts | Out-Null
+          $binary = Join-Path "target/$env:RELEASE_TARGET/release" $env:RELEASE_BINARY
+          Copy-Item -LiteralPath $binary -Destination $stage
+          Copy-Item -LiteralPath README.md,FEATURES.md,SPEC.md,ARCHITECTURE.md -Destination $stage
+          Copy-Item -LiteralPath docs -Destination $stage -Recurse
+          $notices = Join-Path $stage 'proto'
+          New-Item -ItemType Directory -Path $notices | Out-Null
+          Copy-Item -LiteralPath proto/NOTICE -Destination $notices
+          $archive = Join-Path $artifacts "$package.$env:RELEASE_ARCHIVE"
+          switch ($env:RELEASE_ARCHIVE) {
+            'zip' { Compress-Archive -LiteralPath $stage -DestinationPath $archive }
+            'tar.gz' {
+              tar -czf $archive -C 'scratch/release/staging' $package
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            default { throw 'Unsupported release archive format' }
+          }
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksum = "$digest  $([IO.Path]::GetFileName($archive))`n"
+          [IO.File]::WriteAllText("$archive.sha256", $checksum, [Text.UTF8Encoding]::new($false))
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: flareway-${{ matrix.target }}-${{ github.run_attempt }}
+          path: scratch/release/artifacts/*
+          if-no-files-found: error
+          # Why: archives are already compressed.
+          compression-level: 0

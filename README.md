@@ -138,18 +138,19 @@ See [ARCHITECTURE.md](ARCHITECTURE.md). In short:
 ## Building
 
 ```sh
-cargo build --release
+cargo build --locked --release
 ```
 
 The Cap'n Proto bindings are generated from the vendored schemas in `proto/` and committed to the repo, so
-ordinary builds need no extra tools. `scripts/gen-proto.sh` regenerates them.
+ordinary builds need no extra tools. `scripts/gen-proto.sh` regenerates them. `rust-toolchain.toml` pins Rust 1.98.1
+with rustfmt and Clippy for local builds and automation.
 
 ## Verification
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 bun install --cwd ./crates/flareway-relay --frozen-lockfile
 bun test --cwd ./crates/flareway-relay
 ```
@@ -205,6 +206,15 @@ For the real broker login, add `--browser-email YOUR_AUTHORIZED_EMAIL`. Once the
 leave the browser at the returned test page. The fixture waits up to eight minutes for that authenticated origin
 request, then unregisters and deletes its Worker. Fully unattended broker testing additionally requires an
 authorized inbox reader; a disposable address by itself does not remove that requirement.
+
+## Automation
+
+The workflows in `.github/workflows/` define Rust CI on Linux, Windows and macOS, Worker runtime and tooling gates,
+weekly cloudflared source drift checks, weekly account-free live edge tests, and release archives with SHA-256 checksums.
+Release builds cover Linux musl x64/ARM64, Windows x64 and macOS ARM64; tags must match the Cargo version.
+They upload workflow artifacts without publishing a GitHub Release. No Cloudflare token or inbox access is required.
+
+These new workflows have not been executed yet. See [docs/CI.md](docs/CI.md) for triggers, packaging and remaining checks.
 
 ## Predecessor
 
