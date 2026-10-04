@@ -18,6 +18,7 @@ import os
 import secrets
 import shutil
 import tempfile
+from collections.abc import AsyncIterator
 from http.cookies import SimpleCookie
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -33,6 +34,8 @@ HTTP_MARKER = "flareway-recovery-http"
 PROTOCOL_DEADLINE = 60
 # Why: exercises multiple SSH/SFTP packets without spending on a throughput benchmark.
 TRANSFER_BYTES = bytes(range(256)) * 256
+# Why: exceeds the connector's 1 MiB stream window to exercise flow control and EOF in both directions.
+HTTP_TRANSFER_BYTES = TRANSFER_BYTES * 32
 # Why: retain two historical runs with a 2 MiB limit per file for repeated live diagnostics.
 LOG_BYTES = 2 * 1024 * 1024
 LOG_BACKUPS = 2
@@ -52,7 +55,7 @@ async def handle_ssh(process: asyncssh.SSHServerProcess[str]) -> None:
     process.exit(0)
 
 
-async def http_origin(request: web.Request) -> web.Response:
+async def http_origin(request: web.Request) -> web.StreamResponse:
     if any(
         name in request.headers
         for name in (
@@ -76,6 +79,19 @@ async def http_origin(request: web.Request) -> web.Response:
         )
     if request.path == "/.test/otp-success":
         request.app[BROWSER_DONE].set()
+    if request.path == "/.test/echo":
+        return web.Response(body=await request.read())
+    if request.path == "/.test/websocket":
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        async for message in socket:
+            if message.type == aiohttp.WSMsgType.BINARY:
+                await socket.send_bytes(message.data)
+            elif message.type == aiohttp.WSMsgType.TEXT:
+                await socket.send_str(message.data)
+            elif message.type == aiohttp.WSMsgType.ERROR:
+                raise RuntimeError("Origin WebSocket failed") from socket.exception()
+        return socket
     return web.Response(text=HTTP_MARKER)
 
 
@@ -151,6 +167,7 @@ async def verify_protocols(
                     raise RuntimeError(f"Connector readiness failed: {response.status}")
             double_path = parsed._replace(path="//unrelated.invalid/example").geturl()
             if phase != "otp":
+                await verify_http_streams(client, url)
                 async with client.get(double_path, allow_redirects=False) as response:
                     if response.status != 200 or await response.text() != HTTP_MARKER:
                         raise RuntimeError(
@@ -208,6 +225,31 @@ async def verify_protocols(
             phase,
             len(TRANSFER_BYTES),
         )
+
+
+async def upload_chunks() -> AsyncIterator[bytes]:
+    for start in range(0, len(HTTP_TRANSFER_BYTES), len(TRANSFER_BYTES)):
+        yield HTTP_TRANSFER_BYTES[start : start + len(TRANSFER_BYTES)]
+
+
+async def verify_http_streams(client: aiohttp.ClientSession, url: str) -> None:
+    for body in (HTTP_TRANSFER_BYTES, upload_chunks()):
+        async with client.post(urljoin(url, "/.test/echo"), data=body) as response:
+            if response.status != 200 or await response.read() != HTTP_TRANSFER_BYTES:
+                raise RuntimeError("HTTP upload/response roundtrip changed content")
+    async with client.head(url) as response:
+        if response.status != 200 or await response.read() != b"":
+            raise RuntimeError("HEAD response carried a body")
+    async with client.ws_connect(urljoin(url, "/.test/websocket")) as socket:
+        await socket.send_bytes(TRANSFER_BYTES)
+        if await socket.receive_bytes() != TRANSFER_BYTES:
+            raise RuntimeError("Application WebSocket binary roundtrip changed content")
+        await socket.send_str("flareway-websocket")
+        if await socket.receive_str() != "flareway-websocket":
+            raise RuntimeError("Application WebSocket text roundtrip changed content")
+    LOGGER.info(
+        "HTTP fixed/chunked 2 MiB uploads, HEAD and application WebSocket passed"
+    )
 
 
 async def checked_command(*args: str | Path, env: dict[str, str]) -> str:
@@ -285,7 +327,11 @@ async def verify_ssh_config(
 
 
 async def run(
-    token_file: Path, logs: Path, authentication: bool, browser_email: str | None
+    token_file: Path,
+    logs: Path,
+    authentication: bool,
+    browser_email: str | None,
+    protocol: str,
 ) -> int:
     project = Path(__file__).resolve().parent.parent
     build = await asyncio.create_subprocess_exec(
@@ -303,6 +349,7 @@ async def run(
         CLOUDFLARE_API_TOKEN=token,
         FLAREWAY_LOG_DIR=str(logs),
         FLAREWAY_LIVE_BINARY=str(binary),
+        FLAREWAY_LIVE_PROTOCOL=protocol,
     )
     with tempfile.TemporaryDirectory(prefix="flareway-live-origins-") as directory:
         secret_file = Path(directory) / "SSH secret with spaces %"
@@ -369,8 +416,10 @@ async def run(
                     raise web.HTTPInternalServerError(text=str(error)) from error
                 return web.Response(text="ok")
 
-            application = web.Application()
+            # Why: accepts the 2 MiB test body with headroom while keeping this isolated origin bounded.
+            application = web.Application(client_max_size=4 * 1024 * 1024)
             application[BROWSER_DONE] = asyncio.Event()
+            application.router.add_route("*", "/.test/echo", http_origin)
             application.router.add_get("/{path:.*}", http_origin)
             application.router.add_post("/check", check)
             runner = web.AppRunner(application)
@@ -422,13 +471,20 @@ def main() -> int:
         "--browser-email",
         help="With --auth, wait for a real browser OTP login for this authorized address",
     )
+    parser.add_argument("--protocol", choices=("auto", "quic", "http2"), default="auto")
     args = parser.parse_args()
     if args.browser_email is not None and not args.auth:
         parser.error("--browser-email requires --auth")
     configure_logging(args.log_dir)
     try:
         return asyncio.run(
-            run(args.token_file, args.log_dir.resolve(), args.auth, args.browser_email)
+            run(
+                args.token_file,
+                args.log_dir.resolve(),
+                args.auth,
+                args.browser_email,
+                args.protocol,
+            )
         )
     except (ValueError, RuntimeError, OSError, asyncssh.Error):
         LOGGER.exception("Live test setup failed")

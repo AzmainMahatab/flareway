@@ -1,6 +1,6 @@
 [package]
 name = "flareway-edge"
-description = "Native Cloudflare Tunnel connector: edge discovery, TLS, HTTP/2 transport, registration RPC and origin proxying"
+description = "Native Cloudflare Tunnel connector: edge discovery, QUIC and HTTP/2, registration RPC and origin proxying"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
@@ -24,6 +24,7 @@ mime = "0.3.17"
 hyper = { version = "1.11.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rustls = "0.23.45"
 rustls-pki-types = "1.15.1"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -40,4 +41,5 @@ webpki-roots = "1.0.9"
 url = "2.5.8"
 
 [dev-dependencies]
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros"] }

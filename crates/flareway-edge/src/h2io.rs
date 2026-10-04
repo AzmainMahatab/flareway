@@ -149,6 +149,10 @@ impl EdgeBody {
     pub fn new(recv: RecvStream) -> Self {
         Self { recv, data_done: false }
     }
+
+    pub fn into_inner(self) -> RecvStream {
+        self.recv
+    }
 }
 
 impl http_body::Body for EdgeBody {

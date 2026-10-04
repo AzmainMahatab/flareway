@@ -1,6 +1,6 @@
 # ADR 005: HTTP/2 transport first, QUIC later
 
-**Status:** accepted (2026-09-30)
+**Status:** completed; superseded by [ADR 010](010-quic-first-transport.md) (2026-10-05)
 
 ## Decision
 

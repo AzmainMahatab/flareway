@@ -4,7 +4,7 @@ use anyhow::Context;
 use flareway_edge::EdgeError;
 use flareway_edge::credentials::TunnelCredentials;
 use flareway_edge::ingress::Ingress;
-use flareway_edge::tunnel::{self, TunnelConfig, TunnelEvent};
+use flareway_edge::tunnel::{self, ProtocolMode, TunnelConfig, TunnelEvent};
 use futures_util::future::OptionFuture;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -55,6 +55,7 @@ pub async fn unless_cancelled<T>(
 pub async fn run<F, Fut>(
     credentials: TunnelCredentials,
     ingress: Ingress,
+    protocol: ProtocolMode,
     shutdown: CancellationToken,
     publish: F,
 ) -> Result<(), SessionError>
@@ -64,7 +65,9 @@ where
 {
     let (events_tx, events) = mpsc::unbounded_channel();
     let stop = shutdown.child_token();
-    let tunnel = tunnel::run(TunnelConfig::new(credentials, ingress), events_tx, stop.clone());
+    let mut config = TunnelConfig::new(credentials, ingress);
+    config.protocol = protocol;
+    let tunnel = tunnel::run(config, events_tx, stop.clone());
     drive(tunnel, events, stop, publish).await
 }
 
@@ -130,7 +133,12 @@ mod tests {
     use std::cell::Cell;
 
     fn connected() -> TunnelEvent {
-        TunnelEvent::Connected { conn_index: 0, location: "test".into(), edge: "127.0.0.1:7844".parse().expect("edge") }
+        TunnelEvent::Connected {
+            conn_index: 0,
+            location: "test".into(),
+            edge: "127.0.0.1:7844".parse().expect("edge"),
+            protocol: flareway_edge::tunnel::Protocol::Quic,
+        }
     }
 
     #[tokio::test]

@@ -24,22 +24,24 @@ use tracing::{debug, info, warn};
 
 use crate::EdgeError;
 use crate::credentials::TunnelCredentials;
-use crate::h2io::{EdgeBody, H2Duplex, duplex};
+use crate::h2io::{EdgeBody, duplex};
 use crate::ingress::Ingress;
 use crate::registration::{self, ClientIdentity, ConnectionDetails, RegistrationRequest};
 use crate::request::{StreamKind, classify};
 use crate::rpc::RpcConn;
 use crate::service::{EdgeRequest, Exchange, respond_with_status};
 use crate::tls::http2_server_name;
-use crate::tunnel::TunnelEvent;
+use crate::transport::{EdgeBody as TransportBody, EdgeResponder};
+use crate::tunnel::{Protocol, TunnelEvent};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 // Why: cloudflared's edge dial timeout (`edgediscovery/dial.go`).
-const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 // Why: bounds the wait for the edge to open the control stream and answer registration. cloudflared uses 5 s per
 // RPC; 15 s tolerates slow links, and a stuck registration is retried on the next edge address anyway.
-const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(15);
 // Why: cloudflared's default `--grace-period`, the time in-flight requests get after unregistering.
-const GRACE_PERIOD: Duration = Duration::from_secs(30);
+pub(crate) const GRACE_PERIOD: Duration = Duration::from_secs(30);
 // Why: Go's HTTP/2 server windows, which cloudflared inherits (1 MiB per stream and per connection upload buffer).
 const STREAM_WINDOW: u32 = 1 << 20;
 const CONNECTION_WINDOW: u32 = 1 << 20;
@@ -49,6 +51,7 @@ const MAX_CONFIGURATION_BYTES: usize = 1 << 20;
 /// Everything shared by all connections of one tunnel.
 pub(crate) struct Connector {
     pub tls: Arc<ClientConfig>,
+    pub protocol: Protocol,
     pub credentials: Arc<TunnelCredentials>,
     pub identity: Arc<ClientIdentity>,
     pub ingress: Arc<Ingress>,
@@ -65,7 +68,7 @@ pub(crate) struct ConnectionEnd {
     pub result: Result<(), EdgeError>,
 }
 
-type RegistrationOutcome = Result<ConnectionDetails, EdgeError>;
+pub(crate) type RegistrationOutcome = Result<ConnectionDetails, EdgeError>;
 
 impl Connector {
     pub(crate) async fn run(
@@ -75,7 +78,10 @@ impl Connector {
         shutdown: &CancellationToken,
     ) -> ConnectionEnd {
         let mut registered = false;
-        let result = self.serve(dial, &mut registered, events, shutdown).await;
+        let result = match self.protocol {
+            Protocol::Http2 => self.serve(dial, &mut registered, events, shutdown).await,
+            Protocol::Quic => crate::quic_connection::serve(self, dial, &mut registered, events, shutdown).await,
+        };
         ConnectionEnd { registered, result }
     }
 
@@ -129,7 +135,7 @@ impl Connector {
                     let details = outcome.map_err(|_| EdgeError::RpcProtocol("control stream handler vanished".into()))??;
                     *registered = true;
                     info!(conn_index = dial.conn_index, location = %details.location, edge = %dial.edge, "registered tunnel connection");
-                    let _ = events.send(TunnelEvent::Connected { conn_index: dial.conn_index, location: details.location, edge: dial.edge });
+                    let _ = events.send(TunnelEvent::Connected { conn_index: dial.conn_index, location: details.location, edge: dial.edge, protocol: Protocol::Http2 });
                 }
                 () = &mut control_deadline, if registration_tx.is_some() => {
                     return Err(EdgeError::Timeout("the edge to open the control stream"));
@@ -191,7 +197,8 @@ impl Connector {
         match kind {
             StreamKind::Control => {
                 let Some(tx) = registration_tx.take() else {
-                    return respond_with_status(respond, StatusCode::BAD_REQUEST);
+                    streams.spawn(respond_with_status(EdgeResponder::Http2(respond), StatusCode::BAD_REQUEST));
+                    return;
                 };
                 let send = match respond.send_response(Response::new(()), false) {
                     Ok(send) => send,
@@ -203,7 +210,12 @@ impl Connector {
                     identity: Arc::clone(&self.identity),
                     params: control.clone(),
                 };
-                streams.spawn(task.run(stream, tx, shutdown.clone()));
+                let shutdown = shutdown.clone();
+                streams.spawn(async move {
+                    if let Err(err) = task.run(stream, tx, shutdown).await {
+                        debug!(%err, "control stream ended");
+                    }
+                });
             }
             StreamKind::ConfigurationUpdate => {
                 streams.spawn(acknowledge_configuration(request, respond));
@@ -213,36 +225,44 @@ impl Connector {
                 let ingress = Arc::clone(&self.ingress);
                 streams.spawn(async move {
                     let service = ingress.resolve(request.uri().path());
-                    service.serve(EdgeRequest { exchange, request, respond }).await;
+                    service
+                        .serve(EdgeRequest {
+                            exchange,
+                            request: request.map(TransportBody::http2),
+                            respond: EdgeResponder::Http2(respond),
+                        })
+                        .await;
                 });
             }
             // Why: WARP private-network routing is not offered by this connector.
-            StreamKind::Tcp => respond_with_status(respond, StatusCode::BAD_GATEWAY),
+            StreamKind::Tcp => {
+                streams.spawn(respond_with_status(EdgeResponder::Http2(respond), StatusCode::BAD_GATEWAY));
+            }
         }
     }
 }
 
 #[derive(Clone)]
-struct ControlParams {
-    conn_index: u8,
-    local_ip: IpAddr,
-    previous_attempts: u8,
-    events: mpsc::UnboundedSender<TunnelEvent>,
+pub(crate) struct ControlParams {
+    pub conn_index: u8,
+    pub local_ip: IpAddr,
+    pub previous_attempts: u8,
+    pub events: mpsc::UnboundedSender<TunnelEvent>,
 }
 
-struct ControlTask {
-    credentials: Arc<TunnelCredentials>,
-    identity: Arc<ClientIdentity>,
-    params: ControlParams,
+pub(crate) struct ControlTask {
+    pub credentials: Arc<TunnelCredentials>,
+    pub identity: Arc<ClientIdentity>,
+    pub params: ControlParams,
 }
 
 impl ControlTask {
-    async fn run(
+    pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
         self,
-        stream: H2Duplex,
+        stream: S,
         registered: oneshot::Sender<RegistrationOutcome>,
         shutdown: CancellationToken,
-    ) {
+    ) -> Result<(), EdgeError> {
         let mut rpc = RpcConn::new(stream);
         let request = RegistrationRequest {
             credentials: &self.credentials,
@@ -263,20 +283,22 @@ impl ControlTask {
                 let _ = registered.send(Ok(details));
                 registrar
             }
-            Err(err) => return drop(registered.send(Err(err))),
+            Err(err) => {
+                let _ = registered.send(Err(err));
+                return Ok(());
+            }
         };
-        if let Err(err) = rpc.serve_until(shutdown.cancelled()).await {
-            return debug!(%err, conn_index = self.params.conn_index, "control stream ended");
-        }
+        rpc.serve_until(shutdown.cancelled()).await?;
         match timeout(GRACE_PERIOD, registration::unregister(&mut rpc, registrar)).await {
             // Why: the edge answers unregister with GOAWAY and may close the stream before the RPC return arrives.
             Ok(Ok(()) | Err(EdgeError::EdgeClosed(_))) => {
                 info!(conn_index = self.params.conn_index, "unregistered tunnel connection");
                 let _ = self.params.events.send(TunnelEvent::Unregistered { conn_index: self.params.conn_index });
             }
-            Ok(Err(err)) => warn!(%err, conn_index = self.params.conn_index, "unregister failed"),
+            Ok(Err(err)) => warn!(?err, conn_index = self.params.conn_index, "unregister failed"),
             Err(_) => warn!(conn_index = self.params.conn_index, "unregister timed out"),
         }
+        Ok(())
     }
 }
 
@@ -300,14 +322,14 @@ async fn acknowledge_configuration(request: Request<RecvStream>, mut respond: Se
         Ok(collected) => collected.to_bytes(),
         Err(err) => {
             warn!(%err, "could not read a configuration push");
-            return respond_with_status(respond, StatusCode::BAD_REQUEST);
+            return respond_with_status(EdgeResponder::Http2(respond), StatusCode::BAD_REQUEST).await;
         }
     };
     let update: ConfigurationUpdate = match serde_json::from_slice(&body) {
         Ok(update) => update,
         Err(err) => {
             warn!(%err, "malformed configuration push");
-            return respond_with_status(respond, StatusCode::BAD_REQUEST);
+            return respond_with_status(EdgeResponder::Http2(respond), StatusCode::BAD_REQUEST).await;
         }
     };
     debug!(version = update.version, config = %update.config, "edge pushed a remote configuration; local ingress stays authoritative");
@@ -345,13 +367,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let edge = listener.local_addr().expect("address");
         let connector = Connector {
-            tls: crate::tls::edge_client_config(),
+            tls: crate::tls::edge_client_config(Protocol::Http2),
+            protocol: Protocol::Http2,
             credentials: Arc::new(TunnelCredentials {
                 account_tag: "test".into(),
                 tunnel_id: uuid::Uuid::from_u128(1),
                 secret: vec![1],
             }),
-            identity: Arc::new(ClientIdentity::for_this_process()),
+            identity: Arc::new(ClientIdentity::for_this_process(Protocol::Http2)),
             ingress: Arc::new(Ingress::default()),
         };
         let shutdown = CancellationToken::new();

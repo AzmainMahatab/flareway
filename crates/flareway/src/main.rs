@@ -14,6 +14,7 @@ mod ssh_cmd;
 mod ssh_config;
 mod state;
 mod target;
+mod transport;
 
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;

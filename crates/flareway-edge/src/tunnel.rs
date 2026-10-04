@@ -19,13 +19,36 @@ use crate::tls::edge_client_config;
 
 // Why: cloudflared keeps four connections spread over the two edge regions.
 pub const DEFAULT_HA_CONNECTIONS: u8 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Http2,
+    Quic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProtocolMode {
+    #[default]
+    Auto,
+    Http2,
+    Quic,
+}
+
+impl ProtocolMode {
+    fn initial(self) -> Protocol {
+        match self {
+            Self::Http2 => Protocol::Http2,
+            Self::Auto | Self::Quic => Protocol::Quic,
+        }
+    }
+}
 // Why: cloudflared's reconnect backoff starts at 1 s and doubles over 5 retries (32 s ceiling).
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX_DOUBLINGS: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TunnelEvent {
-    Connected { conn_index: u8, location: String, edge: SocketAddr },
+    Connected { conn_index: u8, location: String, edge: SocketAddr, protocol: Protocol },
     Disconnected { conn_index: u8, error: String, retry_in: Duration },
     Unregistered { conn_index: u8 },
     Stopping,
@@ -37,12 +60,19 @@ pub struct TunnelConfig {
     pub ingress: Ingress,
     pub ha_connections: u8,
     pub ip_version: IpVersion,
+    pub protocol: ProtocolMode,
 }
 
 impl TunnelConfig {
     #[must_use]
     pub fn new(credentials: TunnelCredentials, ingress: Ingress) -> Self {
-        Self { credentials, ingress, ha_connections: DEFAULT_HA_CONNECTIONS, ip_version: IpVersion::V4 }
+        Self {
+            credentials,
+            ingress,
+            ha_connections: DEFAULT_HA_CONNECTIONS,
+            ip_version: IpVersion::V4,
+            protocol: ProtocolMode::Auto,
+        }
     }
 }
 
@@ -61,17 +91,31 @@ pub async fn run(
         () = shutdown.cancelled() => return Ok(()),
         found = discover(config.ip_version) => found?,
     };
+    let protocol = config.protocol.initial();
     let connector = Arc::new(Connector {
-        tls: edge_client_config(),
+        tls: edge_client_config(protocol),
+        protocol,
         credentials: Arc::new(config.credentials),
-        identity: Arc::new(ClientIdentity::for_this_process()),
+        identity: Arc::new(ClientIdentity::for_this_process(protocol)),
         ingress: Arc::new(config.ingress),
+    });
+    let fallback = (config.protocol == ProtocolMode::Auto).then(|| {
+        let mut identity = (*connector.identity).clone();
+        identity.protocol = Protocol::Http2;
+        Arc::new(Connector {
+            tls: edge_client_config(Protocol::Http2),
+            protocol: Protocol::Http2,
+            credentials: Arc::clone(&connector.credentials),
+            identity: Arc::new(identity),
+            ingress: Arc::clone(&connector.ingress),
+        })
     });
     let stop = shutdown.child_token();
     let mut connections = JoinSet::new();
     for conn_index in 0..config.ha_connections {
         let keeper = Keeper {
             connector: Arc::clone(&connector),
+            fallback: fallback.clone(),
             addresses: AddressCycle::new(edges.clone(), conn_index),
             ip_version: config.ip_version,
             conn_index,
@@ -100,6 +144,7 @@ pub async fn run(
 
 struct Keeper {
     connector: Arc<Connector>,
+    fallback: Option<Arc<Connector>>,
     addresses: AddressCycle,
     ip_version: IpVersion,
     conn_index: u8,
@@ -140,6 +185,14 @@ impl Keeper {
                 Err(err) if !err.is_retryable() => return Err(err),
                 Err(err) => err,
             };
+            if should_fallback(&err)
+                && let Some(fallback) = self.fallback.take()
+            {
+                warn!(conn_index = self.conn_index, %err, "QUIC unavailable; switching this connection to HTTP/2");
+                self.connector = fallback;
+                // Why: retry the same edge over TCP before changing addresses; the UDP path may be blocked.
+                continue;
+            }
             if end.registered {
                 failures = 0;
             }
@@ -162,6 +215,17 @@ impl Keeper {
             () = self.stop.cancelled() => {}
         }
     }
+}
+
+fn should_fallback(error: &EdgeError) -> bool {
+    matches!(
+        error,
+        EdgeError::Io(_)
+            | EdgeError::QuicConnection(_)
+            | EdgeError::QuicConnect(_)
+            | EdgeError::Timeout(_)
+            | EdgeError::EdgeClosed(_)
+    )
 }
 
 /// Each keeper owns its address snapshot; healthy connections never block or restart for another keeper's DNS.
@@ -212,6 +276,92 @@ fn retry_delay(err: &EdgeError, failures: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_starts_with_quic_and_registration_refusals_never_trigger_fallback() {
+        assert_eq!(ProtocolMode::default().initial(), Protocol::Quic);
+        assert_eq!(ProtocolMode::Quic.initial(), Protocol::Quic);
+        assert_eq!(ProtocolMode::Http2.initial(), Protocol::Http2);
+        for should_retry in [true, false] {
+            assert!(!should_fallback(&EdgeError::Registration {
+                cause: "Unauthorized: Tunnel not found".into(),
+                retry_after: None,
+                should_retry
+            }));
+        }
+        assert!(should_fallback(&EdgeError::Timeout("the edge QUIC handshake")));
+        assert!(should_fallback(&EdgeError::Io(std::io::Error::new(
+            std::io::ErrorKind::NetworkUnreachable,
+            "UDP route"
+        ))));
+    }
+
+    #[tokio::test]
+    #[ignore = "uses real Cloudflare quick tunnel; injects an incompatible QUIC ALPN to verify HTTP/2 fallback"]
+    async fn live_auto_fallback_after_quic_handshake_rejection() {
+        let deadline = Duration::from_secs(120);
+        let http = reqwest::Client::builder().timeout(deadline).build().expect("HTTP client");
+        let quick = crate::quick::provision(&http, crate::quick::AuthMode::Public).await.expect("quick tunnel");
+        let edges = discover(IpVersion::V4).await.expect("edge discovery");
+        let credentials = Arc::new(quick.credentials);
+        let ingress = Arc::new(Ingress::default());
+        let identity = ClientIdentity::for_this_process(Protocol::Quic);
+        let mut h2_identity = identity.clone();
+        h2_identity.protocol = Protocol::Http2;
+        let mut tls = (*edge_client_config(Protocol::Quic)).clone();
+        tls.alpn_protocols = vec![b"flareway-test-incompatible".to_vec()];
+        let connector = Arc::new(Connector {
+            tls: Arc::new(tls),
+            protocol: Protocol::Quic,
+            credentials: Arc::clone(&credentials),
+            identity: Arc::new(identity),
+            ingress: Arc::clone(&ingress),
+        });
+        let fallback = Arc::new(Connector {
+            tls: edge_client_config(Protocol::Http2),
+            protocol: Protocol::Http2,
+            credentials,
+            identity: Arc::new(h2_identity),
+            ingress,
+        });
+        let stop = CancellationToken::new();
+        let _cancel_on_exit = stop.clone().drop_guard();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let keeper = Keeper {
+            connector,
+            fallback: Some(fallback),
+            addresses: AddressCycle::new(edges, 0),
+            ip_version: IpVersion::V4,
+            conn_index: 0,
+            events: tx,
+            stop: stop.clone(),
+        };
+        let running = keeper.run();
+        tokio::pin!(running);
+        let connected = tokio::time::timeout(deadline, async {
+            loop {
+                tokio::select! {
+                    result = &mut running => panic!("connector ended before fallback registration: {result:?}"),
+                    event = events.recv() => {
+                        if let Some(TunnelEvent::Connected { protocol, .. }) = event { break protocol }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("fallback deadline");
+        assert_eq!(connected, Protocol::Http2);
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(45), running)
+            .await
+            .expect("shutdown deadline")
+            .expect("clean shutdown");
+        let mut unregistered = false;
+        while let Ok(event) = events.try_recv() {
+            unregistered |= matches!(event, TunnelEvent::Unregistered { .. });
+        }
+        assert!(unregistered);
+    }
 
     #[test]
     fn backs_off_exponentially_up_to_the_ceiling() {

@@ -321,6 +321,12 @@ async fn run_lifetime(
         },
         public_url: url.clone(),
         auth: AuthConfig::load(auth_args(phase)?)?,
+        protocol: match std::env::var("FLAREWAY_LIVE_PROTOCOL").as_deref() {
+            Ok("auto") | Err(std::env::VarError::NotPresent) => flareway_edge::tunnel::ProtocolMode::Auto,
+            Ok("quic") => flareway_edge::tunnel::ProtocolMode::Quic,
+            Ok("http2") => flareway_edge::tunnel::ProtocolMode::Http2,
+            _ => anyhow::bail!("FLAREWAY_LIVE_PROTOCOL must be auto, quic or http2"),
+        },
     };
     let shutdown = CancellationToken::new();
     let _cancel_on_exit = shutdown.clone().drop_guard();

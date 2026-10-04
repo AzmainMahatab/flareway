@@ -1,7 +1,5 @@
 use bytes::Bytes;
 use flareway_auth::{AuthError, RELAY_HOST_HEADER, RELAY_SECRET_HEADER, SSH_SECRET_HEADER, cookies};
-use h2::RecvStream;
-use h2::server::SendResponse;
 use http::uri::{Authority, PathAndQuery};
 use http::{HeaderValue, Request, Response, StatusCode, Uri, header, request};
 use http_body_util::{BodyExt, Either, Empty};
@@ -13,9 +11,8 @@ use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
 use super::{EdgeRequest, Exchange, respond_with_status};
-use crate::h2io::{EdgeBody, H2Writer, duplex};
-use crate::headers::origin_response;
 use crate::request::INTERNAL_UPGRADE;
+use crate::transport::{EdgeBody, EdgeResponder, duplex};
 
 type OriginBody = Either<EdgeBody, Empty<Bytes>>;
 
@@ -54,30 +51,29 @@ impl HttpOrigin {
         }
     }
 
-    async fn proxy_http(&self, parts: &request::Parts, recv: RecvStream, respond: SendResponse<Bytes>) {
-        let request = match self.origin_request(parts, Either::Left(EdgeBody::new(recv)), Exchange::Http) {
+    async fn proxy_http(&self, parts: &request::Parts, recv: EdgeBody, respond: EdgeResponder) {
+        let request = match self.origin_request(parts, Either::Left(recv), Exchange::Http) {
             Ok(request) => request,
-            Err(err) => return refuse_invalid_request(respond, &err),
+            Err(err) => return refuse_invalid_request(respond, &err).await,
         };
         let Some(response) = self.round_trip(request).await else {
-            return respond_with_status(respond, StatusCode::BAD_GATEWAY);
+            return respond_with_status(respond, StatusCode::BAD_GATEWAY).await;
         };
         forward_response(response, respond).await;
     }
 
-    async fn proxy_websocket(&self, parts: &request::Parts, recv: RecvStream, mut respond: SendResponse<Bytes>) {
+    async fn proxy_websocket(&self, parts: &request::Parts, recv: EdgeBody, respond: EdgeResponder) {
         let request = match self.origin_request(parts, Either::Right(Empty::new()), Exchange::WebSocket) {
             Ok(request) => request,
-            Err(err) => return refuse_invalid_request(respond, &err),
+            Err(err) => return refuse_invalid_request(respond, &err).await,
         };
         let Some(mut response) = self.round_trip(request).await else {
-            return respond_with_status(respond, StatusCode::BAD_GATEWAY);
+            return respond_with_status(respond, StatusCode::BAD_GATEWAY).await;
         };
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
             return forward_response(response, respond).await;
         }
-        let head = origin_response(response.status(), response.headers());
-        let send = match respond.send_response(head, false) {
+        let send = match respond.send_origin(response.status(), response.headers(), false).await {
             Ok(send) => send,
             Err(err) => return debug!(%err, "eyeball left before the WebSocket upgrade"),
         };
@@ -141,23 +137,21 @@ impl HttpOrigin {
     }
 }
 
-fn refuse_invalid_request(respond: SendResponse<Bytes>, error: &AuthError) {
+async fn refuse_invalid_request(respond: EdgeResponder, error: &AuthError) {
     debug!(%error, "invalid HTTP origin request");
-    respond_with_status(respond, StatusCode::BAD_REQUEST);
+    respond_with_status(respond, StatusCode::BAD_REQUEST).await;
 }
 
-async fn forward_response(response: Response<Incoming>, mut respond: SendResponse<Bytes>) {
+async fn forward_response(response: Response<Incoming>, respond: EdgeResponder) {
     let (parts, mut body) = response.into_parts();
-    let head = origin_response(parts.status, &parts.headers);
     let empty = hyper::body::Body::is_end_stream(&body);
-    let send = match respond.send_response(head, empty) {
+    let mut writer = match respond.send_origin(parts.status, &parts.headers, empty).await {
         Ok(send) => send,
         Err(err) => return debug!(%err, "eyeball left before the response head"),
     };
     if empty {
         return;
     }
-    let mut writer = H2Writer::new(send);
     while let Some(frame) = body.frame().await {
         let frame = match frame {
             Ok(frame) => frame,
@@ -166,7 +160,7 @@ async fn forward_response(response: Response<Incoming>, mut respond: SendRespons
         let outcome = match frame.into_data() {
             Ok(data) => writer.send_bytes(data).await,
             Err(frame) => match frame.into_trailers() {
-                Ok(trailers) => return log_send(writer.send_trailers(trailers)),
+                Ok(trailers) => return log_send(writer.send_trailers(trailers).await),
                 Err(_) => Ok(()),
             },
         };

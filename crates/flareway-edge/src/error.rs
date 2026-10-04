@@ -10,6 +10,18 @@ pub enum EdgeError {
     #[error("HTTP/2 error: {0}")]
     Http2(#[from] h2::Error),
 
+    #[error("QUIC connection error: {0}")]
+    QuicConnection(#[from] quinn::ConnectionError),
+
+    #[error("QUIC setup error: {0}")]
+    QuicConnect(#[from] quinn::ConnectError),
+
+    #[error("QUIC TLS configuration error: {0}")]
+    QuicTls(#[from] quinn::crypto::rustls::NoInitialCipherSuite),
+
+    #[error("QUIC protocol violation: {0}")]
+    QuicProtocol(&'static str),
+
     #[error("Cap'n Proto error: {0}")]
     Capnp(#[from] capnp::Error),
 

@@ -14,9 +14,9 @@ use serde::Deserialize;
 use url::Url;
 
 use super::{EdgeRequest, Exchange, READY_PATH, Service};
-use crate::h2io::H2Writer;
-use crate::headers::origin_response;
 use crate::ingress::Ingress;
+use crate::transport::{EdgeBody, EdgeResponder};
+use http_body_util::BodyExt;
 
 // Why: matches cloudflared's maximum broker callback form size.
 const MAX_CALLBACK_BYTES: usize = 4 * 1024;
@@ -120,7 +120,7 @@ impl GuardedIngress {
         self.begin(req, email, now).map(Some)
     }
 
-    fn via_relay(&self, request: &Request<h2::RecvStream>) -> bool {
+    fn via_relay(&self, request: &Request<EdgeBody>) -> bool {
         let headers = request.headers();
         let proof = headers.get(RELAY_SECRET_HEADER).and_then(|value| value.to_str().ok());
         let relay_host = headers.get(RELAY_HOST_HEADER).and_then(|value| value.to_str().ok());
@@ -208,7 +208,7 @@ struct CallbackForm {
     assertion: String,
 }
 
-fn validate_callback(request: &Request<h2::RecvStream>, exchange: Exchange, hostname: &str) -> Result<(), AuthError> {
+fn validate_callback(request: &Request<EdgeBody>, exchange: Exchange, hostname: &str) -> Result<(), AuthError> {
     let host = request.uri().authority().map(Authority::host).map(str::to_owned).or_else(|| {
         request
             .headers()
@@ -233,11 +233,11 @@ fn validate_callback(request: &Request<h2::RecvStream>, exchange: Exchange, host
     Ok(())
 }
 
-async fn read_callback(body: &mut h2::RecvStream) -> Result<Vec<u8>, AuthError> {
+async fn read_callback(body: &mut EdgeBody) -> Result<Vec<u8>, AuthError> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = body.data().await {
-        let chunk = chunk.map_err(std::io::Error::other)?;
-        body.flow_control().release_capacity(chunk.len()).map_err(std::io::Error::other)?;
+    while let Some(frame) = body.frame().await {
+        let frame = frame?;
+        let Ok(chunk) = frame.into_data() else { continue };
         if chunk.len() > MAX_CALLBACK_BYTES.saturating_sub(bytes.len()) {
             return Err(AuthError::BodyTooLarge);
         }
@@ -297,17 +297,15 @@ fn error_response(error: &AuthError) -> Response<Bytes> {
     text_response(status, "sign-in failed; start a new login from the fixed HTTP URL\n")
 }
 
-async fn send_auth_response(mut respond: h2::server::SendResponse<Bytes>, response: Response<Bytes>, head_only: bool) {
-    let head = origin_response(response.status(), response.headers());
+async fn send_auth_response(respond: EdgeResponder, response: Response<Bytes>, head_only: bool) {
     let empty = head_only || response.body().is_empty();
-    let send = match respond.send_response(head, empty) {
+    let mut writer = match respond.send_origin(response.status(), response.headers(), empty).await {
         Ok(send) => send,
         Err(err) => return tracing::debug!(%err, "client left before authentication response"),
     };
     if empty {
         return;
     }
-    let mut writer = H2Writer::new(send);
     if let Err(err) = writer.send_bytes(response.into_body()).await {
         return tracing::debug!(%err, "client left during authentication response");
     }

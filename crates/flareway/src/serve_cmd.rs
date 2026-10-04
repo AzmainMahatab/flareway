@@ -26,6 +26,8 @@ pub struct ServeArgs {
     account: AccountArgs,
     #[command(flatten)]
     auth: AuthArgs,
+    #[command(flatten)]
+    transport: crate::transport::TransportArgs,
 }
 
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
@@ -46,7 +48,16 @@ async fn run_command(args: ServeArgs, shutdown: CancellationToken) -> anyhow::Re
         return Ok(());
     };
     let public_url = relay_url(&args.name, &subdomain).parse::<Uri>().context("relay URL")?;
-    let runtime = Runtime { store, http, relay, name: args.name, expose: args.expose, public_url, auth };
+    let runtime = Runtime {
+        store,
+        http,
+        relay,
+        name: args.name,
+        expose: args.expose,
+        public_url,
+        auth,
+        protocol: args.transport.protocol.into(),
+    };
     supervise(&runtime, shutdown).await
 }
 
@@ -105,6 +116,7 @@ struct Runtime {
     expose: ExposeArgs,
     public_url: Uri,
     auth: AuthConfig,
+    protocol: flareway_edge::tunnel::ProtocolMode,
 }
 
 impl ServeRuntime for Runtime {
@@ -127,7 +139,7 @@ impl ServeRuntime for Runtime {
             self.store.save(state).map_err(SessionError::Setup)?;
         }
         let ingress = self.auth.ingress(self.expose.ingress(), state, &self.public_url).map_err(SessionError::Setup)?;
-        session::run(state.quick.credentials.clone(), ingress, shutdown, || self.publish(state)).await
+        session::run(state.quick.credentials.clone(), ingress, self.protocol, shutdown, || self.publish(state)).await
     }
 }
 

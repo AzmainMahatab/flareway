@@ -2,7 +2,7 @@
 
 ```
  client machine                       Cloudflare                                   server machine
-┌──────────────────┐  wss (HTTPS)  ┌────────────────────────┐   HTTP/2 (QUIC later)  ┌──────────────────────────┐
+┌──────────────────┐  wss (HTTPS)  ┌────────────────────────┐   QUIC or HTTP/2      ┌──────────────────────────┐
 │ ssh ─stdin/out─► │ ───────────►  │ relay Worker (phase 3) │                        │ flareway connector       │
 │ flareway proxy   │               │ <name>.<sub>.workers   │  fetch(TARGET)         │  flareway-edge           │
 │                  │               │ .dev ─────────────────►│ quick tunnel ────────► │  /.flareway/ssh ─► sshd  │
@@ -26,9 +26,12 @@
 |---|---|---|
 | `quick` | `POST api.trycloudflare.com/tunnel` returns a hostname and credentials | `cmd/cloudflared/tunnel/quick_tunnel.go` |
 | `discovery` | SRV `_v2-origintunneld._tcp.argotunnel.com`, then the region addresses; picks one address per HA connection and rotates it on retry | `edgediscovery/` |
-| `tls` | rustls config with the Cloudflare Origin CA roots plus the Mozilla roots, SNI `h2.cftunnel.com` | `tlsconfig/` |
+| `tls` | Cloudflare Origin CA plus Mozilla roots; HTTP/2 SNI `h2.cftunnel.com`; QUIC TLS 1.3, SNI `quic.cftunnel.com`, ALPN `argotunnel` | `tlsconfig/`, `connection/protocol.go` |
 | `connection` | One edge connection: dial, TLS, HTTP/2 **server** handshake, stream dispatch, registration and graceful drain | `connection/http2.go`, `connection/control.go` |
-| `rpc` | A sequential Cap'n Proto RPC client (bootstrap, call, return, finish). It refuses the edge's own calls. Frame decoding is cancel-safe. | go-capnp `rpc` |
+| `rpc` | Sequential registration RPC and a bounded-lifetime QUIC configuration RPC server exporting capability 0; unsupported interfaces are refused. Frame decoding is cancel-safe. | go-capnp `rpc`, `tunnelrpc/quic/cloudflared_server.go` |
+| `quic_connection` | UDP endpoint ownership, registration on the first outbound stream, edge stream admission and graceful drain | `connection/quic_connection.go` |
+| `quic_wire` | Pure request parsing/response encoding plus bounded stream framing for signatures, version and metadata | `tunnelrpc/quic/`, `connection/quic_connection.go` |
+| `transport` | Typed body/reader/writer/responder variants shared by origin services; QUIC abort resets and independent half-close | `httpResponseAdapter`, `quic/safe_stream.go` |
 | `registration` | `RegistrationServer.registerConnection` and `unregisterConnection` | `tunnelrpc/registration_client.go` |
 | `request` | Classifies each edge stream (control, configuration push, WebSocket, TCP, HTTP) from its internal headers | `determineHTTP2Type` |
 | `headers` | Serialized response headers (`cf-cloudflared-response-headers`) and the response meta header | `connection/header.go` |
@@ -49,18 +52,27 @@
   `cf-cloudflared-response-headers`. `content-length` is also sent as a real header. A 101 status is sent as 200.
 - **Configuration pushes** are acknowledged with `{"lastAppliedVersion":v,"err":null}` and otherwise ignored:
   ingress is always local.
-- **Advertised features:** `allow_remote_config` and `serialized_headers` only. The datagram and QUIC features stay
-  off until those transports exist.
+- **QUIC streams:** the connector opens the first bidirectional stream for registration RPC. Incoming streams
+  start with a six-byte data or RPC signature. Data streams then carry version `01`, a Cap'n Proto ConnectRequest,
+  and body bytes terminated by FIN. ConnectResponse metadata carries status and repeated headers; 101 stays 101.
+  Metadata frames are capped at 1 MiB. QUIC configuration RPC acknowledges versions while keeping ingress local.
+- **Advertised features:** `allow_remote_config`, `serialized_headers`, and `support_quic_eof` on QUIC only.
+  No datagram or private-network features are advertised; inbound unidirectional streams and datagrams are disabled.
 
 For the full reverse-engineered reference (Cap'n Proto layouts, quick-tunnel limits, the relay design, the OTP
 bridge), see [docs/research/feasibility.md](docs/research/feasibility.md).
 
 ## Concurrency model
 
-- Each HA connection is one task that owns its h2 `Connection`. The `accept()` loop drives all I/O.
+- Each HA connection owns its HTTP/2 connection driver or QUIC endpoint/connection. QUIC's Tokio driver handles
+  packet IO while the application accepts bidirectional streams. An auto-mode keeper can switch once to HTTP/2
+  after a QUIC transport error; it preserves credentials, ingress and client identity.
 - Stream handlers run in a `JoinSet` owned by that task, so dropping the connection aborts them.
 - The control stream runs as its own handler. It reports the registration result over a `oneshot` channel, then
   waits for the shared `CancellationToken` and unregisters.
+- QUIC control reads map only application close code 0 to EOF. The outer loop waits for the control outcome
+  before leaving on edge closure during drain. Registration results remain authoritative even when the control
+  future and its oneshot complete in one poll. Unfinished response writers reset on drop instead of implying FIN.
 - Credentials and ingress configuration sit behind `Arc` and are immutable. Optional authentication shares a
   bounded login/session state machine under one short-lived mutex across all HA connections. No transition
   awaits IO. Broker key refresh has its own async mutex so concurrent callbacks share one bounded fetch.

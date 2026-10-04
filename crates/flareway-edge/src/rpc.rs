@@ -7,7 +7,10 @@
 use bytes::BytesMut;
 use capnp::message::{Builder, HeapAllocator, Reader, ReaderOptions};
 use capnp::serialize::OwnedSegments;
+use capnp::traits::HasTypeId;
 use flareway_proto::rpc_capnp::{cap_descriptor, exception, message, payload, return_};
+use flareway_proto::tunnelrpc_capnp::configuration_manager;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, warn};
 
@@ -167,6 +170,91 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RpcConn<S> {
     }
 }
 
+/// Serves the capability the QUIC edge bootstraps for remote configuration pushes.
+pub(crate) async fn serve_configuration<S: AsyncRead + AsyncWrite + Unpin>(
+    io: S,
+    deadline: Duration,
+) -> Result<(), EdgeError> {
+    let mut rpc = RpcConn::new(io);
+    let serving = async {
+        while let Some(message) = rpc.recv().await? {
+            if let Some(reply) = configuration_reply(&message)? {
+                rpc.io.write_all(&reply).await?;
+                rpc.io.flush().await?;
+            }
+        }
+        rpc.io.shutdown().await?;
+        Ok(())
+    };
+    tokio::time::timeout(deadline, serving).await.map_err(|_| EdgeError::Timeout("QUIC configuration RPC"))?
+}
+
+fn configuration_reply(original: &Reader<OwnedSegments>) -> Result<Option<Vec<u8>>, EdgeError> {
+    let root: message::Reader<'_> = original.get_root()?;
+    let mut reply = Builder::new_default();
+    match root.which().map_err(capnp::Error::from)? {
+        message::Bootstrap(bootstrap) => {
+            return Ok(Some(configuration_bootstrap(bootstrap?.get_question_id())));
+        }
+        message::Call(call) => {
+            let call = call?;
+            if call.get_interface_id() != configuration_manager::Client::TYPE_ID || call.get_method_id() != 0 {
+                return Ok(Some(capnp::serialize::write_message_to_words(&refusal(call.get_question_id()))));
+            }
+            let target = call.get_target()?.which().map_err(capnp::Error::from)?;
+            if !matches!(target, flareway_proto::rpc_capnp::message_target::ImportedCap(0)) {
+                return Ok(Some(capnp::serialize::write_message_to_words(&refusal(call.get_question_id()))));
+            }
+            let params: configuration_manager::update_configuration_params::Reader<'_> =
+                call.get_params()?.get_content().get_as()?;
+            if params.get_config()?.len() > 1 << 20 {
+                return Err(EdgeError::QuicProtocol("configuration exceeds 1 MiB"));
+            }
+            let version = params.get_version();
+            debug!(version, "edge pushed a remote configuration; local ingress stays authoritative");
+            let mut result = reply.init_root::<message::Builder<'_>>().init_return();
+            result.set_answer_id(call.get_question_id());
+            let result: configuration_manager::update_configuration_results::Builder<'_> =
+                result.init_results().init_content().init_as();
+            let mut ack = result.init_result();
+            ack.set_latest_applied_version(version);
+            ack.set_err("");
+        }
+        message::Finish(_) | message::Release(_) => return Ok(None),
+        message::Abort(exception) => return Err(EdgeError::RpcException(describe(exception?))),
+        _ => return Ok(Some(capnp::serialize::write_message_to_words(&unimplemented(original)?))),
+    }
+    Ok(Some(capnp::serialize::write_message_to_words(&reply)))
+}
+
+fn configuration_bootstrap(question: u32) -> Vec<u8> {
+    // Why: capnp's builder writes capability pointers only through runtime ClientHooks. This wire server owns
+    // export 0 directly, so encode its fixed Return.results layout from rpc.capnp and the capability pointer
+    // format (low bits 3, table index 0), without introducing a second RPC runtime.
+    let struct_pointer = |data_words: u64, pointers: u64| (data_words << 32) | (pointers << 48);
+    let words = [
+        struct_pointer(1, 1), // Message
+        3,                    // Message.return
+        struct_pointer(2, 1), // Return
+        u64::from(question),
+        0,
+        struct_pointer(0, 2),      // Payload
+        3,                         // capability table index 0
+        1 | (7 << 32) | (2 << 35), // inline-composite list, two element words
+        4 | struct_pointer(1, 1),  // one CapDescriptor
+        1,                         // CapDescriptor.senderHosted export 0
+        0,
+    ];
+    let count = u32::try_from(words.len()).expect("invariant: the bootstrap frame has eleven words");
+    let mut bytes = Vec::with_capacity((words.len() + 1) * WORD_BYTES);
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&count.to_le_bytes());
+    for word in words {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes
+}
+
 fn classify_inbound(msg: &Reader<OwnedSegments>, awaiting: Option<u32>) -> Result<Inbound, EdgeError> {
     let root: message::Reader<'_> = msg.get_root()?;
     let Ok(which) = root.which() else {
@@ -314,6 +402,54 @@ mod tests {
     fn pair() -> (RpcConn<DuplexStream>, Edge) {
         let (client, edge) = tokio::io::duplex(4096);
         (RpcConn::new(client), Edge { io: edge, buf: BytesMut::new() })
+    }
+
+    #[test]
+    fn configuration_bootstrap_exports_capability_zero() {
+        let bytes = configuration_bootstrap(42);
+        let message = capnp::serialize::read_message(&bytes[..], ReaderOptions::new()).expect("frame");
+        let root: message::Reader<'_> = message.get_root().expect("root");
+        let message::Return(ret) = root.which().expect("return") else { panic!("return") };
+        let ret = ret.expect("result");
+        assert_eq!(ret.get_answer_id(), 42);
+        let return_::Results(payload) = ret.which().expect("results") else { panic!("results") };
+        let payload = payload.expect("payload");
+        assert!(!payload.get_content().is_null());
+        assert_eq!(bootstrap_import(&payload).expect("import"), 0);
+        // Why: the payload's capability pointer must reference the same descriptor the edge imports.
+        assert_eq!(&bytes[7 * WORD_BYTES..8 * WORD_BYTES], &3u64.to_le_bytes());
+    }
+
+    #[test]
+    fn configuration_rpc_acknowledges_version_and_refuses_other_interfaces() {
+        let mut message = Builder::new_default();
+        {
+            let mut call = message.init_root::<message::Builder<'_>>().init_call();
+            call.set_question_id(9);
+            call.set_interface_id(configuration_manager::Client::TYPE_ID);
+            call.set_method_id(0);
+            call.reborrow().init_target().set_imported_cap(0);
+            let mut params: configuration_manager::update_configuration_params::Builder<'_> =
+                call.init_params().init_content().init_as();
+            params.set_version(17);
+            params.set_config(b"{\"ingress\":[]}");
+        }
+        let bytes = capnp::serialize::write_message_to_words(&message);
+        let message = capnp::serialize::read_message(&bytes[..], ReaderOptions::new()).expect("request");
+        let reply = configuration_reply(&message).expect("handled").expect("reply");
+        let message = capnp::serialize::read_message(&reply[..], ReaderOptions::new()).expect("response");
+        let answer = Answer { message };
+        let result: configuration_manager::update_configuration_results::Reader<'_> =
+            answer.payload().expect("payload").get_content().get_as().expect("result");
+        let ack = result.get_result().expect("ack");
+        assert_eq!(ack.get_latest_applied_version(), 17);
+        assert_eq!(ack.get_err().expect("error").as_bytes(), b"");
+
+        let bytes = capnp::serialize::write_message_to_words(&call_message(10));
+        let message = capnp::serialize::read_message(&bytes[..], ReaderOptions::new()).expect("unsupported call");
+        let reply = configuration_reply(&message).expect("refused").expect("reply");
+        let message = capnp::serialize::read_message(&reply[..], ReaderOptions::new()).expect("refusal");
+        assert_exception_return(&message, 10);
     }
 
     fn bootstrap_return(question: u32, export: u32) -> Builder<HeapAllocator> {

@@ -6,7 +6,7 @@ use std::time::Duration;
 use flareway_edge::credentials::TunnelCredentials;
 use flareway_edge::ingress::Ingress;
 use flareway_edge::quick;
-use flareway_edge::tunnel::{self, DEFAULT_HA_CONNECTIONS, TunnelConfig, TunnelEvent};
+use flareway_edge::tunnel::{self, DEFAULT_HA_CONNECTIONS, ProtocolMode, TunnelConfig, TunnelEvent};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
@@ -19,17 +19,29 @@ const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(45);
 #[tokio::test]
 #[ignore = "uses real Cloudflare quick-tunnel API and edge, without an account"]
 async fn live_graceful_shutdown_and_credential_reuse() {
-    let http = reqwest::Client::builder().timeout(STARTUP_DEADLINE).build().expect("HTTP client");
-    let quick = quick::provision(&http, quick::AuthMode::Public).await.expect("provisioned quick tunnel");
-    run_lifetime(quick.credentials.clone()).await;
-    run_lifetime(quick.credentials).await;
+    credential_reuse(ProtocolMode::Http2).await;
 }
 
-async fn run_lifetime(credentials: TunnelCredentials) {
+#[tokio::test]
+#[ignore = "uses real Cloudflare quick-tunnel API and QUIC edge, without an account"]
+async fn live_quic_graceful_shutdown_and_credential_reuse() {
+    credential_reuse(ProtocolMode::Quic).await;
+}
+
+async fn credential_reuse(protocol: ProtocolMode) {
+    let http = reqwest::Client::builder().timeout(STARTUP_DEADLINE).build().expect("HTTP client");
+    let quick = quick::provision(&http, quick::AuthMode::Public).await.expect("provisioned quick tunnel");
+    run_lifetime(quick.credentials.clone(), protocol).await;
+    run_lifetime(quick.credentials, protocol).await;
+}
+
+async fn run_lifetime(credentials: TunnelCredentials, protocol: ProtocolMode) {
     let shutdown = CancellationToken::new();
     let _cancel_on_exit = shutdown.clone().drop_guard();
     let (tx, mut events) = mpsc::unbounded_channel();
-    let running = tunnel::run(TunnelConfig::new(credentials, Ingress::default()), tx, shutdown.clone());
+    let mut config = TunnelConfig::new(credentials, Ingress::default());
+    config.protocol = protocol;
+    let running = tunnel::run(config, tx, shutdown.clone());
     tokio::pin!(running);
     let mut connected = BTreeSet::new();
     let mut unregistered = BTreeSet::new();

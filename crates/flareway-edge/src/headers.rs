@@ -59,6 +59,17 @@ fn serialized_header(headers: &HeaderMap) -> HeaderValue {
         .expect("invariant: base64 and ';' ':' separators are valid header characters")
 }
 
+pub(crate) fn forwarded_headers(headers: &HeaderMap) -> HeaderMap {
+    let mut forwarded = HeaderMap::new();
+    for (name, value) in headers {
+        if !is_control_header(name.as_str()) && !is_origin_hop_header(name.as_str()) && name != CONNECTOR_MARKER {
+            forwarded.append(name, value.clone());
+        }
+    }
+    forwarded.insert(CONNECTOR_MARKER, HeaderValue::from_static(CONNECTOR_MARKER_VALUE));
+    forwarded
+}
+
 /// The response head sent to the edge for an origin response.
 pub fn origin_response(status: StatusCode, origin_headers: &HeaderMap) -> Response<()> {
     // Why: HTTP/2 has no 101; the edge restores the upgrade from the serialized headers (RFC 7540 §8.1.1).

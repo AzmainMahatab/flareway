@@ -14,8 +14,7 @@ use tracing::{debug, warn};
 
 use super::{EdgeRequest, Exchange, respond_with_status};
 use crate::carrier;
-use crate::h2io::duplex;
-use crate::headers::origin_response;
+use crate::transport::duplex;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -38,30 +37,28 @@ impl TcpOrigin {
 
     pub(super) async fn serve(&self, req: EdgeRequest) {
         if req.exchange != Exchange::WebSocket {
-            return respond_with_status(req.respond, StatusCode::UPGRADE_REQUIRED);
+            return respond_with_status(req.respond, StatusCode::UPGRADE_REQUIRED).await;
         }
         let Some(accept) = websocket_accept(req.request.headers()) else {
-            return respond_with_status(req.respond, StatusCode::BAD_REQUEST);
+            return respond_with_status(req.respond, StatusCode::BAD_REQUEST).await;
         };
         let tcp = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&self.address)).await {
             Ok(Ok(tcp)) => tcp,
             Ok(Err(err)) => {
                 warn!(%err, origin = %self.address, "TCP origin unreachable");
-                return respond_with_status(req.respond, StatusCode::BAD_GATEWAY);
+                return respond_with_status(req.respond, StatusCode::BAD_GATEWAY).await;
             }
             Err(_) => {
                 warn!(origin = %self.address, "TCP origin connect timed out");
-                return respond_with_status(req.respond, StatusCode::GATEWAY_TIMEOUT);
+                return respond_with_status(req.respond, StatusCode::GATEWAY_TIMEOUT).await;
             }
         };
         if let Err(err) = tcp.set_nodelay(true) {
             debug!(%err, "could not disable Nagle on the origin socket");
         }
 
-        let mut respond = req.respond;
-        let send = match respond
-            .send_response(origin_response(StatusCode::SWITCHING_PROTOCOLS, &upgrade_headers(accept)), false)
-        {
+        let respond = req.respond;
+        let send = match respond.send_origin(StatusCode::SWITCHING_PROTOCOLS, &upgrade_headers(accept), false).await {
             Ok(send) => send,
             Err(err) => return debug!(%err, "eyeball left before the WebSocket handshake"),
         };

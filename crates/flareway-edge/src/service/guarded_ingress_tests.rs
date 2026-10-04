@@ -50,6 +50,8 @@ async fn call(guard: GuardedIngress, request: Request<Bytes>, exchange: Exchange
     tasks.spawn(async move {
         let mut connection = h2::server::handshake(server).await.expect("server");
         let (request, respond) = connection.accept().await.expect("request").expect("stream");
+        let request = request.map(crate::transport::EdgeBody::http2);
+        let respond = crate::transport::EdgeResponder::Http2(respond);
         let serving = guard.serve(EdgeRequest { exchange, request, respond });
         tokio::pin!(serving);
         tokio::select! {

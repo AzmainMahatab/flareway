@@ -3,6 +3,8 @@
 ## Available
 
 - **Native Cloudflare Tunnel connector.** There is no `cloudflared` binary, subprocess or log scraping.
+- **QUIC first:** `--protocol auto` defaults to native QUIC with independent HTTP/2 fallback per HA connection.
+  `--protocol quic` and `--protocol http2` force a transport. Registration refusals never switch protocols.
 - **Fixed free URL:** `flareway serve --name N` gives `https://N.<account>.workers.dev`:
   - A relay Worker is deployed through the REST API. Saved quick-tunnel credentials are reused on restart;
     permanent registration refusal provisions a replacement and re-points the same Worker. An unchanged,
@@ -25,7 +27,7 @@
   removes its saved credentials. Active local connectors and references from other Workers prevent deletion.
 - **Token files:** `serve` and `cleanup` accept `--api-token-file` as an alternative to argv/environment tokens.
 - **HTTP reverse proxy:**
-  - streaming bodies both ways, and trailers;
+  - streaming bodies both ways; HTTP trailers with `--protocol http2`;
   - WebSocket upgrades passed through to the origin;
   - the origin sees the public `Host`.
 - **High availability:** 4 edge connections spread across both regions, with the edge address rotating on each retry
@@ -49,4 +51,4 @@
 ## Planned
 
 See [docs/ROADMAP.md](docs/ROADMAP.md):
-- the QUIC transport.
+- CI, protocol drift checks, scheduled live tests and release builds.

@@ -63,6 +63,21 @@ flareway quick --http 8080 --ssh 22    # random https://<words>.trycloudflare.co
 
 Stop either command with Ctrl-C, which unregisters the tunnel from the edge.
 
+## Edge transport
+
+`serve` and `quick` default to `--protocol auto`: QUIC over UDP 7844 first, with HTTP/2 over TCP 7844 as a fallback.
+Each HA connection switches independently after a QUIC transport failure and keeps HTTP/2 for that tunnel lifetime.
+Registration refusals retain the edge's retry decision and never trigger a protocol switch.
+
+```sh
+flareway serve --name mybox --http 8080 --ssh 22 --protocol quic  # require QUIC
+flareway quick --http 8080 --protocol http2                    # require HTTP/2
+```
+
+QUIC lets streams recover from packet loss independently. Performance still depends on the network; no throughput
+advantage is claimed. Cloudflare's QUIC protocol does not carry HTTP trailers; select `http2` when they are required.
+The client-to-Worker connection remains HTTPS/WebSocket regardless of this edge transport choice.
+
 ## Connecting over SSH
 
 On the machine you connect from, use flareway as the SSH `ProxyCommand`:
@@ -117,7 +132,7 @@ process using the same account and name exits with a lock error.
 See [ARCHITECTURE.md](ARCHITECTURE.md). In short:
 - The connector dials the Cloudflare edge over TLS and registers with the same Cap'n Proto RPC that `cloudflared`
   uses.
-- It then serves the edge's HTTP/2 streams: HTTP goes to your dev server, and WebSockets on `/.flareway/ssh` go to
+- It then serves the edge's QUIC or HTTP/2 streams: HTTP goes to your dev server, and WebSockets on `/.flareway/ssh` go to
   your sshd.
 
 ## Building
@@ -144,9 +159,12 @@ all four connections, then repeats with the same credentials:
 
 ```sh
 cargo test -p flareway-edge --test live_edge -- --ignored --exact live_graceful_shutdown_and_credential_reuse
+cargo test -p flareway-edge --test live_edge -- --ignored --exact live_quic_graceful_shutdown_and_credential_reuse
+cargo test -p flareway-edge --lib -- --ignored --exact tunnel::tests::live_auto_fallback_after_quic_handshake_rejection
 ```
 
-The live test uses Cloudflare's real edge. The ordinary test suite leaves it ignored.
+These tests use Cloudflare's real edge. The fallback test deliberately offers an incompatible QUIC ALPN, then
+requires a real HTTP/2 registration and unregister. They remain ignored by the ordinary suite.
 
 An account-level recovery test starts isolated HTTP and SSH servers, creates one uniquely named
 `flareway-test-` Worker, checks saved-credential reuse without another deployment, injects an unused tunnel UUID
@@ -158,6 +176,7 @@ an intentionally untagged disposable Worker, token-file authentication, deletion
 
 ```sh
 uv run tools/live_relay.py --token-file ./scratch/token.txt
+uv run tools/live_relay.py --token-file ./scratch/token.txt --protocol quic
 ```
 
 The token file must contain `Account ID` and `Your API Token` labels, each followed by its value. Credentials
@@ -177,6 +196,9 @@ uv run tools/live_relay.py --token-file ./scratch/token.txt --auth
 It sends no email. Signature, claim, cookie, browser-binding, replay and expiry tests run automatically in the
 ordinary Rust suite; relay gates also run in the vendor's `workerd` runtime through Miniflare. The test package
 pins a current stable `workerd` because stable Miniflare bundles a binary older than the deployment compatibility date.
+
+The controller accepts `--protocol auto|quic|http2`. In public HTTP modes it also checks byte-identical 2 MiB
+fixed-length and chunked uploads/responses, HEAD semantics, and text/binary application WebSockets.
 
 For the real broker login, add `--browser-email YOUR_AUTHORIZED_EMAIL`. Once the fixture is ready,
 `browser-login.json` in its log directory contains the test URL. Open it in a browser, enter the email code, and

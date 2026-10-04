@@ -4,9 +4,6 @@ mod guarded_ingress;
 mod http_origin;
 mod tcp_origin;
 
-use bytes::Bytes;
-use h2::RecvStream;
-use h2::server::SendResponse;
 use http::{Request, StatusCode};
 use tracing::debug;
 
@@ -17,7 +14,7 @@ pub use tcp_origin::TcpOrigin;
 pub const SSH_PATH: &str = "/.flareway/ssh";
 pub const READY_PATH: &str = "/.flareway/ready";
 
-use crate::headers::connector_response;
+use crate::transport::{EdgeBody, EdgeResponder};
 
 /// Whether the eyeball asked for a plain HTTP exchange or a WebSocket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,8 +26,8 @@ pub enum Exchange {
 /// One eyeball request handed to a service, with the handle to answer it on.
 pub struct EdgeRequest {
     pub exchange: Exchange,
-    pub request: Request<RecvStream>,
-    pub respond: SendResponse<Bytes>,
+    pub request: Request<EdgeBody>,
+    pub respond: EdgeResponder,
 }
 
 #[derive(Debug, Clone)]
@@ -50,15 +47,15 @@ impl Service {
         match self {
             Self::Http(origin) => origin.serve(req).await,
             Self::TcpOverWebSocket(origin) => origin.serve(req).await,
-            Self::Status(status) => respond_with_status(req.respond, *status),
+            Self::Status(status) => respond_with_status(req.respond, *status).await,
             Self::Guarded(ingress) => Box::pin(ingress.serve(req)).await,
         }
     }
 }
 
 /// Answers with a connector-generated status and no body.
-pub(crate) fn respond_with_status(mut respond: SendResponse<Bytes>, status: StatusCode) {
-    if let Err(err) = respond.send_response(connector_response(status), true) {
+pub(crate) async fn respond_with_status(respond: EdgeResponder, status: StatusCode) {
+    if let Err(err) = respond.send_status(status).await {
         debug!(%err, "edge stream closed before the status response");
     }
 }
