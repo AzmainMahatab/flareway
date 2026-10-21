@@ -178,7 +178,9 @@ not serialized by the local lock. Cleanup does not remove SSH aliases or unrelat
 
 ## Edge reconnect and shutdown
 
-Each connection rotates through its assigned region's addresses. After one full cycle of failed registrations,
+Each connection resolves the edge addresses before its first dial. A discovery failure at startup is retried with
+reconnect backoff exactly like later rediscovery, so a connector started before the network is up waits for it
+instead of exiting. Each connection rotates through its assigned region's addresses. After one full cycle of failed registrations,
 it re-runs SRV and address discovery before its next dial. A successful registration resets this failure cycle.
 Discovery errors retain the need to refresh and are reported with reconnect backoff; they do not silently dial an
 old address. Healthy connections own their snapshots and continue serving during another connection's refresh.

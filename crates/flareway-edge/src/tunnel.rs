@@ -86,11 +86,6 @@ pub async fn run(
     if config.ha_connections == 0 {
         return Err(EdgeError::InvalidConfig("at least one HA connection is required"));
     }
-    let edges = tokio::select! {
-        biased;
-        () = shutdown.cancelled() => return Ok(()),
-        found = discover(config.ip_version) => found?,
-    };
     let protocol = config.protocol.initial();
     let connector = Arc::new(Connector {
         tls: edge_client_config(protocol),
@@ -116,7 +111,7 @@ pub async fn run(
         let keeper = Keeper {
             connector: Arc::clone(&connector),
             fallback: fallback.clone(),
-            addresses: AddressCycle::new(edges.clone(), conn_index),
+            addresses: AddressCycle::undiscovered(conn_index),
             ip_version: config.ip_version,
             conn_index,
             events: events.clone(),
@@ -230,23 +225,35 @@ fn should_fallback(error: &EdgeError) -> bool {
 
 /// Each keeper owns its address snapshot; healthy connections never block or restart for another keeper's DNS.
 struct AddressCycle {
-    edges: EdgeAddresses,
+    // Why: a keeper starts without a snapshot so startup discovery failures take the same backoff-and-retry path as
+    // later rediscovery, instead of ending the tunnel because the network was not up yet.
+    edges: Option<EdgeAddresses>,
     conn_index: u8,
     attempt: u32,
     failed_addresses: usize,
 }
 
 impl AddressCycle {
-    fn new(edges: EdgeAddresses, conn_index: u8) -> Self {
-        Self { edges, conn_index, attempt: 0, failed_addresses: 0 }
+    fn undiscovered(conn_index: u8) -> Self {
+        Self { edges: None, conn_index, attempt: 0, failed_addresses: 0 }
     }
 
+    #[cfg(test)]
+    fn new(edges: EdgeAddresses, conn_index: u8) -> Self {
+        Self { edges: Some(edges), ..Self::undiscovered(conn_index) }
+    }
+
+    /// # Panics
+    /// If called before a successful [`Self::refresh`]; the keeper refreshes whenever [`Self::exhausted`] holds.
     fn current(&self) -> SocketAddr {
-        self.edges.pick(self.conn_index, self.attempt)
+        self.edges
+            .as_ref()
+            .expect("invariant: exhausted cycles are refreshed before dialing")
+            .pick(self.conn_index, self.attempt)
     }
 
     fn exhausted(&self) -> bool {
-        self.failed_addresses >= self.edges.address_count(self.conn_index)
+        self.edges.as_ref().is_none_or(|edges| self.failed_addresses >= edges.address_count(self.conn_index))
     }
 
     fn failed(&mut self, registered: bool) {
@@ -259,7 +266,7 @@ impl AddressCycle {
         &mut self,
         discovery: impl Future<Output = Result<EdgeAddresses, EdgeError>>,
     ) -> Result<(), EdgeError> {
-        self.edges = discovery.await?;
+        self.edges = Some(discovery.await?);
         self.attempt = 0;
         self.failed_addresses = 0;
         Ok(())
@@ -399,6 +406,17 @@ mod tests {
         cycle.refresh(async { Ok(edges(&[3, 4])) }).await.expect("rediscovered");
         assert_eq!(cycle.current(), "127.0.0.3:7844".parse().expect("address"));
         assert!(!cycle.exhausted());
+    }
+
+    #[tokio::test]
+    async fn startup_discovery_failure_is_retried_like_rediscovery() {
+        let mut cycle = AddressCycle::undiscovered(1);
+        assert!(cycle.exhausted());
+        assert!(cycle.refresh(async { Err(EdgeError::NoEdgeAddresses) }).await.is_err());
+        assert!(cycle.exhausted());
+        cycle.refresh(async { Ok(edges(&[5, 6])) }).await.expect("network came up");
+        assert!(!cycle.exhausted());
+        assert_eq!(cycle.current(), "127.0.0.6:7844".parse().expect("address"));
     }
 
     #[tokio::test]

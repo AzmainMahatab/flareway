@@ -17,7 +17,7 @@ tests pass. The OpenSSH CLI test needs Windows OpenSSH first on `PATH` (see S2).
 
 ## Reliability
 
-- [ ] R6 Retry initial edge discovery — a transient DNS/network failure at startup retries with backoff instead of exiting; `tunnel::run` currently returns the first `discover` error and `serve`'s supervisor exits on it.
+- [x] R6 Retry initial edge discovery — a transient DNS/network failure at startup retries with backoff instead of exiting. Verified 2026-10-21: undiscovered-cycle unit test, live QUIC reuse/shutdown test, workspace gates.
 - [ ] R7 Retry transient provisioning and API failures — quick-tunnel provisioning and Cloudflare API 5xx/transport errors retry with bounded backoff; 4xx refusals stay fatal.
 - [ ] R8 Resolve the relay 502 colo anomaly — reproduce with `x-flareway-offline-reason` (open since phase 3), then fix or document the cause.
 - [ ] R9 Reconnect jitter — `tunnel::retry_delay` is deterministic, while cloudflared's `BackoffTimer` draws its delay from `github.com/cloudflare/backoff`. Confirm that package's distribution and match it so HA connections and many connectors do not reconnect in lockstep.
