@@ -31,7 +31,7 @@
   - WebSocket upgrades passed through to the origin;
   - the origin sees the public `Host`.
 - **High availability:** 4 edge connections spread across both regions, with the edge address rotating on each retry
-  and exponential backoff capped at 32 s, or the edge's own retry hint when it gives one. After every address in a
+  and randomized (full-jitter) exponential backoff below 32 s as in cloudflared, or the edge's own retry hint when it gives one. After every address in a
   connection's assigned region fails registration, it resolves the edge addresses again. Healthy connections stay up.
   Startup discovery failures are retried with the same backoff, so a connector can start before the network.
   Quick-tunnel provisioning and Cloudflare API calls retry brief outages (no answer, HTTP 429/5xx) a few times.

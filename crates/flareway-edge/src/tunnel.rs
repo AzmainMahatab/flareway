@@ -42,7 +42,9 @@ impl ProtocolMode {
         }
     }
 }
-// Why: cloudflared's reconnect backoff starts at 1 s and doubles over 5 retries (32 s ceiling).
+
+// Why: cloudflared's reconnect backoff starts at 1 s and doubles over 5 retries (32 s ceiling); like its
+// `cloudflare/backoff` strategy, the actual wait is drawn uniformly below that ceiling (full jitter).
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX_DOUBLINGS: u32 = 5;
 
@@ -198,7 +200,7 @@ impl Keeper {
     }
 
     async fn wait_to_retry(&self, err: &EdgeError, failures: u32) {
-        let retry_in = retry_delay(err, failures);
+        let retry_in = retry_delay(err, failures, fastrand::f64());
         warn!(conn_index = self.conn_index, %err, ?retry_in, "tunnel connection unavailable");
         let _ = self.events.send(TunnelEvent::Disconnected {
             conn_index: self.conn_index,
@@ -273,10 +275,16 @@ impl AddressCycle {
     }
 }
 
-fn retry_delay(err: &EdgeError, failures: u32) -> Duration {
+/// The wait before the next dial: the edge's own hint when it gives one, otherwise `draw` (in `[0, 1)`) of the
+/// exponential ceiling, so connections and connectors that failed together do not reconnect in lockstep.
+fn retry_delay(err: &EdgeError, failures: u32, draw: f64) -> Duration {
     if let EdgeError::Registration { retry_after: Some(hint), .. } = err {
         return *hint;
     }
+    backoff_ceiling(failures).mul_f64(draw)
+}
+
+fn backoff_ceiling(failures: u32) -> Duration {
     BACKOFF_BASE * 2u32.pow(failures.saturating_sub(1).min(BACKOFF_MAX_DOUBLINGS))
 }
 
@@ -371,10 +379,17 @@ mod tests {
     }
 
     #[test]
-    fn backs_off_exponentially_up_to_the_ceiling() {
+    fn backs_off_exponentially_up_to_the_ceiling_with_full_jitter() {
+        let ceilings: Vec<u64> = (1..=8).map(|f| backoff_ceiling(f).as_secs()).collect();
+        assert_eq!(ceilings, [1, 2, 4, 8, 16, 32, 32, 32]);
         let io = EdgeError::Timeout("test");
-        let delays: Vec<u64> = (1..=8).map(|f| retry_delay(&io, f).as_secs()).collect();
-        assert_eq!(delays, [1, 2, 4, 8, 16, 32, 32, 32]);
+        assert_eq!(retry_delay(&io, 3, 0.0), Duration::ZERO);
+        assert_eq!(retry_delay(&io, 3, 0.5), Duration::from_secs(2));
+        assert_eq!(retry_delay(&io, 9, 0.25), Duration::from_secs(8));
+        let mut draws = fastrand::Rng::with_seed(7);
+        for failures in 1..=8 {
+            assert!(retry_delay(&io, failures, draws.f64()) < backoff_ceiling(failures));
+        }
     }
 
     #[test]
@@ -384,7 +399,7 @@ mod tests {
             retry_after: Some(Duration::from_secs(9)),
             should_retry: true,
         };
-        assert_eq!(retry_delay(&refusal, 1), Duration::from_secs(9));
+        assert_eq!(retry_delay(&refusal, 1, 0.0), Duration::from_secs(9));
     }
 
     fn edges(octets: &[u8]) -> EdgeAddresses {

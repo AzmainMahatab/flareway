@@ -14,6 +14,7 @@ bytes = "1.12.1"
 capnp = "0.27.2"
 flareway-proto = { path = "../flareway-proto" }
 flareway-auth = { path = "../flareway-auth" }
+fastrand = "2.5.0"
 futures-util = "0.3.34"
 h2 = "0.4.19"
 hickory-resolver = "0.26.3"
