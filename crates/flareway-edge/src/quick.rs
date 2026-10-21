@@ -134,7 +134,7 @@ fn parse_provision_response(
 ) -> Result<QuickTunnel, EdgeError> {
     let envelope: Envelope = serde_json::from_str(body).map_err(|_| {
         let excerpt: String = body.chars().take(MAX_ERROR_BODY_CHARS).collect();
-        EdgeError::QuickApiRefused(format!("HTTP {status}, unexpected body: {excerpt}"))
+        EdgeError::QuickApiRefused { status, details: format!("unexpected body: {excerpt}") }
     })?;
     match envelope.result {
         Some(t) if envelope.success => {
@@ -146,17 +146,13 @@ fn parse_provision_response(
             tunnel.validate()?;
             Ok(tunnel)
         }
-        _ => Err(EdgeError::QuickApiRefused(describe_errors(status, &envelope.errors))),
+        _ => Err(EdgeError::QuickApiRefused { status, details: describe_errors(&envelope.errors) }),
     }
 }
 
-fn describe_errors(status: reqwest::StatusCode, errors: &[ApiMessage]) -> String {
+fn describe_errors(errors: &[ApiMessage]) -> String {
     let details: Vec<String> = errors.iter().map(|e| format!("{} ({})", e.message, e.code)).collect();
-    if details.is_empty() {
-        format!("HTTP {status}, no error details")
-    } else {
-        format!("HTTP {status}: {}", details.join("; "))
-    }
+    if details.is_empty() { "no error details".to_owned() } else { details.join("; ") }
 }
 
 #[cfg(test)]
@@ -188,11 +184,22 @@ mod tests {
     }
 
     #[test]
-    fn reports_api_errors() {
+    fn reports_api_errors_and_retries_only_overload_or_service_failures() {
         let body = r#"{"success":false,"result":null,"errors":[{"code":1015,"message":"rate limited"}]}"#;
         let err = parse_provision_response(reqwest::StatusCode::TOO_MANY_REQUESTS, body, AuthMode::Public)
             .expect_err("refused");
         assert!(err.to_string().contains("rate limited (1015)"), "{err}");
+        assert!(err.is_transient_api_failure());
+        let refused =
+            parse_provision_response(reqwest::StatusCode::BAD_REQUEST, body, AuthMode::Public).expect_err("refused");
+        assert!(!refused.is_transient_api_failure());
+        let invalid = parse_provision_response(
+            reqwest::StatusCode::OK,
+            &OK_BODY.replace("trycloudflare.com", "evil.example"),
+            AuthMode::Public,
+        )
+        .expect_err("invalid tunnel");
+        assert!(!invalid.is_transient_api_failure());
     }
 
     #[test]
@@ -200,6 +207,7 @@ mod tests {
         let err = parse_provision_response(reqwest::StatusCode::BAD_GATEWAY, "<html>oops</html>", AuthMode::Public)
             .expect_err("refused");
         assert!(err.to_string().contains("502") && err.to_string().contains("oops"), "{err}");
+        assert!(err.is_transient_api_failure());
     }
 
     #[test]

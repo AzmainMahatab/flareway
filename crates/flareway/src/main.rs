@@ -8,6 +8,7 @@ mod platform;
 mod proxy_cmd;
 mod quick_cmd;
 mod ready;
+mod retry;
 mod serve_cmd;
 mod session;
 mod ssh_cmd;
@@ -70,7 +71,14 @@ async fn main() -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+// Why: Cloudflare's API and quick-tunnel calls answered within a few seconds in live runs, and the largest request is
+// the few-kilobyte relay script; 30 s bounds a stalled connection so the transient-failure retry can act on it.
+const API_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The HTTP client for Cloudflare's APIs, identifying flareway.
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().user_agent(concat!("flareway/", env!("CARGO_PKG_VERSION"))).build()?)
+    Ok(reqwest::Client::builder()
+        .user_agent(concat!("flareway/", env!("CARGO_PKG_VERSION")))
+        .timeout(API_REQUEST_TIMEOUT)
+        .build()?)
 }

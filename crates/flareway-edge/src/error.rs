@@ -34,8 +34,8 @@ pub enum EdgeError {
     #[error("quick tunnel API request failed: {0}")]
     QuickApi(#[from] reqwest::Error),
 
-    #[error("quick tunnel API refused the request: {0}")]
-    QuickApiRefused(String),
+    #[error("quick tunnel API refused the request (HTTP {status}): {details}")]
+    QuickApiRefused { status: reqwest::StatusCode, details: String },
 
     #[error("invalid quick tunnel: {0}")]
     InvalidQuickTunnel(&'static str),
@@ -69,4 +69,20 @@ impl EdgeError {
             _ => true,
         }
     }
+
+    /// Whether a failed quick-tunnel API call may succeed if repeated: the request never got an answer, or the
+    /// service reported overload or an internal failure. Refusals of the request itself are final.
+    #[must_use]
+    pub fn is_transient_api_failure(&self) -> bool {
+        match self {
+            Self::QuickApi(err) => !err.is_builder(),
+            Self::QuickApiRefused { status, .. } => is_transient_status(*status),
+            _ => false,
+        }
+    }
+}
+
+/// HTTP 429 and 5xx answers mean the service did not handle the request and asks for, or allows, a later retry.
+fn is_transient_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }

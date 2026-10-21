@@ -1,12 +1,12 @@
 use anyhow::Context;
 use clap::Args;
-use flareway_edge::quick;
+use flareway_edge::{EdgeError, quick};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::expose::ExposeArgs;
 use crate::ready::{Lookup, READY_DEADLINE, wait_until_ready};
-use crate::{http_client, session};
+use crate::{http_client, retry, session};
 
 #[derive(Args)]
 pub struct QuickArgs {
@@ -23,7 +23,11 @@ pub async fn run(args: QuickArgs) -> anyhow::Result<()> {
 async fn run_command(args: QuickArgs, shutdown: CancellationToken) -> anyhow::Result<()> {
     let http = http_client()?;
     let Some(quick) = session::unless_cancelled(&shutdown, async {
-        quick::provision(&http, quick::AuthMode::Public).await.context("provisioning a quick tunnel")
+        retry::transient("provisioning a quick tunnel", EdgeError::is_transient_api_failure, || {
+            quick::provision(&http, quick::AuthMode::Public)
+        })
+        .await
+        .context("provisioning a quick tunnel")
     })
     .await?
     else {

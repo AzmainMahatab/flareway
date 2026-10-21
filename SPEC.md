@@ -42,6 +42,10 @@ QUIC requires outbound UDP 7844; HTTP/2 requires outbound TCP 7844. HTTP trailer
   A freshly provisioned tunnel refused before any registration exits non-zero, preventing a provisioning loop.
   Transient connection failures reuse credentials with backoff. Provisioning, state, deployment and readiness
   failures are reported rather than triggering credential replacement.
+- **Transient API failures:** quick-tunnel provisioning, the subdomain lookup, relay deployment and cleanup are
+  each retried as a whole operation when the request gets no answer or the service answers HTTP 429 or 5xx:
+  at most five attempts with jittered exponential delays of 1–8 s. Other refusals are reported at once.
+  Deployment and cleanup re-read the Worker list on every attempt, so a retry after an unanswered request converges.
 - **State:** `<state-root>/tunnels/<account-id>/<NAME>.json` stores the quick hostname, credentials, broker mode,
   relay proof and deployment checkpoint. Replacement is atomic. The command holds a nonblocking OS lock on `<NAME>.lock` for its
   lifetime. Missing files are expected; malformed or unreadable files are errors. Unix account directories use
@@ -102,7 +106,8 @@ them. Authentication responses use `no-store` and `no-referrer`.
 
 - **`ADDR`** is either a bare port, meaning `127.0.0.1:PORT`, or `host:port`. A `user@` prefix is dropped. A missing
   port is an error.
-- **Provisioning:** it provisions a quick tunnel and runs 4 HA connections.
+- **Provisioning:** it provisions a quick tunnel, retrying transient API failures as `serve` does, and runs 4 HA
+  connections.
 - **Output:** once `/.flareway/ready` has answered `204` for 15 s with no failure, it prints to stdout:
   - `HTTP: https://<host>` when `--http` is given;
   - the `ssh` command line when `--ssh` is given.

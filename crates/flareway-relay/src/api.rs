@@ -21,6 +21,21 @@ pub enum ApiError {
     UnexpectedBody { operation: String, status: StatusCode, excerpt: String },
 }
 
+impl ApiError {
+    /// Whether repeating the whole operation may succeed: the request got no answer, or Cloudflare reported
+    /// overload (429) or an internal failure (5xx). Ownership and validation refusals are final.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Transport(err) => !err.is_builder(),
+            Self::Refused { status, .. } | Self::UnexpectedBody { status, .. } => {
+                *status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+            }
+            Self::UnmanagedWorker(_) => false,
+        }
+    }
+}
+
 /// An account-scoped API token and the account it belongs to.
 #[derive(Clone)]
 pub struct Credentials {
@@ -158,6 +173,23 @@ mod tests {
         let err = parse_envelope::<Subdomain>("upload", StatusCode::BAD_GATEWAY, "<html>bad gateway</html>")
             .expect_err("bad");
         assert!(matches!(err, ApiError::UnexpectedBody { .. }), "{err}");
+        assert!(err.is_transient());
+    }
+
+    #[test]
+    fn only_overload_and_service_failures_are_transient() {
+        let body = r#"{"success":false,"errors":[{"code":10013,"message":"try again"}],"result":null}"#;
+        for (status, transient) in [
+            (StatusCode::TOO_MANY_REQUESTS, true),
+            (StatusCode::SERVICE_UNAVAILABLE, true),
+            (StatusCode::FORBIDDEN, false),
+            (StatusCode::NOT_FOUND, false),
+            (StatusCode::BAD_REQUEST, false),
+        ] {
+            let err = parse_success("deploy", status, body).expect_err("refused");
+            assert_eq!(err.is_transient(), transient, "{status}");
+        }
+        assert!(!ApiError::UnmanagedWorker("box".into()).is_transient());
     }
 
     #[test]

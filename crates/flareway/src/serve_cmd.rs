@@ -1,7 +1,8 @@
 use anyhow::Context;
 use clap::Args;
+use flareway_edge::EdgeError;
 use flareway_edge::quick::{self, AuthMode, QuickTunnel};
-use flareway_relay::api::CloudflareApi;
+use flareway_relay::api::{ApiError, CloudflareApi};
 use flareway_relay::worker::{Relay, RelaySettings, WorkerName, relay_url};
 use http::Uri;
 use tokio_util::sync::CancellationToken;
@@ -13,7 +14,7 @@ use crate::expose::ExposeArgs;
 use crate::ready::{Lookup, READY_DEADLINE, wait_until_ready};
 use crate::session::SessionError;
 use crate::state::{ServeState, StateStore};
-use crate::{http_client, platform, session};
+use crate::{http_client, platform, retry, session};
 
 #[derive(Args)]
 pub struct ServeArgs {
@@ -41,7 +42,9 @@ async fn run_command(args: ServeArgs, shutdown: CancellationToken) -> anyhow::Re
     let api = CloudflareApi::new(http.clone(), args.account.load()?);
     let relay = Relay::new(api);
     let Some(subdomain) = session::unless_cancelled(&shutdown, async {
-        relay.account_subdomain().await.context("checking the Cloudflare account")
+        retry::transient("checking the Cloudflare account", ApiError::is_transient, || relay.account_subdomain())
+            .await
+            .context("checking the Cloudflare account")
     })
     .await?
     else {
@@ -130,7 +133,12 @@ impl ServeRuntime for Runtime {
         self.auth.mode()
     }
     async fn provision(&self) -> anyhow::Result<QuickTunnel> {
-        let quick = quick::provision(&self.http, self.auth.mode()).await.context("provisioning a quick tunnel")?;
+        let mode = self.auth.mode();
+        let quick = retry::transient("provisioning a quick tunnel", EdgeError::is_transient_api_failure, || {
+            quick::provision(&self.http, mode)
+        })
+        .await
+        .context("provisioning a quick tunnel")?;
         info!(hostname = %quick.hostname, "quick tunnel provisioned");
         Ok(quick)
     }
@@ -151,7 +159,11 @@ impl Runtime {
             state,
             &settings.fingerprint(),
             |target| async move {
-                self.relay.deploy(&self.name, &target, &settings).await.context("deploying the relay Worker")?;
+                retry::transient("deploying the relay Worker", ApiError::is_transient, || {
+                    self.relay.deploy(&self.name, &target, &settings)
+                })
+                .await
+                .context("deploying the relay Worker")?;
                 info!(worker = %self.name, %target, "relay Worker deployed");
                 Ok(())
             },
