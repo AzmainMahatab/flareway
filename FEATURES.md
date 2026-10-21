@@ -52,5 +52,7 @@
 
 ## Planned
 
-See [docs/ROADMAP.md](docs/ROADMAP.md):
-- Execute the new workflows and verify their platform release builds.
+See [ROADMAP.md](ROADMAP.md) for the full list. Highlights:
+- Execute the workflows, verify platform release builds and publish a first release.
+- Retry transient startup failures (edge discovery, provisioning, Cloudflare API) instead of exiting.
+- Run as a background service, a `status` command, generic TCP forwarding and multiple HTTP routes.

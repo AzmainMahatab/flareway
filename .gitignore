@@ -2,4 +2,5 @@
 
 # Local spikes, live tests, logs and credentials
 /scratch/
+/.agents/handoff.md
 node_modules/

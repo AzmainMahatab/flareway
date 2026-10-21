@@ -216,7 +216,7 @@ no trailer frame; origin trailers finish its response without forwarding trailer
 
 | Situation | Status |
 |---|---|
-| HTTP origin unreachable | 502 |
+| HTTP origin unreachable or connect timed out (10 s) | 502 |
 | TCP origin refused the connection | 502 |
 | TCP origin connect timed out (10 s) | 504 |
 | Non-WebSocket request to a TCP service | 426 |
