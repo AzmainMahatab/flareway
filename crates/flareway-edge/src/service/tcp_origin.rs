@@ -3,8 +3,6 @@
 //!
 //! The connector completes the WebSocket handshake itself and exchanges the TCP bytes as binary messages.
 
-use std::time::Duration;
-
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use tokio::net::TcpStream;
 use tokio_tungstenite::WebSocketStream;
@@ -12,11 +10,9 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tracing::{debug, warn};
 
-use super::{EdgeRequest, Exchange, respond_with_status};
+use super::{CONNECT_TIMEOUT, EdgeRequest, Exchange, respond_with_status};
 use crate::carrier;
 use crate::transport::duplex;
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A local TCP service (usually `sshd`), addressed as `host:port`.
 #[derive(Debug, Clone, PartialEq, Eq)]

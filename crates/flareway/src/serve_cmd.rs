@@ -194,7 +194,6 @@ mod live_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account::parse_account;
     use flareway_edge::EdgeError;
     use flareway_edge::credentials::TunnelCredentials;
     use std::cell::{Cell, RefCell};
@@ -358,14 +357,6 @@ mod tests {
         supervise(&runtime, CancellationToken::new()).await.expect("stopped");
         assert_eq!(runtime.started.borrow().len(), 1);
         assert_eq!(runtime.provisions.get(), 0);
-    }
-
-    #[test]
-    fn account_ids_cannot_escape_the_state_directory() {
-        assert!(parse_account("0123456789abcdef0123456789abcdef").is_ok());
-        for input in ["../account", "", "01234567-89ab-cdef-0123-456789abcdef", "zz23456789abcdef0123456789abcdef"] {
-            assert!(parse_account(input).is_err());
-        }
     }
 
     #[tokio::test]

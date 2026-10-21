@@ -3,6 +3,7 @@ use flareway_edge::service::SSH_PATH;
 use http::Uri;
 use http::uri::{Authority, PathAndQuery, Scheme};
 use std::str::FromStr;
+
 /// Where the client's WebSocket goes: `host` means `https://host/.flareway/ssh`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarrierTarget(pub Uri);

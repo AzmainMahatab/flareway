@@ -72,7 +72,7 @@ pub fn command_syntax() -> crate::ssh_config::CommandSyntax {
     }
 }
 
-/// Permission adapter for newly created SSH config files, before they contain configuration data.
+/// Owner-only permissions for newly created tunnel state and SSH config files, applied before they hold data.
 pub struct PrivateFiles {
     #[cfg(windows)]
     sid: String,

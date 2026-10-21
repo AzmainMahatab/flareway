@@ -10,7 +10,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
-use super::{EdgeRequest, Exchange, respond_with_status};
+use super::{CONNECT_TIMEOUT, EdgeRequest, Exchange, respond_with_status};
 use crate::request::INTERNAL_UPGRADE;
 use crate::transport::{EdgeBody, EdgeResponder, duplex};
 
@@ -34,6 +34,7 @@ impl HttpOrigin {
     pub fn new(authority: Authority) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
+        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
         let client = Client::builder(TokioExecutor::new()).build(connector);
         Self { authority, client }
     }

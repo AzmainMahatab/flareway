@@ -1,5 +1,13 @@
 import { expect, test } from "bun:test";
-import { upstreamUrl } from "../src/relay.js";
+import { headerText, upstreamUrl } from "../src/relay.js";
+
+test("offline reasons become bounded header-safe text", () => {
+  expect(headerText("fetch failed: TypeError: Network\r\nconnection lost — retry")).toBe(
+    "fetch failed: TypeError: Network??connection lost ? retry",
+  );
+  expect(headerText("x".repeat(1000)).length).toBe(300);
+  expect(() => new Headers({ "x-flareway-offline-reason": headerText("line\nbreak\u0000ü") })).not.toThrow();
+});
 
 test("leading slashes cannot redirect forwarding away from the tunnel", () => {
   const target = new URL("https://tunnel.trycloudflare.com");

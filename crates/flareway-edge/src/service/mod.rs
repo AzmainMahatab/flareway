@@ -4,6 +4,8 @@ mod guarded_ingress;
 mod http_origin;
 mod tcp_origin;
 
+use std::time::Duration;
+
 use http::{Request, StatusCode};
 use tracing::debug;
 
@@ -13,6 +15,10 @@ pub use tcp_origin::TcpOrigin;
 
 pub const SSH_PATH: &str = "/.flareway/ssh";
 pub const READY_PATH: &str = "/.flareway/ready";
+
+// Why: origins are local services that accept within milliseconds; an unanswered dial (a firewalled or
+// blackholed address) must fail the eyeball's request instead of holding its edge stream open indefinitely.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 use crate::transport::{EdgeBody, EdgeResponder};
 

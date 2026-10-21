@@ -19,6 +19,7 @@ enum SshCommand {
     /// Remove a managed alias; repeated removal succeeds.
     Remove {
         alias: Alias,
+        /// SSH config to edit; defaults to ~/.ssh/config.
         #[arg(long)]
         config: Option<PathBuf>,
     },

@@ -65,4 +65,12 @@ mod tests {
             assert!(!err.contains("secret"));
         }
     }
+
+    #[test]
+    fn account_ids_cannot_escape_the_state_directory() {
+        assert!(parse_account("0123456789abcdef0123456789abcdef").is_ok());
+        for input in ["../account", "", "01234567-89ab-cdef-0123-456789abcdef", "zz23456789abcdef0123456789abcdef"] {
+            assert!(parse_account(input).is_err());
+        }
+    }
 }

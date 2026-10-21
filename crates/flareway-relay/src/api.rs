@@ -84,9 +84,7 @@ impl CloudflareApi {
         let body = response.text().await?;
         parse_envelope(operation, status, &body)
     }
-}
 
-impl CloudflareApi {
     /// Like [`Self::send`] for operations whose `result` carries nothing we use (it may even be `null`).
     pub(crate) async fn send_unit(&self, operation: &str, request: RequestBuilder) -> Result<(), ApiError> {
         let response = request.send().await?;

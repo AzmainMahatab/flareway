@@ -6,15 +6,23 @@ const SECRET = "relay-test-shared-secret-32-bytes-minimum";
 const PROOF = "connector-test-proof-32-bytes-minimum";
 const scriptPath = fileURLToPath(new URL("../src/relay.js", import.meta.url));
 
-/** @param {Record<string, string>} protection @param {(mf: Miniflare, seen: Headers[]) => Promise<void>} check */
-async function withWorker(protection, check) {
+/**
+ * @param {Record<string, string>} protection
+ * @param {(mf: Miniflare, seen: Headers[]) => Promise<void>} check
+ * @param {Record<string, string>} [originHeaders]
+ * @param {number} [originStatus]
+ */
+async function withWorker(protection, check, originHeaders = {}, originStatus = 200) {
   const seen = [];
   const origin = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
       seen.push(request.headers);
-      return new Response("origin", { headers: { "x-flareway-connector": "1" } });
+      return new Response("origin", {
+        status: originStatus,
+        headers: { "x-flareway-connector": "1", ...originHeaders },
+      });
     },
   });
   const mf = new Miniflare({
@@ -75,4 +83,25 @@ test("SSH protection applies at segment boundaries while HTTP receives the relay
     }
     expect(seen.every((headers) => headers.get("x-flareway-relay-secret") === PROOF)).toBe(true);
   });
+});
+
+test("tunnel redirects move to the relay host and unparseable locations pass through", async () => {
+  // Why: Miniflare presents dispatched requests on its own listener, so that host is the relay's inbound host.
+  const cases = [
+    ["/next?x=1", (/** @type {string} */ relayHost) => `https://${relayHost}/next?x=1`],
+    ["http://[unparseable", () => "http://[unparseable"],
+  ];
+  for (const [location, expected] of cases) {
+    await withWorker(
+      {},
+      async (mf) => {
+        const response = await mf.dispatchFetch("https://relay.example/start", { redirect: "manual" });
+        expect(response.status).toBe(302);
+        expect(response.headers.get("location")).toBe(expected((await mf.ready).host));
+        await response.text();
+      },
+      { location },
+      302,
+    );
+  }
 });

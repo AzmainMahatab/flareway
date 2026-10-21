@@ -98,11 +98,27 @@ export function upstreamUrl(inbound, target) {
  * @returns {string}
  */
 function rehome(location, upstream, target, inbound) {
+  // Why: an origin may send a Location that is not a URL; it cannot name the tunnel host, so it passes unchanged.
+  if (!URL.canParse(location, upstream)) return location;
   const moved = new URL(location, upstream);
   if (moved.host !== target.host) return location;
   moved.protocol = "https:";
   moved.host = inbound.host;
   return moved.toString();
+}
+
+// Why: the reason is a diagnostic excerpt; 300 characters holds an exception message and a cf-ray without letting
+// an arbitrary error text grow the response head.
+const MAX_REASON_CHARS = 300;
+
+/**
+ * Header values must be visible ASCII or spaces; otherwise Headers.set throws and the offline page becomes a
+ * Worker exception page.
+ * @param {string} text
+ * @returns {string}
+ */
+export function headerText(text) {
+  return text.replace(/[^\x20-\x7e]/g, "?").slice(0, MAX_REASON_CHARS);
 }
 
 /**
@@ -115,7 +131,7 @@ function offline(reason) {
     headers: {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
-      "x-flareway-offline-reason": reason,
+      "x-flareway-offline-reason": headerText(reason),
     },
   });
 }
