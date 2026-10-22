@@ -1,8 +1,9 @@
 name: CI
 
 on:
+  # Why: pull requests already run the matrix for their branches; pushes run it once more only on main.
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
   workflow_call:

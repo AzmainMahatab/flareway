@@ -49,11 +49,11 @@ tests pass. The OpenSSH CLI test needs Windows OpenSSH first on `PATH` (see S2).
 
 ## Side quests
 
-- [ ] S1 Duplicate CI runs — `ci.yml` triggers on pushes to every branch and on `pull_request`, so a PR branch runs the matrix twice.
+- [x] S1 Duplicate CI runs — `ci.yml` triggers on pushes to every branch and on `pull_request`, so a PR branch runs the matrix twice. Fixed 2026-10-22: pushes run CI only on main; pull requests cover branches.
 - [ ] S2 CLI test depends on which `ssh` is first on `PATH` — `managed_profiles_work_with_real_openssh_and_restore_personal_config` fails under Git Bash (MSYS OpenSSH 10.5p1 ignores the Windows-path Include) and passes with Windows OpenSSH 10.0p2.
-- [ ] S3 Long lines inside `tokio::select!` — rustfmt skips macro bodies; `connection.rs:136-138` and `quic_connection.rs:152,167` exceed 120 columns.
+- [x] S3 Long lines inside `tokio::select!` — rustfmt skips macro bodies; `connection.rs:136-138` and `quic_connection.rs:152,167` exceed 120 columns. Fixed 2026-10-22: the three registration blocks share Dial::announce; remaining long lines are strings and comments rustfmt leaves alone.
 - [x] S4 Token maps keyed by raw secrets — `flow.rs` stores pending/ticket/session entries in `BTreeMap<Secret, _>`, so lookups compare attacker-supplied cookies byte by byte; keying by a SHA-256 digest removes the ordering side channel and lets `Secret` drop `PartialOrd`/`Ord`. Fixed 2026-10-22: maps keyed by SecretKey digests, constant-time Secret equality; cargo-mutants on secret.rs/flow.rs 51 caught, 1 equivalent (Debug output emptied still discloses nothing).
-- [ ] S5 Readiness probe rebuilds its HTTP client — `ready.rs` builds a new `reqwest::Client` (TLS roots included) every 2 s probe.
+- [x] S5 Readiness probe rebuilds its HTTP client — `ready.rs` builds a new `reqwest::Client` (TLS roots included) every 2 s probe. Fixed 2026-10-22: one client per readiness wait with a Cloudflare DNS resolver, pooling off; live quick-tunnel announcement.
 
 ## Library candidates
 

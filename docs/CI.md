@@ -7,7 +7,7 @@ build release artifacts yet. The completed phase-7 checks remain the latest exec
 
 | File | Trigger | Work |
 |---|---|---|
-| [`ci.yml`](../.github/workflows/ci.yml) | Branch push, pull request, manual dispatch, reusable call | Rust formatting, Clippy and workspace tests on Ubuntu 24.04, Windows 2025 and macOS 15; Bun/workerd tests; Ruff and actionlint |
+| [`ci.yml`](../.github/workflows/ci.yml) | Push to `main`, pull request, manual dispatch, reusable call | Rust formatting, Clippy and workspace tests on Ubuntu 24.04, Windows 2025 and macOS 15; Bun/workerd tests; Ruff and actionlint |
 | [`upstream-drift.yml`](../.github/workflows/upstream-drift.yml) | Monday 04:23 UTC or manual dispatch | Compare current cloudflared source against the reviewed revision |
 | [`live-edge.yml`](../.github/workflows/live-edge.yml) | Monday 04:41 UTC or manual dispatch | Real HTTP/2 and QUIC registration/reuse/unregister, followed by incompatible-ALPN fallback |
 | [`release-builds.yml`](../.github/workflows/release-builds.yml) | `v*` tag push or manual dispatch | Run CI gates, build native release binaries, smoke test, package and upload archives/checksums |
