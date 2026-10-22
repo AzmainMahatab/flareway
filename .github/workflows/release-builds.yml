@@ -104,7 +104,7 @@ jobs:
           New-Item -ItemType Directory -Path $stage,$artifacts | Out-Null
           $binary = Join-Path "target/$env:RELEASE_TARGET/release" $env:RELEASE_BINARY
           Copy-Item -LiteralPath $binary -Destination $stage
-          Copy-Item -LiteralPath README.md,FEATURES.md,SPEC.md,ARCHITECTURE.md -Destination $stage
+          Copy-Item -LiteralPath README.md,FEATURES.md,SPEC.md,ARCHITECTURE.md,SECURITY.md,CHANGELOG.md -Destination $stage
           Copy-Item -LiteralPath docs -Destination $stage -Recurse
           $notices = Join-Path $stage 'proto'
           New-Item -ItemType Directory -Path $notices | Out-Null

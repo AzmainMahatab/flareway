@@ -1,0 +1,44 @@
+# Contributing
+
+## Setup
+
+- Rust: `rust-toolchain.toml` pins the compiler, rustfmt and Clippy; rustup installs them on first use.
+- Bun runs the relay Worker's runtime tests (`crates/flareway-relay`).
+- OpenSSH is needed by the SSH alias tests (Windows: Windows OpenSSH first on `PATH`; see [docs/TESTING.md](docs/TESTING.md)).
+- `uv` runs the Python live-test driver in `tools/`.
+
+## Before committing
+
+Run the ordinary gates in [docs/TESTING.md](docs/TESTING.md): rustfmt, Clippy with warnings denied, the Rust
+workspace tests and the Bun tests. Real-network and account-level tests are opt-in; run the ones a change can
+affect (for example the live edge tests after touching `flareway-edge`) and say which ones ran.
+
+## Conventions
+
+- Workspace lints forbid `unsafe` and deny `unwrap`; `expect` states the invariant it relies on.
+- Errors are typed in libraries (`thiserror`) and carry context in the binary (`anyhow`).
+- Diagnostics go through `tracing`; stdout carries only data output (URL announcements, the proxy's SSH stream,
+  generated completions and manual page).
+- Comments explain non-obvious decisions with `Why:`, `Intention:` or `Ex:`; thresholds are named constants with
+  the evidence behind them.
+- One logical change per commit, with a message that describes the change.
+
+## Documentation
+
+Update the documents a change affects in the same commit:
+
+| Document | Holds |
+|---|---|
+| [README.md](README.md) | Install and usage |
+| [FEATURES.md](FEATURES.md) | What works today |
+| [SPEC.md](SPEC.md) | Exact command, wire and state contracts |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Crates, modules and concurrency model |
+| [docs/adr/](docs/adr/) | Architectural decisions and their evidence |
+| [ROADMAP.md](ROADMAP.md) | Open and finished work items |
+| [CHANGELOG.md](CHANGELOG.md) | User-visible changes per release |
+
+## Protocol changes
+
+The edge contract follows a reviewed cloudflared revision (SPEC, "Wire contract with the edge"). The weekly drift
+workflow fails when the watched cloudflared sources change; review the diff, adapt code and tests if needed, then
+advance the baseline in `.github/workflows/upstream-drift.yml` with the evidence in the commit message.

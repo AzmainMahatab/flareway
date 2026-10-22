@@ -1,0 +1,70 @@
+# Testing
+
+The ordinary suite needs no network or account. Run it before every commit:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+bun install --cwd ./crates/flareway-relay --frozen-lockfile
+bun test --cwd ./crates/flareway-relay
+```
+
+On Windows, run the Rust suite from PowerShell or another shell whose first `ssh` on `PATH` is Windows OpenSSH.
+Git Bash puts its MSYS OpenSSH first, which ignores the Windows-path `Include` that the SSH alias test relies on.
+
+## Real-network tests
+
+These tests are ignored by the ordinary suite and use Cloudflare's real edge.
+
+An opt-in test provisions an account-free quick tunnel, waits for all four registrations, gracefully unregisters
+all four connections, then repeats with the same credentials:
+
+```sh
+cargo test -p flareway-edge --test live_edge -- --ignored --exact live_graceful_shutdown_and_credential_reuse
+cargo test -p flareway-edge --test live_edge -- --ignored --exact live_quic_graceful_shutdown_and_credential_reuse
+cargo test -p flareway-edge --lib -- --ignored --exact tunnel::tests::live_auto_fallback_after_quic_handshake_rejection
+```
+
+These tests use Cloudflare's real edge. The fallback test deliberately offers an incompatible QUIC ALPN, then
+requires a real HTTP/2 registration and unregister. They remain ignored by the ordinary suite.
+
+An account-level recovery test starts isolated HTTP and SSH servers, creates one uniquely named
+`flareway-test-` Worker, checks saved-credential reuse without another deployment, injects an unused tunnel UUID
+to obtain a real permanent edge refusal, and checks replacement at the same fixed URL. Each session verifies
+HTTP, an SSH command and a byte-identical 64 KiB SFTP roundtrip through the actual `flareway proxy` binary.
+It also invokes OpenSSH through a generated alias using a proxy executable with spaces and a percent sign in
+its path, then verifies alias removal restores the original config. Cleanup checks cover an active state lock,
+an intentionally untagged disposable Worker, token-file authentication, deletion and repeated deletion.
+
+```sh
+uv run tools/live_relay.py --token-file ./scratch/token.txt
+uv run tools/live_relay.py --token-file ./scratch/token.txt --protocol quic
+```
+
+The token file must contain `Account ID` and `Your API Token` labels, each followed by its value. Credentials
+are passed in the test process's environment. The test uses temporary state and origins, deletes its exact
+Worker after success or a reported test failure, and verifies deletion. Logs default to
+`scratch/resilience/live`; an abrupt process termination can leave the Worker named in those logs for manual
+cleanup. This test requires explicit account authorization and remains ignored by the ordinary suite.
+
+The authentication variant verifies public → SSH-secret → OTP → public mode on the same URL, rejects
+missing/wrong SSH secrets and direct quick-host access, and checks real SSH/SFTP and generated OpenSSH aliases
+in each mode. Cloudflare's settings API must confirm the encrypted bindings disappear when protection is disabled:
+
+```sh
+uv run tools/live_relay.py --token-file ./scratch/token.txt --auth
+```
+
+It sends no email. Signature, claim, cookie, browser-binding, replay and expiry tests run automatically in the
+ordinary Rust suite; relay gates also run in the vendor's `workerd` runtime through Miniflare. The test package
+pins a current stable `workerd` because stable Miniflare bundles a binary older than the deployment compatibility date.
+
+The controller accepts `--protocol auto|quic|http2`. In public HTTP modes it also checks byte-identical 2 MiB
+fixed-length and chunked uploads/responses, HEAD semantics, and text/binary application WebSockets.
+
+For the real broker login, add `--browser-email YOUR_AUTHORIZED_EMAIL`. Once the fixture is ready,
+`browser-login.json` in its log directory contains the test URL. Open it in a browser, enter the email code, and
+leave the browser at the returned test page. The fixture waits up to eight minutes for that authenticated origin
+request, then unregisters and deletes its Worker. Fully unattended broker testing additionally requires an
+authorized inbox reader; a disposable address by itself does not remove that requirement.

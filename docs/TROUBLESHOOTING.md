@@ -1,0 +1,72 @@
+# Troubleshooting
+
+flareway logs to stderr and to daily files under `<state-root>/logs` (see README for the state root and the
+`FLAREWAY_LOG`/`FLAREWAY_FILE_LOG` filters). `FLAREWAY_LOG=flareway_edge=debug` shows each edge connection attempt.
+
+## `serve` fails before the tunnel starts
+
+**`Cloudflare API read the workers.dev subdomain failed (HTTP 4xx): ...`**
+- An authentication error means the token is wrong, expired or for another account. Check `CLOUDFLARE_ACCOUNT_ID`
+  (32 hex digits from Workers & Pages) and that the token belongs to that account.
+- Otherwise the account may have no `workers.dev` subdomain yet, which Cloudflare assigns the first time Workers
+  is opened. Open **Workers & Pages** in the Cloudflare dashboard once, then retry.
+
+**`Cloudflare API check relay ownership failed`**, or an upload/deploy step failing with HTTP 403: the token lacks
+**Workers Scripts: Edit** on the account.
+
+**`Worker NAME is not tagged as owned by flareway; refusing to modify it`**: a Worker with that name already exists
+and was not created by flareway. Choose another `--name`; flareway never overwrites or deletes unowned Workers.
+
+**`locking the tunnel state; another serve process may own this account and name`**: another `serve` (or a
+`cleanup`) for the same account and name is running. Stop it, or use a different `--name`.
+
+Brief Cloudflare API outages (no answer, HTTP 429 or 5xx) are retried automatically; the log shows
+`transient Cloudflare failure; retrying`. An error after that has persisted for about 15 s.
+
+## The tunnel starts but no URL is printed
+
+**`https://HOST did not reach this connector within 120s (last: ...)`**
+- `last: HTTP 530` or `HTTP 502` right after the first start: Cloudflare had not routed the new hostname yet.
+  Fresh quick hostnames took 15–30 s in live tests, and some starts converged after about a minute. Restart;
+  `serve` reuses its saved tunnel, so later starts usually announce sooner.
+- `last:` a DNS or connection error: the machine cannot reach the hostname itself. Check outbound HTTPS and DNS.
+
+**`tunnel connection unavailable`** repeating with a growing `retry_in`: the edge cannot be reached. Outbound
+TCP and UDP port 7844 must be open. A startup DNS failure is retried the same way, so `serve` can be started
+before the network is up.
+
+**`QUIC unavailable; switching this connection to HTTP/2`**: UDP 7844 is blocked or QUIC failed. This is
+expected on such networks and needs no action; `--protocol http2` skips the QUIC attempt.
+
+On IPv6-only networks, add `--edge-ip-version 6`.
+
+## The fixed URL shows "Tunnel offline"
+
+The relay answered, but no connector did. The `x-flareway-offline-reason` response header says why:
+
+```sh
+curl -sI https://NAME.SUBDOMAIN.workers.dev/ | grep -i x-flareway-offline-reason
+```
+
+- `upstream 530 without connector marker` or `upstream 502 without connector marker`: the connector is not
+  running or not yet registered. Start `serve`, or wait for its URL announcement.
+- `fetch failed: ...`: the Worker could not reach the tunnel hostname at all.
+- The `cf-ray` value identifies the request if you report a problem.
+
+## SSH problems
+
+**`flareway proxy` fails with HTTP 403:** the relay requires an SSH shared secret (its response body is
+`SSH secret required`). Pass `--ssh-secret-file` with the same secret as the server's.
+
+**`ssh mybox` ignores the alias on Windows:** Git Bash runs its own MSYS OpenSSH, which cannot read the Windows
+path of the managed `Include`. Use Windows OpenSSH (`C:\Windows\System32\OpenSSH\ssh.exe`, or PowerShell's
+`ssh`) until this is supported (ROADMAP R14).
+
+**`ssh -v` shows the connection closing right after it starts:** run `FLAREWAY_LOG=debug ssh ...` to see the
+proxy's own log on stderr, and check that the server's `--ssh` address is the local sshd.
+
+## Stale state
+
+If the relay Worker was edited or deleted outside flareway, stop `serve`, delete
+`<state-root>/tunnels/<account-id>/<NAME>.json` and start again; flareway provisions and deploys afresh.
+`flareway cleanup --name NAME` removes both the Worker and that file.

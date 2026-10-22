@@ -12,7 +12,7 @@ tests pass. The OpenSSH CLI test needs Windows OpenSSH first on `PATH` (see S2).
 - [ ] R1 Choose a project license — a `LICENSE` file exists, README states it, and release archives include it.
 - [ ] R2 Lint and dry-run the workflows locally — actionlint passes on all four workflow files and the local gates pass.
 - [ ] R3 Execute hosted CI, drift, live-edge and release matrices — CI is green on Linux/Windows/macOS. Release archives build, musl binaries are static and checksums verify. The drift job fails on a deliberate source difference.
-- [ ] R4 Install documentation — README has an Install section (release archive, `cargo install --git`) and upgrade/uninstall notes.
+- [~] R4 Install documentation — README has an Install section (release archive, `cargo install --git`) and upgrade/uninstall notes. Source install documented and checked 2026-10-22; release-archive steps wait for R5.
 - [ ] R5 Publish v0.1.0 — remote configured, tag pushed, GitHub Release carries the archives and checksums produced by R3.
 
 ## Reliability
@@ -27,7 +27,7 @@ tests pass. The OpenSSH CLI test needs Windows OpenSSH first on `PATH` (see S2).
 ## Security and platform
 
 - [ ] R12 Native Windows ACLs — replace the `whoami.exe`/`icacls.exe` subprocesses (resolved through `PATH`, run on every state save) with the Win32 security API through a maintained crate. The resulting ACL is verified identical.
-- [ ] R13 Security document — `SECURITY.md` states the threat model (relay proof, quick-host bypass, token scope, OTP limits) and how to report issues.
+- [x] R13 Security document — `SECURITY.md` states the threat model (relay proof, quick-host bypass, token scope, OTP limits) and how to report issues. Done 2026-10-22: SECURITY.md; private vulnerability reporting must be enabled on the GitHub repository.
 - [ ] R14 Git for Windows OpenSSH — `ssh add` produces Include paths that MSYS OpenSSH (Git Bash's `ssh`) also reads, or refuses with a clear message.
 
 ## Features
@@ -44,8 +44,8 @@ tests pass. The OpenSSH CLI test needs Windows OpenSSH first on `PATH` (see S2).
 
 ## Documentation
 
-- [ ] R23 Separate user and contributor docs — README keeps install, usage and troubleshooting; verification and live-test detail moves to `docs/TESTING.md`; add `CONTRIBUTING.md` and `CHANGELOG.md`.
-- [ ] R24 Troubleshooting guide — missing `workers.dev` subdomain, token permissions, blocked UDP 7844, held state lock, startup 530s and offline-page reasons.
+- [x] R23 Separate user and contributor docs — README keeps install, usage and troubleshooting; verification and live-test detail moves to `docs/TESTING.md`; add `CONTRIBUTING.md` and `CHANGELOG.md`. Done 2026-10-22: docs/TESTING.md, CONTRIBUTING.md, CHANGELOG.md; README keeps install and usage; links checked.
+- [x] R24 Troubleshooting guide — missing `workers.dev` subdomain, token permissions, blocked UDP 7844, held state lock, startup 530s and offline-page reasons. Done 2026-10-22: docs/TROUBLESHOOTING.md quotes the actual error and log texts.
 
 ## Side quests
 
