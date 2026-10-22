@@ -63,6 +63,22 @@ pub(crate) struct Dial {
     pub previous_attempts: u8,
 }
 
+impl Dial {
+    /// Logs a successful registration and reports it to the tunnel's event observer.
+    pub fn announce(
+        &self,
+        details: ConnectionDetails,
+        protocol: Protocol,
+        events: &mpsc::UnboundedSender<TunnelEvent>,
+    ) {
+        let location = details.location;
+        info!(conn_index = self.conn_index, %location, edge = %self.edge, ?protocol, "registered tunnel connection");
+        // Why: the observer is optional; a dropped receiver must not affect the connection.
+        let _ =
+            events.send(TunnelEvent::Connected { conn_index: self.conn_index, location, edge: self.edge, protocol });
+    }
+}
+
 pub(crate) struct ConnectionEnd {
     pub registered: bool,
     pub result: Result<(), EdgeError>,
@@ -132,10 +148,10 @@ impl Connector {
                 },
                 outcome = &mut registration_rx, if awaiting_registration => {
                     awaiting_registration = false;
-                    let details = outcome.map_err(|_| EdgeError::RpcProtocol("control stream handler vanished".into()))??;
+                    let details =
+                        outcome.map_err(|_| EdgeError::RpcProtocol("control stream handler vanished".into()))??;
                     *registered = true;
-                    info!(conn_index = dial.conn_index, location = %details.location, edge = %dial.edge, "registered tunnel connection");
-                    let _ = events.send(TunnelEvent::Connected { conn_index: dial.conn_index, location: details.location, edge: dial.edge, protocol: Protocol::Http2 });
+                    dial.announce(details, Protocol::Http2, events);
                 }
                 () = &mut control_deadline, if registration_tx.is_some() => {
                     return Err(EdgeError::Timeout("the edge to open the control stream"));

@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::EdgeError;
 use crate::connection::{
@@ -148,8 +148,7 @@ pub(crate) async fn serve(
                 awaiting_registration = false;
                 let details = outcome.map_err(|_| EdgeError::QuicProtocol("control handler vanished"))??;
                 *registered = true;
-                info!(conn_index = dial.conn_index, location = %details.location, edge = %dial.edge, protocol = "quic", "registered tunnel connection");
-                let _ = events.send(TunnelEvent::Connected { conn_index: dial.conn_index, location: details.location, edge: dial.edge, protocol: Protocol::Quic });
+                dial.announce(details, Protocol::Quic, events);
             }
             () = shutdown.cancelled(), if !draining => {
                 if !*registered { return Ok(()) }
@@ -161,10 +160,12 @@ pub(crate) async fn serve(
                 if awaiting_registration {
                     // Why: polling control can send the oneshot and finish in the same turn, after select already
                     // polled its receiver. Read that authoritative result before classifying stream completion.
-                    let details = (&mut registration_rx).await.map_err(|_| EdgeError::QuicProtocol("control handler vanished"))??;
+                    let details = (&mut registration_rx)
+                        .await
+                        .map_err(|_| EdgeError::QuicProtocol("control handler vanished"))??;
                     awaiting_registration = false;
                     *registered = true;
-                    let _ = events.send(TunnelEvent::Connected { conn_index: dial.conn_index, location: details.location, edge: dial.edge, protocol: Protocol::Quic });
+                    dial.announce(details, Protocol::Quic, events);
                 }
                 if !draining {
                     result?;
