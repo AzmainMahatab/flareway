@@ -25,6 +25,8 @@
   Original config text is preserved, concurrent edits are locked, and new files have private permissions.
 - **Cleanup:** `flareway cleanup --name NAME` deletes only an exactly named, flareway-tagged Worker and then
   removes its saved credentials. Active local connectors and references from other Workers prevent deletion.
+- **Status:** `flareway status [--account-id ID]` lists saved tunnels, whether a connector holds each one's lock,
+  the HTTP mode, quick hostname and whether the relay points at it, from local state alone.
 - **Token files:** `serve` and `cleanup` accept `--api-token-file` as an alternative to argv/environment tokens.
 - **HTTP reverse proxy:**
   - streaming bodies both ways; HTTP trailers with `--protocol http2`;

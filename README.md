@@ -125,6 +125,8 @@ Existing unmanaged text is preserved. Edited managed files and symlink config fi
 glob characters, percent characters or `${...}` expansions; executable and identity paths can contain spaces and
 literal percent signs. The ordinary test suite requires an installed OpenSSH client for its configuration checks.
 
+`flareway status` lists the tunnels saved on this machine and whether a connector is running for each.
+
 After stopping a connector, remove its relay and saved tunnel credentials:
 
 ```sh

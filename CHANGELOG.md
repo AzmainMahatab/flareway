@@ -17,6 +17,6 @@ First release candidate (0.1.0).
 - Optional email OTP for HTTP and an SSH shared secret at the relay.
 - `flareway cleanup`: removes an owned relay Worker and its saved state.
 - `--protocol auto|quic|http2` and `--edge-ip-version 4|6`.
-- `flareway completions SHELL` and `flareway man`.
+- `flareway completions SHELL`, `flareway man` and `flareway status`.
 - Retries for edge discovery at startup and for transient Cloudflare API and provisioning failures; reconnect
   delays use full jitter.

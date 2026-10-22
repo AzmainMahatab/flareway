@@ -170,6 +170,15 @@ and retryable; `.lock` remains. API refusal leaves saved credentials intact. The
 Ownership must remain under flareway's control between inspection and deletion; external account mutations are
 not serialized by the local lock. Cleanup does not remove SSH aliases or unrelated account resources.
 
+### `flareway status`
+
+`flareway status [--account-id ID]` reads `<state-root>/tunnels/*/*.json` without network access and prints a
+tab-separated table to stdout: account, name, connector (`running` when another process holds the name's lock,
+otherwise `stopped`), HTTP mode (`public` or `email-otp`), quick hostname, and relay target (`deployed` when the
+last successful deployment points at that hostname, otherwise `pending`). An unreadable state file is listed with
+its error instead of hiding the others. Credentials and secrets are never printed. Probing takes each lock
+non-blockingly and releases it at once.
+
 ## Local state and logging configuration
 
 - **State root:** `%LOCALAPPDATA%/flareway` on Windows, `~/Library/Application Support/flareway` on macOS,

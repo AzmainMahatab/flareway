@@ -15,6 +15,7 @@ mod session;
 mod ssh_cmd;
 mod ssh_config;
 mod state;
+mod status_cmd;
 mod target;
 mod transport;
 
@@ -51,6 +52,8 @@ enum RunCommand {
     Ssh(ssh_cmd::SshArgs),
     /// Delete an exactly named flareway-owned Worker and its saved tunnel state.
     Cleanup(cleanup_cmd::CleanupArgs),
+    /// List the tunnels saved on this machine and whether a connector is running, without network access.
+    Status(status_cmd::StatusArgs),
 }
 
 #[tokio::main]
@@ -75,6 +78,7 @@ async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Res
         RunCommand::Proxy(_) => ("proxy", "warn"),
         RunCommand::Ssh(_) => ("ssh", "info"),
         RunCommand::Cleanup(_) => ("cleanup", "info"),
+        RunCommand::Status(_) => ("status", "warn"),
     };
     // Why: initialization failures are raised before a logger exists, so the runtime reports them to stderr.
     logging::init(logging, name, default_filter)?;
@@ -84,6 +88,7 @@ async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Res
         RunCommand::Proxy(args) => proxy_cmd::run(args).await,
         RunCommand::Ssh(args) => ssh_cmd::run(args),
         RunCommand::Cleanup(args) => cleanup_cmd::run(args).await,
+        RunCommand::Status(args) => status_cmd::run(&args),
     };
     if let Err(err) = result {
         tracing::error!("{err:#}");

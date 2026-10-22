@@ -1,6 +1,6 @@
 //! Atomic credential state, scoped by account and Worker name.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -54,14 +54,7 @@ impl StateStore {
     }
 
     pub fn load(&self) -> anyhow::Result<Option<ServeState>> {
-        let file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err).context("reading saved tunnel state"),
-        };
-        let state: ServeState = serde_json::from_reader(file).context("parsing saved tunnel state")?;
-        state.quick.validate().context("validating saved quick tunnel")?;
-        Ok(Some(state))
+        read_state(&self.path)
     }
 
     pub fn save(&self, state: &ServeState) -> anyhow::Result<()> {
@@ -83,6 +76,81 @@ impl StateStore {
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err).context("removing saved tunnel state"),
         }
+    }
+}
+
+fn read_state(path: &Path) -> anyhow::Result<Option<ServeState>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).context("reading saved tunnel state"),
+    };
+    let state: ServeState = serde_json::from_reader(file).context("parsing saved tunnel state")?;
+    state.quick.validate().context("validating saved quick tunnel")?;
+    Ok(Some(state))
+}
+
+/// One saved tunnel found in the state directory.
+pub struct SavedTunnel {
+    pub account: String,
+    pub name: String,
+    pub running: bool,
+    /// The parsed state, or why it could not be read; one unreadable file never hides the others.
+    pub state: anyhow::Result<ServeState>,
+}
+
+/// Lists every saved tunnel under `root`, ordered by account and name, without network access.
+pub fn list_saved(root: &Path) -> anyhow::Result<Vec<SavedTunnel>> {
+    let mut found = Vec::new();
+    for account in read_dir_or_empty(&root.join("tunnels"))? {
+        let account = account.context("listing tunnel accounts")?;
+        if !account.file_type().context("inspecting a tunnel account")?.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(account.path()).context("listing saved tunnels")? {
+            let path = entry.context("listing saved tunnels")?.path();
+            let Some(name) = saved_name(&path) else { continue };
+            let state = read_state(&path).and_then(|state| state.context("saved tunnel state disappeared"));
+            found.push(SavedTunnel {
+                account: account.file_name().to_string_lossy().into_owned(),
+                name: name.to_string(),
+                running: lock_held(&path.with_extension("lock"))?,
+                state,
+            });
+        }
+    }
+    found.sort_by(|a, b| (&a.account, &a.name).cmp(&(&b.account, &b.name)));
+    Ok(found)
+}
+
+fn read_dir_or_empty(path: &Path) -> anyhow::Result<Vec<std::io::Result<std::fs::DirEntry>>> {
+    match std::fs::read_dir(path) {
+        Ok(entries) => Ok(entries.collect()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err).context("listing the tunnel state directory"),
+    }
+}
+
+/// The Worker name of a `<NAME>.json` state file; temporary files and other names are not saved tunnels.
+fn saved_name(path: &Path) -> Option<WorkerName> {
+    if path.extension()? != "json" {
+        return None;
+    }
+    path.file_stem()?.to_str()?.parse().ok()
+}
+
+/// Whether a `serve` or `cleanup` process holds this name's lock right now.
+fn lock_held(path: &Path) -> anyhow::Result<bool> {
+    let lock = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(lock) => lock,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err).context("opening a tunnel state lock"),
+    };
+    // Why: the OS lock is the definitive ownership signal; acquiring it here releases it again when `lock` drops.
+    match lock.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(err)) => Err(err).context("probing a tunnel state lock"),
     }
 }
 
@@ -160,6 +228,48 @@ mod tests {
         assert!(state.needs_deploy("changed-settings"));
         state.quick.hostname = "second.trycloudflare.com".into();
         assert!(state.needs_deploy("test-deployment"));
+    }
+
+    #[test]
+    fn lists_saved_tunnels_with_their_owner_state_and_keeps_listing_past_unreadable_files() {
+        let directory = tempfile::tempdir().expect("directory");
+        assert!(list_saved(directory.path()).expect("empty root").is_empty());
+        let running =
+            StateStore::open(directory.path(), Uuid::from_u128(2), &"web".parse().expect("name")).expect("store");
+        running.save(&state("running.trycloudflare.com")).expect("save");
+        let stopped =
+            StateStore::open(directory.path(), Uuid::from_u128(1), &"box".parse().expect("name")).expect("store");
+        stopped.save(&state("stopped.trycloudflare.com")).expect("save");
+        drop(stopped);
+        let broken =
+            StateStore::open(directory.path(), Uuid::from_u128(1), &"bad".parse().expect("name")).expect("store");
+        fs::write(&broken.path, b"{broken").expect("write");
+        drop(broken);
+
+        let listed = list_saved(directory.path()).expect("list");
+        let summary: Vec<_> = listed
+            .iter()
+            .map(|t| {
+                (
+                    t.account.as_str(),
+                    t.name.as_str(),
+                    t.running,
+                    t.state.as_ref().ok().map(|s| s.quick.hostname.as_str()),
+                )
+            })
+            .collect();
+        let first = Uuid::from_u128(1).simple().to_string();
+        let second = Uuid::from_u128(2).simple().to_string();
+        assert_eq!(
+            summary,
+            [
+                (first.as_str(), "bad", false, None),
+                (first.as_str(), "box", false, Some("stopped.trycloudflare.com")),
+                (second.as_str(), "web", true, Some("running.trycloudflare.com")),
+            ]
+        );
+        drop(running);
+        assert!(!list_saved(directory.path()).expect("list").iter().any(|t| t.running));
     }
 
     #[test]

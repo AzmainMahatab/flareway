@@ -10,7 +10,7 @@ tests pass. The OpenSSH CLI test needs Windows OpenSSH first on `PATH` (see S2).
 ## Release readiness
 
 - [ ] R1 Choose a project license — a `LICENSE` file exists, README states it, and release archives include it.
-- [ ] R2 Lint and dry-run the workflows locally — actionlint passes on all four workflow files and the local gates pass.
+- [x] R2 Lint and dry-run the workflows locally — actionlint passes on all four workflow files and the local gates pass. Verified 2026-10-22: actionlint 1.7.12 with shellcheck 0.11.0 clean on all four workflows; Ruff and local gates pass.
 - [ ] R3 Execute hosted CI, drift, live-edge and release matrices — CI is green on Linux/Windows/macOS. Release archives build, musl binaries are static and checksums verify. The drift job fails on a deliberate source difference.
 - [~] R4 Install documentation — README has an Install section (release archive, `cargo install --git`) and upgrade/uninstall notes. Source install documented and checked 2026-10-22; release-archive steps wait for R5.
 - [ ] R5 Publish v0.1.0 — remote configured, tag pushed, GitHub Release carries the archives and checksums produced by R3.
@@ -33,7 +33,7 @@ tests pass. The OpenSSH CLI test needs Windows OpenSSH first on `PATH` (see S2).
 ## Features
 
 - [ ] R15 Background service — `flareway service install|uninstall` for a systemd user unit, a launchd agent and Windows, with restart on failure.
-- [ ] R16 Status command — `flareway status` lists saved tunnels per account and name, the deployed host and whether a connector holds the lock, without network access.
+- [x] R16 Status command — `flareway status` lists saved tunnels per account and name, the deployed host and whether a connector holds the lock, without network access. Done 2026-10-22: listing test with a held lock, a stopped tunnel and an unreadable file; render test; gates.
 - [ ] R17 Generic TCP forwarding — `serve --tcp NAME=ADDR` routes `/.flareway/tcp/NAME`, and a client `flareway forward` binds a local port to it (databases, RDP, VNC).
 - [ ] R18 Multiple HTTP routes — path-prefix routes to several local HTTP origins on one tunnel.
 - [ ] R19 Configuration file — an optional profile file reproduces `serve` options for services and long command lines.
