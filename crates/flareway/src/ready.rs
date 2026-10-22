@@ -4,14 +4,16 @@
 //! route in live tests, and a re-pointed relay Worker a few seconds. Polling a path the connector itself answers
 //! is the definitive signal.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use hickory_resolver::Resolver;
 use hickory_resolver::config::{CLOUDFLARE, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use reqwest::StatusCode;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use tokio::time::{Instant, sleep};
 use tracing::debug;
 
@@ -25,7 +27,6 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 // another already served (live measurement 2026-09-30), so readiness means an unbroken run of successes this long.
 const STABLE_WINDOW: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-const HTTPS_PORT: u16 = 443;
 
 /// How probe requests find the host's address.
 pub enum Lookup {
@@ -40,18 +41,12 @@ pub enum Lookup {
 /// failure, or fails after `deadline`.
 pub async fn wait_until_ready(host: &str, lookup: &Lookup, deadline: Duration) -> anyhow::Result<()> {
     let give_up = Instant::now() + deadline;
-    let resolver = match lookup {
-        Lookup::System => None,
-        Lookup::Cloudflare => Some(
-            Resolver::builder_with_config(ResolverConfig::udp_and_tcp(&CLOUDFLARE), TokioRuntimeProvider::default())
-                .build()?,
-        ),
-    };
+    let client = probe_client(lookup)?;
     let mut last = String::from("no attempt finished");
     let mut streak = Streak::default();
     while Instant::now() < give_up {
         let now = Instant::now();
-        match probe(host, resolver.as_ref()).await {
+        match probe(&client, host).await {
             Ok(StatusCode::NO_CONTENT) => {
                 if streak.succeeded(now) >= STABLE_WINDOW {
                     return Ok(());
@@ -85,14 +80,40 @@ impl Streak {
     }
 }
 
-async fn probe(host: &str, resolver: Option<&Resolver<TokioRuntimeProvider>>) -> anyhow::Result<StatusCode> {
-    let mut client = reqwest::Client::builder().timeout(PROBE_TIMEOUT).redirect(reqwest::redirect::Policy::none());
-    if let Some(resolver) = resolver {
-        let ip: IpAddr = resolver.lookup_ip(host).await?.iter().next().context("no address records")?;
-        client = client.resolve(host, SocketAddr::new(ip, HTTPS_PORT));
+fn probe_client(lookup: &Lookup) -> anyhow::Result<reqwest::Client> {
+    // Why: the stability window was measured with a new connection per probe; pooling would keep probing one
+    // connection's route and could hide a colo that has not converged yet.
+    let mut client = reqwest::Client::builder()
+        .timeout(PROBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0);
+    if let Lookup::Cloudflare = lookup {
+        let resolver =
+            Resolver::builder_with_config(ResolverConfig::udp_and_tcp(&CLOUDFLARE), TokioRuntimeProvider::default())
+                .build()?;
+        client = client.dns_resolver(Arc::new(CloudflareDns(resolver)));
     }
-    let response = client.build()?.get(format!("https://{host}{READY_PATH}")).send().await?;
+    Ok(client.build()?)
+}
+
+async fn probe(client: &reqwest::Client, host: &str) -> anyhow::Result<StatusCode> {
+    let response = client.get(format!("https://{host}{READY_PATH}")).send().await?;
     Ok(response.status())
+}
+
+/// Looks names up through Cloudflare's public resolvers, bypassing the operating system's cache.
+struct CloudflareDns(Resolver<TokioRuntimeProvider>);
+
+impl Resolve for CloudflareDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        let resolver = self.0.clone();
+        Box::pin(async move {
+            let ips = resolver.lookup_ip(name.as_str()).await?;
+            // Why: the HTTP connector replaces port 0 with the request URL's port.
+            let addrs: Vec<SocketAddr> = ips.iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
 }
 
 #[cfg(test)]
