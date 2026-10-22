@@ -48,6 +48,7 @@
   quick-host bypass. Readiness and the signed broker callback have explicit exceptions. Tunnel state files have
   private permissions on both Unix and Windows.
 - **Diagnostics:** independently filtered stderr and daily rotating file logs, with configurable location and retention.
+- **Shell completions and manual page:** `flareway completions SHELL` and `flareway man`, generated from the CLI.
 - **Post-quantum TLS** to the edge (X25519MLKEM768 is preferred).
 - **Automation definitions:** CI, weekly upstream drift/live-edge checks, and release archives/checksums are supplied
   in `.github/workflows/`. Workflow execution and platform build verification are pending; see [docs/CI.md](docs/CI.md).

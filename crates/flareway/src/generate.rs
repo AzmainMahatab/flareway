@@ -1,0 +1,51 @@
+//! Shell completions and the manual page, generated from the command-line definition.
+
+use std::io::Write;
+
+use clap::Subcommand;
+use clap_complete::Shell;
+
+#[derive(Subcommand)]
+pub enum PrintCommand {
+    /// Print a shell completion script to stdout.
+    Completions {
+        #[arg(value_enum)]
+        shell: Shell,
+    },
+    /// Print the manual page (roff) to stdout.
+    Man,
+}
+
+impl PrintCommand {
+    /// Writes the requested text for `command`, the program's complete command-line definition.
+    pub fn print(self, mut command: clap::Command, out: &mut impl Write) -> std::io::Result<()> {
+        match self {
+            Self::Completions { shell } => {
+                let name = command.get_name().to_owned();
+                clap_complete::generate(shell, &mut command, name, out);
+                Ok(())
+            }
+            Self::Man => clap_mangen::Man::new(command).render(out),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn printed(request: PrintCommand) -> String {
+        let mut out = Vec::new();
+        request.print(crate::Cli::command(), &mut out).expect("generated text");
+        String::from_utf8(out).expect("UTF-8 text")
+    }
+
+    #[test]
+    fn generated_documentation_reflects_the_real_command_line() {
+        let bash = printed(PrintCommand::Completions { shell: Shell::Bash });
+        assert!(bash.contains("--edge-ip-version") && bash.contains("cleanup"), "{bash}");
+        let page = printed(PrintCommand::Man);
+        assert!(page.contains(".TH flareway") && page.contains("serve") && page.contains("proxy"), "{page}");
+    }
+}

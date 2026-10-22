@@ -2,6 +2,7 @@ mod account;
 mod auth_options;
 mod cleanup_cmd;
 mod expose;
+mod generate;
 mod logging;
 mod origin;
 mod platform;
@@ -17,7 +18,7 @@ mod state;
 mod target;
 mod transport;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use std::process::ExitCode;
 
 /// SSH and dev HTTP over HTTPS on Cloudflare, with no domain and no cloudflared binary.
@@ -32,6 +33,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Run(Box<RunCommand>),
+    #[command(flatten)]
+    Print(generate::PrintCommand),
+}
+
+#[derive(Subcommand)]
+enum RunCommand {
     /// Expose local services on a fixed `https://NAME.<account>.workers.dev` URL (needs a free Cloudflare account).
     Serve(serve_cmd::ServeArgs),
     /// Expose local services on a temporary, random trycloudflare.com URL (no account needed).
@@ -47,22 +56,34 @@ enum Command {
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
+    match cli.command {
+        Command::Run(command) => Ok(run(*command, &cli.logging).await?),
+        Command::Print(command) => {
+            // Why: generated text is the program's data output on stdout and needs no state directory or log sinks;
+            // a failure here happens without a logger, so the runtime reports it on stderr.
+            command.print(Cli::command(), &mut std::io::stdout().lock())?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Result<ExitCode> {
     // Why: ssh shows a ProxyCommand's stderr in the user's terminal; its console defaults to warnings only.
-    let (command, default_filter) = match &cli.command {
-        Command::Serve(_) => ("serve", "info"),
-        Command::Quick(_) => ("quick", "info"),
-        Command::Proxy(_) => ("proxy", "warn"),
-        Command::Ssh(_) => ("ssh", "info"),
-        Command::Cleanup(_) => ("cleanup", "info"),
+    let (name, default_filter) = match &command {
+        RunCommand::Serve(_) => ("serve", "info"),
+        RunCommand::Quick(_) => ("quick", "info"),
+        RunCommand::Proxy(_) => ("proxy", "warn"),
+        RunCommand::Ssh(_) => ("ssh", "info"),
+        RunCommand::Cleanup(_) => ("cleanup", "info"),
     };
     // Why: initialization failures are raised before a logger exists, so the runtime reports them to stderr.
-    logging::init(&cli.logging, command, default_filter)?;
-    let result = match cli.command {
-        Command::Serve(args) => serve_cmd::run(args).await,
-        Command::Quick(args) => quick_cmd::run(args).await,
-        Command::Proxy(args) => proxy_cmd::run(args).await,
-        Command::Ssh(args) => ssh_cmd::run(args),
-        Command::Cleanup(args) => cleanup_cmd::run(args).await,
+    logging::init(logging, name, default_filter)?;
+    let result = match command {
+        RunCommand::Serve(args) => serve_cmd::run(args).await,
+        RunCommand::Quick(args) => quick_cmd::run(args).await,
+        RunCommand::Proxy(args) => proxy_cmd::run(args).await,
+        RunCommand::Ssh(args) => ssh_cmd::run(args),
+        RunCommand::Cleanup(args) => cleanup_cmd::run(args).await,
     };
     if let Err(err) = result {
         tracing::error!("{err:#}");

@@ -109,6 +109,15 @@ jobs:
           $notices = Join-Path $stage 'proto'
           New-Item -ItemType Directory -Path $notices | Out-Null
           Copy-Item -LiteralPath proto/NOTICE -Destination $notices
+          $completions = Join-Path $stage 'completions'
+          New-Item -ItemType Directory -Path $completions | Out-Null
+          $scripts = [ordered]@{ bash = 'flareway.bash'; zsh = '_flareway'; fish = 'flareway.fish'; powershell = '_flareway.ps1'; elvish = 'flareway.elv' }
+          foreach ($shell in $scripts.Keys) {
+            & $binary completions $shell > (Join-Path $completions $scripts[$shell])
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $binary man > (Join-Path $stage 'flareway.1')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $archive = Join-Path $artifacts "$package.$env:RELEASE_ARCHIVE"
           switch ($env:RELEASE_ARCHIVE) {
             'zip' { Compress-Archive -LiteralPath $stage -DestinationPath $archive }

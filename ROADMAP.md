@@ -37,7 +37,7 @@ tests pass. The OpenSSH CLI test needs Windows OpenSSH first on `PATH` (see S2).
 - [ ] R17 Generic TCP forwarding — `serve --tcp NAME=ADDR` routes `/.flareway/tcp/NAME`, and a client `flareway forward` binds a local port to it (databases, RDP, VNC).
 - [ ] R18 Multiple HTTP routes — path-prefix routes to several local HTTP origins on one tunnel.
 - [ ] R19 Configuration file — an optional profile file reproduces `serve` options for services and long command lines.
-- [ ] R20 Shell completions and man page — generated from the clap definitions.
+- [x] R20 Shell completions and man page — generated from the clap definitions. Verified 2026-10-22: generation test against the real CLI, five shells and the manual page generated locally with byte-exact LF output, gates.
 - [x] R21 IPv6 edge option — `--edge-ip-version auto|4|6`; edge discovery is fixed to IPv4 today. Done 2026-10-22 for 4|6 (auto split out as R25): parser test, IPv6 smoke run reached IPv6 edges (this host has no IPv6 route), gates.
 - [ ] R25 Automatic edge IP family — `--edge-ip-version auto` uses both families with a defined order and fallback, so dual-stack and IPv6-only hosts need no flag.
 - [ ] R22 Health reporting — a local status endpoint or status file exposes connection count, protocol and readiness for monitoring.
