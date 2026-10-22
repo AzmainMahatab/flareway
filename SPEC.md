@@ -17,6 +17,7 @@ connection independently to HTTP/2 after its first transport IO, handshake, time
 It retries the same edge over TCP and stays on HTTP/2 until that tunnel lifetime ends. Explicit modes never
 fall back. Registration refusals, including retryable refusals, preserve the edge's retry hint and protocol.
 QUIC requires outbound UDP 7844; HTTP/2 requires outbound TCP 7844. HTTP trailers require explicit HTTP/2.
+`--edge-ip-version 4|6` (default `4`) selects which addresses edge discovery keeps; `6` serves IPv6-only networks.
 
 ### `flareway serve`
 

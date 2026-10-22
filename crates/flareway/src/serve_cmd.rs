@@ -59,7 +59,7 @@ async fn run_command(args: ServeArgs, shutdown: CancellationToken) -> anyhow::Re
         expose: args.expose,
         public_url,
         auth,
-        protocol: args.transport.protocol.into(),
+        transport: (&args.transport).into(),
     };
     supervise(&runtime, shutdown).await
 }
@@ -119,7 +119,7 @@ struct Runtime {
     expose: ExposeArgs,
     public_url: Uri,
     auth: AuthConfig,
-    protocol: flareway_edge::tunnel::ProtocolMode,
+    transport: crate::transport::EdgeTransport,
 }
 
 impl ServeRuntime for Runtime {
@@ -147,7 +147,7 @@ impl ServeRuntime for Runtime {
             self.store.save(state).map_err(SessionError::Setup)?;
         }
         let ingress = self.auth.ingress(self.expose.ingress(), state, &self.public_url).map_err(SessionError::Setup)?;
-        session::run(state.quick.credentials.clone(), ingress, self.protocol, shutdown, || self.publish(state)).await
+        session::run(state.quick.credentials.clone(), ingress, self.transport, shutdown, || self.publish(state)).await
     }
 }
 

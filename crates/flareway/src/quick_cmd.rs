@@ -37,7 +37,7 @@ async fn run_command(args: QuickArgs, shutdown: CancellationToken) -> anyhow::Re
     let public_url = quick.url().parse().context("quick tunnel URL")?;
     let ingress = args.expose.ingress();
     let credentials = quick.credentials.clone();
-    session::run(credentials, ingress, args.transport.protocol.into(), shutdown, move || async move {
+    session::run(credentials, ingress, (&args.transport).into(), shutdown, move || async move {
         wait_until_ready(&quick.hostname, &Lookup::Cloudflare, READY_DEADLINE).await?;
         for line in args.expose.announcement(&public_url, false)? {
             // Why: URL and SSH announcements are the command's data output, separate from diagnostics.
