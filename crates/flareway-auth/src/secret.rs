@@ -15,8 +15,13 @@ const RANDOM_BYTES: usize = 32;
 pub const MIN_SECRET_BYTES: usize = 32;
 pub const MAX_SECRET_BYTES: usize = 256;
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone)]
 pub struct Secret(String);
+
+/// A secret's SHA-256 digest for map lookups. Ordering compares digests, so lookup timing reveals nothing about
+/// how much of a presented token matches a stored one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SecretKey([u8; 32]);
 
 impl Secret {
     pub fn random() -> Result<Self, AuthError> {
@@ -28,6 +33,11 @@ impl Secret {
     #[must_use]
     pub fn expose(&self) -> &str {
         &self.0
+    }
+
+    #[must_use]
+    pub fn key(&self) -> SecretKey {
+        SecretKey(Sha256::digest(self.0.as_bytes()).into())
     }
 
     #[must_use]
@@ -58,6 +68,14 @@ impl FromStr for Secret {
         Ok(Self(value.to_owned()))
     }
 }
+
+impl PartialEq for Secret {
+    fn eq(&self, other: &Self) -> bool {
+        self.matches(&other.0)
+    }
+}
+
+impl Eq for Secret {}
 
 impl fmt::Debug for Secret {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

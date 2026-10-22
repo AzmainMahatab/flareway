@@ -122,11 +122,10 @@ async fn finish_requires_the_browser_cookie_and_replay_is_refused() {
     let email = guard.email.as_ref().expect("email");
     {
         let mut flow = email.flow.lock().expect("lock");
-        flow.begin("/project?q=1".parse().expect("path"), state.clone(), browser.clone(), Instant::now())
-            .expect("begin");
+        flow.begin("/project?q=1".parse().expect("path"), &state, browser.clone(), Instant::now()).expect("begin");
         flow.accept_callback(
             &state,
-            ticket.clone(),
+            &ticket,
             Identity { expires_at: unix_seconds().expect("clock") + 100 },
             Instant::now(),
         )

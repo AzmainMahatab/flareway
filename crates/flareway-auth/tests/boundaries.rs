@@ -31,10 +31,17 @@ fn secret_boundaries_and_debug_output_do_not_disclose_the_value() {
     assert!(!secret.matches(""));
     assert!(!format!("{secret:?}").contains(secret.expose()));
     assert_eq!(Secret::nonce(secret.expose()).expect("nonce"), secret);
+    let other = Secret::random().expect("other secret");
+    assert_ne!(other, secret);
+    // Why: lookup maps are keyed by digest; equal values must meet at one key and distinct values must not.
+    assert!(Secret::nonce(secret.expose()).expect("nonce").key() == secret.key());
+    assert!(other.key() != secret.key());
     for bad in ["x".repeat(31), "x".repeat(257), "x ".repeat(32), "x\n".repeat(32)] {
         assert!(bad.parse::<Secret>().is_err());
     }
     assert!(Secret::nonce(&format!("{}=", secret.expose())).is_err());
+    // Why: the canonical unpadded encoding of 16 zero bytes decodes cleanly but carries only 128 bits.
+    assert!(Secret::nonce("AAAAAAAAAAAAAAAAAAAAAA").is_err());
     assert!(serde_json::from_str::<Secret>("\"short\"").is_err());
 }
 

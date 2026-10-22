@@ -137,7 +137,7 @@ impl GuardedIngress {
         broker.query_pairs_mut().append_pair("hostname", &self.quick_host).append_pair("state", state.expose());
         let cookie = cookies::pending_cookie(&state, &browser, PENDING_TTL.as_secs());
         let mut flow = email.flow.lock().expect("invariant: authentication flow mutex is not poisoned");
-        flow.begin(path, state, browser, now)?;
+        flow.begin(path, &state, browser, now)?;
         let mut response = text_response(StatusCode::FOUND, "");
         set_header(&mut response, header::LOCATION, broker.as_str())?;
         set_header(&mut response, header::SET_COOKIE, &cookie)?;
@@ -165,7 +165,7 @@ impl GuardedIngress {
         {
             let mut flow = email.flow.lock().expect("invariant: authentication flow mutex is not poisoned");
             flow.expire(Instant::now());
-            flow.accept_callback(&state, ticket, identity, Instant::now())?;
+            flow.accept_callback(&state, &ticket, identity, Instant::now())?;
         }
         // Why: the broker's cross-site form flow requires a 200 landing page before navigating to workers.dev.
         let location = finish.as_str().replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
@@ -188,7 +188,7 @@ impl GuardedIngress {
         flow.expire(now);
         let state = flow.finish_state(&ticket, now)?;
         let browser = cookies::find(req.request.headers(), &cookies::pending_name(state))?.ok_or(AuthError::Browser)?;
-        let finished = flow.finish(&ticket, &browser, session.clone(), now, unix_seconds()?)?;
+        let finished = flow.finish(&ticket, &browser, &session, now, unix_seconds()?)?;
         let mut response = text_response(StatusCode::FOUND, "");
         set_header(&mut response, header::LOCATION, finished.return_path.as_str())?;
         set_header(&mut response, header::SET_COOKIE, &cookies::session_cookie(&session, finished.lifetime))?;
