@@ -1,13 +1,78 @@
 //! What a tunnel exposes, shared by `quick` and `serve`.
 
+use std::collections::HashSet;
+use std::str::FromStr;
+
 use anyhow::Context;
 use clap::Args;
 use flareway_edge::ingress::{Ingress, PathPrefix};
-use flareway_edge::service::{HttpOrigin, READY_PATH, SSH_PATH, Service, TcpOrigin};
+use flareway_edge::service::{HttpOrigin, READY_PATH, SSH_PATH, Service, TCP_PATH_PREFIX, TcpOrigin};
 use http::uri::Scheme;
 use http::{StatusCode, Uri};
 
 use crate::origin::OriginAddr;
+
+// Why: TCP route names are single URL path segments under /.flareway/tcp/<name>.
+const MAX_TCP_NAME: usize = 63;
+
+/// A named TCP route exposed under `/.flareway/tcp/<name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcpName(String);
+
+impl FromStr for TcpName {
+    type Err = anyhow::Error;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+        let valid = !input.is_empty()
+            && input.len() <= MAX_TCP_NAME
+            && input.chars().all(allowed)
+            && !input.starts_with('-')
+            && !input.ends_with('-');
+        anyhow::ensure!(
+            valid,
+            "{input:?} is not a valid TCP route name: use 1-63 lowercase letters, digits and inner hyphens"
+        );
+        Ok(Self(input.to_owned()))
+    }
+}
+
+impl TcpName {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for TcpName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One `NAME=ADDR` flag value mapping `/.flareway/tcp/NAME` to a local TCP origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcpRoute {
+    pub name: TcpName,
+    pub origin: OriginAddr,
+}
+
+impl FromStr for TcpRoute {
+    type Err = anyhow::Error;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let (name, addr) =
+            input.split_once('=').with_context(|| format!("{input:?} must be formatted as NAME=ADDR"))?;
+        Ok(Self { name: name.parse()?, origin: addr.parse()? })
+    }
+}
+
+/// Which shared-secret flags apply to announced client commands.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AnnouncementSecrets {
+    pub ssh: bool,
+    pub tcp: bool,
+}
 
 #[derive(Args)]
 #[group(required = true, multiple = true)]
@@ -18,23 +83,48 @@ pub struct ExposeArgs {
     /// Local SSH server to expose, as a port or host:port.
     #[arg(long, value_name = "ADDR")]
     pub ssh: Option<OriginAddr>,
+    /// Local TCP server to expose as NAME=ADDR (port or host:port); repeat for multiple routes.
+    #[arg(long, value_name = "NAME=ADDR")]
+    pub tcp: Vec<TcpRoute>,
 }
 
 impl ExposeArgs {
     #[must_use]
-    pub fn ingress(&self) -> Ingress {
-        let mut ingress = Ingress::default().route(prefix(READY_PATH), Service::Status(StatusCode::NO_CONTENT));
+    pub fn has_carrier(&self) -> bool {
+        self.ssh.is_some() || !self.tcp.is_empty()
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let mut seen = HashSet::with_capacity(self.tcp.len());
+        for route in &self.tcp {
+            anyhow::ensure!(seen.insert(route.name.as_str()), "duplicate --tcp route name {:?}", route.name.as_str());
+        }
+        Ok(())
+    }
+
+    pub fn ingress(&self) -> anyhow::Result<Ingress> {
+        self.validate()?;
+        let mut ingress = Ingress::default()
+            .route(prefix(READY_PATH), Service::Status(StatusCode::NO_CONTENT))
+            // Why: keep unconfigured /.flareway/tcp/* names on 404 instead of falling through to --http.
+            .route(prefix(TCP_PATH_PREFIX), Service::Status(StatusCode::NOT_FOUND));
         if let Some(ssh) = &self.ssh {
             ingress = ingress.route(prefix(SSH_PATH), Service::TcpOverWebSocket(TcpOrigin::new(ssh.socket_address())));
+        }
+        for route in &self.tcp {
+            let route_path = format!("{TCP_PATH_PREFIX}/{}", route.name);
+            let path = PathPrefix::new(&route_path)
+                .expect("invariant: TCP route names are single path segments without slashes");
+            ingress = ingress.route(path, Service::TcpOverWebSocket(TcpOrigin::new(route.origin.socket_address())));
         }
         if let Some(http) = &self.http {
             ingress = ingress.fallback(Service::Http(HttpOrigin::new(http.authority().clone())));
         }
-        ingress
+        Ok(ingress)
     }
 
     /// The lines to print once `base_url` serves this tunnel.
-    pub fn announcement(&self, base_url: &Uri, ssh_secret_required: bool) -> anyhow::Result<Vec<String>> {
+    pub fn announcement(&self, base_url: &Uri, secrets: AnnouncementSecrets) -> anyhow::Result<Vec<String>> {
         anyhow::ensure!(base_url.scheme() == Some(&Scheme::HTTPS), "public URL must use HTTPS");
         let host = base_url.host().context("public URL has no hostname")?;
         let mut lines = Vec::new();
@@ -42,8 +132,17 @@ impl ExposeArgs {
             lines.push(format!("HTTP: {base_url}"));
         }
         if self.ssh.is_some() {
-            let secret_option = if ssh_secret_required { " --ssh-secret-file PATH" } else { "" };
+            let secret_option = if secrets.ssh { " --tcp-secret-file PATH" } else { "" };
             lines.push(format!("SSH:  ssh -o ProxyCommand=\"flareway proxy %h{secret_option}\" <user>@{host}"));
+        }
+        for route in &self.tcp {
+            let secret_option = if secrets.tcp { " --tcp-secret-file PATH" } else { "" };
+            lines.push(format!(
+                "TCP ({}): flareway forward {host}/{} --listen {}{secret_option}",
+                route.name,
+                route.name,
+                route.origin.port()
+            ));
         }
         Ok(lines)
     }
@@ -56,21 +155,76 @@ fn prefix(path: &'static str) -> PathPrefix {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Options {
+        #[command(flatten)]
+        expose: ExposeArgs,
+    }
 
     #[test]
-    fn ssh_announcement_uses_the_hostname_without_the_url_path() {
-        let expose = ExposeArgs { http: None, ssh: Some("22".parse().expect("origin")) };
+    fn parses_tcp_names_routes_and_expose_group_constraints() {
+        let parsed =
+            Options::try_parse_from(["test", "--tcp", "pg=5432", "--tcp", "vnc=10.0.0.2:5900"]).expect("tcp routes");
+        assert_eq!(parsed.expose.tcp.len(), 2);
+        assert_eq!(parsed.expose.tcp[0].name.as_str(), "pg");
+        assert_eq!(parsed.expose.tcp[0].origin.socket_address(), "127.0.0.1:5432");
+        assert_eq!(parsed.expose.tcp[1].origin.socket_address(), "10.0.0.2:5900");
+        assert!(parsed.expose.has_carrier());
+        assert!(Options::try_parse_from(["test"]).is_err(), "empty expose must be rejected");
+
+        for bad in ["", "-pg", "pg-", "PG", "a/b", "a.b", "pg=localhost", "pg5432", &format!("{}=1", "a".repeat(64))] {
+            assert!(bad.parse::<TcpRoute>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_tcp_route_names() {
+        let duplicate = Options::try_parse_from(["test", "--tcp", "pg=5432", "--tcp", "pg=5433"]).expect("syntax ok");
+        assert!(duplicate.expose.ingress().is_err());
+    }
+
+    #[test]
+    fn ingress_routes_tcp_segments_and_isolates_unknown_names_from_http() {
+        let options = Options::try_parse_from(["test", "--http", "8080", "--tcp", "pg=5432"]).expect("valid");
+        let ingress = options.expose.ingress().expect("ingress");
+        assert!(
+            matches!(ingress.resolve("/.flareway/tcp/pg"), Service::TcpOverWebSocket(o) if o.address() == "127.0.0.1:5432")
+        );
+        assert!(matches!(ingress.resolve("/.flareway/tcp/unknown"), Service::Status(StatusCode::NOT_FOUND)));
+        assert!(matches!(ingress.resolve("/.flareway/tcp"), Service::Status(StatusCode::NOT_FOUND)));
+        assert!(matches!(ingress.resolve("/.flareway/tcp-other"), Service::Http(_)));
+    }
+
+    #[test]
+    fn announcements_cover_http_ssh_and_tcp_secrets() {
+        let expose = ExposeArgs {
+            http: None,
+            ssh: Some("22".parse().expect("origin")),
+            tcp: vec!["pg=5432".parse().expect("route")],
+        };
         let url = "https://mybox.example.workers.dev/".parse().expect("URL");
-        let lines = expose.announcement(&url, false).expect("announcement");
-        assert_eq!(lines, ["SSH:  ssh -o ProxyCommand=\"flareway proxy %h\" <user>@mybox.example.workers.dev"]);
-        assert!(expose.announcement(&url, true).expect("protected announcement")[0].contains("--ssh-secret-file PATH"));
+        assert_eq!(
+            expose.announcement(&url, AnnouncementSecrets::default()).expect("public"),
+            [
+                "SSH:  ssh -o ProxyCommand=\"flareway proxy %h\" <user>@mybox.example.workers.dev",
+                "TCP (pg): flareway forward mybox.example.workers.dev/pg --listen 5432",
+            ]
+        );
+        let protected = expose.announcement(&url, AnnouncementSecrets { ssh: true, tcp: false }).expect("ssh only");
+        assert!(protected[0].contains("--tcp-secret-file PATH"));
+        assert!(!protected[1].contains("--tcp-secret-file"));
+        let both = expose.announcement(&url, AnnouncementSecrets { ssh: true, tcp: true }).expect("both");
+        assert!(both[0].contains("--tcp-secret-file PATH"));
+        assert!(both[1].contains("--tcp-secret-file PATH"));
     }
 
     #[test]
     fn announcements_require_an_absolute_https_url() {
-        let expose = ExposeArgs { http: Some("8080".parse().expect("origin")), ssh: None };
+        let expose = ExposeArgs { http: Some("8080".parse().expect("origin")), ssh: None, tcp: Vec::new() };
         for input in ["/relative", "http://mybox.example.workers.dev/"] {
-            assert!(expose.announcement(&input.parse().expect("URI"), false).is_err());
+            assert!(expose.announcement(&input.parse().expect("URI"), AnnouncementSecrets::default()).is_err());
         }
     }
 }

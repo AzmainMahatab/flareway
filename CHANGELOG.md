@@ -14,9 +14,9 @@ First release candidate (0.1.0).
   reuse, automatic replacement of expired tunnels and an offline page.
 - `flareway quick`: an account-free temporary `trycloudflare.com` URL.
 - `flareway proxy` and `flareway ssh add|remove`: SSH, SFTP and Git over the HTTPS carrier, with managed aliases.
-- Optional email OTP for HTTP and an SSH shared secret at the relay.
-- `flareway cleanup`: removes an owned relay Worker and its saved state.
-- `--protocol auto|quic|http2` and `--edge-ip-version 4|6`.
+- `flareway serve` and `flareway quick`: `--tcp NAME=ADDR` to expose arbitrary local TCP origins over `/.flareway/tcp/NAME`, and `flareway forward TARGET --listen ADDR` (`-l`) to bind local ports to them.
+- Unified `--tcp-secret-file` (`TCP_SECRET`) across `serve`, `proxy`, `ssh add` and `forward` to gate `/.flareway/ssh` and `/.flareway/tcp/*`, with optional `--ssh-secret-file` (`SSH_SECRET`) override on `serve` for SSH.
+- `--protocol auto|quic|http2` and `--edge-ip-version auto|4|6`.
 - `flareway completions SHELL`, `flareway man` and `flareway status`.
 - Retries for edge discovery at startup and for transient Cloudflare API and provisioning failures; reconnect
   delays use full jitter.

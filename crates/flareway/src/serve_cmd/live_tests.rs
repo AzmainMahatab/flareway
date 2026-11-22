@@ -140,7 +140,7 @@ impl Inspector {
 
     async fn check_secret_bindings(&self, name: &WorkerName, protected: bool) -> anyhow::Result<()> {
         let settings: Settings = self.get(&format!("workers/scripts/{name}/settings")).await?;
-        for expected in ["RELAY_SECRET", "SSH_SECRET"] {
+        for expected in ["RELAY_SECRET", "TCP_SECRET"] {
             let present = settings
                 .bindings
                 .iter()
@@ -310,17 +310,20 @@ async fn run_lifetime(
     phase: &str,
     previous_hostname: Option<&str>,
 ) -> anyhow::Result<ServeState> {
+    let expose = ExposeArgs {
+        http: Some(std::env::var("FLAREWAY_LIVE_HTTP")?.parse()?),
+        ssh: Some(std::env::var("FLAREWAY_LIVE_SSH")?.parse()?),
+        tcp: Vec::new(),
+    };
+    let auth = AuthConfig::load(auth_args(phase)?, &expose)?;
     let runtime = Runtime {
         store: StateStore::open(root, account, name)?,
         http: http.clone(),
         relay: relay.clone(),
         name: name.clone(),
-        expose: ExposeArgs {
-            http: Some(std::env::var("FLAREWAY_LIVE_HTTP")?.parse()?),
-            ssh: Some(std::env::var("FLAREWAY_LIVE_SSH")?.parse()?),
-        },
+        expose,
         public_url: url.clone(),
-        auth: AuthConfig::load(auth_args(phase)?)?,
+        auth,
         transport: crate::transport::EdgeTransport {
             protocol: match std::env::var("FLAREWAY_LIVE_PROTOCOL").as_deref() {
                 Ok("auto") | Err(std::env::VarError::NotPresent) => flareway_edge::tunnel::ProtocolMode::Auto,
@@ -413,11 +416,13 @@ fn auth_args(phase: &str) -> anyhow::Result<AuthArgs> {
         "initial" | "reuse" | "recovery" | "public-again" => Ok(AuthArgs::default()),
         "secret" => Ok(AuthArgs {
             allow_email: vec![],
-            ssh_secret_file: Some(std::env::var("FLAREWAY_LIVE_SECRET_FILE")?.into()),
+            tcp_secret_file: Some(std::env::var("FLAREWAY_LIVE_SECRET_FILE")?.into()),
+            ssh_secret_file: None,
         }),
         "otp" => Ok(AuthArgs {
             allow_email: vec![std::env::var("FLAREWAY_LIVE_EMAIL")?.parse()?],
-            ssh_secret_file: Some(std::env::var("FLAREWAY_LIVE_SECRET_FILE")?.into()),
+            tcp_secret_file: Some(std::env::var("FLAREWAY_LIVE_SECRET_FILE")?.into()),
+            ssh_secret_file: None,
         }),
         _ => anyhow::bail!("unknown live-test phase"),
     }
@@ -426,8 +431,7 @@ fn auth_args(phase: &str) -> anyhow::Result<AuthArgs> {
 async fn check_services(runtime: &Runtime, phase: &str, previous_hostname: Option<&str>) -> anyhow::Result<()> {
     loop {
         let checkpoint_ready = runtime.store.load()?.is_some_and(|state| {
-            let settings =
-                RelaySettings { relay_secret: state.relay_secret.clone(), ssh_secret: runtime.auth.ssh_secret.clone() };
+            let settings = runtime.auth.relay_settings(&state);
             !state.needs_deploy(&settings.fingerprint()) && previous_hostname != Some(state.quick.hostname.as_str())
         });
         if checkpoint_ready {

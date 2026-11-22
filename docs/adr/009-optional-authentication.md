@@ -2,6 +2,8 @@
 
 Status: accepted (2026-10-05)
 
+Amended 2026-11-23 (R17): the shared carrier secret standardized on client flag `--tcp-secret-file` and header `x-flareway-tcp-secret`, deployed via `TCP_SECRET` to gate both `/.flareway/ssh` and `/.flareway/tcp/*`, with optional `--ssh-secret-file` (`SSH_SECRET`) overriding `/.flareway/ssh` only.
+
 ## Context
 
 The fixed workers.dev URL should optionally protect development HTTP without requiring an owned domain or

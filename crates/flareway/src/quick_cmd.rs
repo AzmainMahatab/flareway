@@ -4,7 +4,7 @@ use flareway_edge::{EdgeError, quick};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::expose::ExposeArgs;
+use crate::expose::{AnnouncementSecrets, ExposeArgs};
 use crate::ready::{Lookup, READY_DEADLINE, wait_until_ready};
 use crate::{http_client, retry, session};
 
@@ -21,6 +21,7 @@ pub async fn run(args: QuickArgs) -> anyhow::Result<()> {
 }
 
 async fn run_command(args: QuickArgs, shutdown: CancellationToken) -> anyhow::Result<()> {
+    let ingress = args.expose.ingress()?;
     let http = http_client()?;
     let Some(quick) = session::unless_cancelled(&shutdown, async {
         retry::transient("provisioning a quick tunnel", EdgeError::is_transient_api_failure, || {
@@ -35,11 +36,10 @@ async fn run_command(args: QuickArgs, shutdown: CancellationToken) -> anyhow::Re
     };
     info!(hostname = %quick.hostname, "quick tunnel provisioned");
     let public_url = quick.url().parse().context("quick tunnel URL")?;
-    let ingress = args.expose.ingress();
     let credentials = quick.credentials.clone();
     session::run(credentials, ingress, (&args.transport).into(), shutdown, move || async move {
         wait_until_ready(&quick.hostname, &Lookup::Cloudflare, READY_DEADLINE).await?;
-        for line in args.expose.announcement(&public_url, false)? {
+        for line in args.expose.announcement(&public_url, AnnouncementSecrets::default())? {
             // Why: URL and SSH announcements are the command's data output, separate from diagnostics.
             println!("{line}");
         }

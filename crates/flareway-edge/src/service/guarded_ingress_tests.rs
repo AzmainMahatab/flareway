@@ -1,18 +1,24 @@
 use super::*;
 use crate::ingress::PathPrefix;
-use crate::service::{SSH_PATH, TcpOrigin};
+use crate::service::{SSH_PATH, TCP_PATH_PREFIX, TcpOrigin};
 use flareway_auth::broker::Identity;
 use tokio::task::JoinSet;
 
 fn guard(ssh: bool, email: bool) -> GuardedIngress {
     let mut inner = Ingress::default()
         .fallback(Service::Status(StatusCode::ACCEPTED))
-        .route(PathPrefix::new(READY_PATH).expect("path"), Service::Status(StatusCode::NO_CONTENT));
+        .route(PathPrefix::new(READY_PATH).expect("path"), Service::Status(StatusCode::NO_CONTENT))
+        .route(PathPrefix::new(TCP_PATH_PREFIX).expect("path"), Service::Status(StatusCode::NOT_FOUND));
     if ssh {
-        inner = inner.route(
-            PathPrefix::new(SSH_PATH).expect("path"),
-            Service::TcpOverWebSocket(TcpOrigin::new("127.0.0.1:0".into())),
-        );
+        inner = inner
+            .route(
+                PathPrefix::new(SSH_PATH).expect("path"),
+                Service::TcpOverWebSocket(TcpOrigin::new("127.0.0.1:0".into())),
+            )
+            .route(
+                PathPrefix::new("/.flareway/tcp/pg").expect("path"),
+                Service::TcpOverWebSocket(TcpOrigin::new("127.0.0.1:0".into())),
+            );
     }
     let email = email.then(|| {
         EmailOtp::new(vec!["dev@example.com".parse().expect("rule")], Arc::new(Broker::new().expect("broker")))
@@ -99,10 +105,20 @@ async fn direct_origin_is_refused_and_readiness_remains_public() {
 
 #[tokio::test]
 async fn unconfigured_ssh_paths_cannot_bypass_http_authentication() {
-    for path in [SSH_PATH, "/.flareway/ssh/child", "/.flareway/ssh-other", "/page"] {
+    for path in
+        [SSH_PATH, "/.flareway/ssh/child", "/.flareway/ssh-other", "/.flareway/tcp/pg", "/.flareway/tcp/other", "/page"]
+    {
         let response = call(guard(false, true), request(path, Method::GET, true), Exchange::Http).await;
         assert_eq!(response.status(), StatusCode::FOUND, "{path}");
     }
+    assert_eq!(
+        call(guard(true, true), request("/.flareway/tcp/pg", Method::GET, true), Exchange::Http).await.status(),
+        StatusCode::UPGRADE_REQUIRED
+    );
+    assert_eq!(
+        call(guard(true, true), request("/.flareway/tcp/other", Method::GET, true), Exchange::Http).await.status(),
+        StatusCode::FOUND
+    );
     assert_eq!(
         call(guard(false, true), request("/", Method::POST, true), Exchange::Http).await.status(),
         StatusCode::UNAUTHORIZED

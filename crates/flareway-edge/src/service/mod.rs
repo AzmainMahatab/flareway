@@ -14,6 +14,7 @@ pub use http_origin::HttpOrigin;
 pub use tcp_origin::TcpOrigin;
 
 pub const SSH_PATH: &str = "/.flareway/ssh";
+pub const TCP_PATH_PREFIX: &str = "/.flareway/tcp";
 pub const READY_PATH: &str = "/.flareway/ready";
 
 // Why: origins are local services that accept within milliseconds; an unanswered dial (a firewalled or

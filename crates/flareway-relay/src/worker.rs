@@ -23,6 +23,7 @@ pub const WORKER_TAG: &str = "flareway";
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RelaySettings {
     pub relay_secret: Option<Secret>,
+    pub tcp_secret: Option<Secret>,
     pub ssh_secret: Option<Secret>,
 }
 
@@ -170,7 +171,11 @@ impl Relay {
         let exists = verify_owner(&scripts, name)?;
         let target = target.to_string();
         let mut bindings = vec![Binding { kind: "plain_text", name: "TARGET", text: target.trim_end_matches('/') }];
-        for (name, secret) in [("RELAY_SECRET", &settings.relay_secret), ("SSH_SECRET", &settings.ssh_secret)] {
+        for (name, secret) in [
+            ("RELAY_SECRET", &settings.relay_secret),
+            ("TCP_SECRET", &settings.tcp_secret),
+            ("SSH_SECRET", &settings.ssh_secret),
+        ] {
             if let Some(secret) = secret {
                 bindings.push(Binding { kind: "secret_text", name, text: secret.expose() });
             }
@@ -237,13 +242,18 @@ mod tests {
     #[test]
     fn settings_changes_invalidate_the_deployment_checkpoint() {
         let public = RelaySettings::default();
-        let protected = RelaySettings { relay_secret: Some(Secret::random().expect("proof")), ssh_secret: None };
+        let protected =
+            RelaySettings { relay_secret: Some(Secret::random().expect("proof")), tcp_secret: None, ssh_secret: None };
         assert_ne!(public.fingerprint(), protected.fingerprint());
-        let mut changed = protected.clone();
-        changed.ssh_secret = Some(Secret::random().expect("SSH key"));
-        assert_ne!(protected.fingerprint(), changed.fingerprint());
-        assert_eq!(changed.fingerprint(), changed.fingerprint());
-        assert!(!format!("{changed:?}").contains(changed.ssh_secret.as_ref().expect("secret").expose()));
+        let mut with_tcp = protected.clone();
+        with_tcp.tcp_secret = Some(Secret::random().expect("TCP key"));
+        assert_ne!(protected.fingerprint(), with_tcp.fingerprint());
+        let mut with_ssh = with_tcp.clone();
+        with_ssh.ssh_secret = Some(Secret::random().expect("SSH key"));
+        assert_ne!(with_tcp.fingerprint(), with_ssh.fingerprint());
+        assert_eq!(with_ssh.fingerprint(), with_ssh.fingerprint());
+        assert!(!format!("{with_ssh:?}").contains(with_ssh.tcp_secret.as_ref().expect("tcp secret").expose()));
+        assert!(!format!("{with_ssh:?}").contains(with_ssh.ssh_secret.as_ref().expect("ssh secret").expose()));
     }
 
     #[test]

@@ -55,8 +55,9 @@ curl -sI https://NAME.SUBDOMAIN.workers.dev/ | grep -i x-flareway-offline-reason
 
 ## SSH problems
 
-**`flareway proxy` fails with HTTP 403:** the relay requires an SSH shared secret (its response body is
-`SSH secret required`). Pass `--ssh-secret-file` with the same secret as the server's.
+**`flareway proxy` or `flareway forward` fails with HTTP 403:** the relay requires a carrier shared secret (its response
+body is `TCP secret required`). Pass `--tcp-secret-file` with the server's secret (or its `--ssh-secret-file` override
+when connecting to SSH on a server that configured one).
 
 **`ssh add` refuses a path on Windows or a pre-existing alias does not work in Git Bash:** Windows OpenSSH and Git
 Bash's MSYS OpenSSH share the same `Include` file (`Include "X:/..." "/x/..."`); if an alias was created by an older

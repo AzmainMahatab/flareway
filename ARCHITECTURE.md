@@ -5,8 +5,9 @@
 ┌──────────────────┐  wss (HTTPS)  ┌────────────────────────┐   QUIC or HTTP/2      ┌──────────────────────────┐
 │ ssh ─stdin/out─► │ ───────────►  │ relay Worker           │                        │ flareway connector       │
 │ flareway proxy   │               │ <name>.<sub>.workers   │  fetch(TARGET)         │  flareway-edge           │
-│                  │               │ .dev ─────────────────►│ quick tunnel ────────► │  /.flareway/ssh ─► sshd  │
-└──────────────────┘               └────────────────────────┘ <x>.trycloudflare.com  │  /*  ─► localhost:HTTP   │
+│ flareway forward │               │ .dev ─────────────────►│ quick tunnel ────────► │  /.flareway/ssh ─► sshd  │
+│  (local port)    │               └────────────────────────┘ <x>.trycloudflare.com  │  /.flareway/tcp/* ─► TCP │
+└──────────────────┘                                                                 │  /*  ─► localhost:HTTP   │
                                                                                      └──────────────────────────┘
 ```
 
@@ -18,7 +19,7 @@
 | `flareway-edge` | The connector library. It has no CLI, config files or global state, so it runs the same in a daemon, a test or another program. |
 | `flareway-auth` | Pure browser login transitions, typed email policy, secure cookies and secrets; an explicit broker key-resolution adapter and signature/claim validator. No edge transport, CLI, origin or filesystem dependency. |
 | `flareway-relay` | The Cloudflare v4 REST client, scoped to one account, and the relay Worker (`relay.js`, embedded with `include_str!`): subdomain lookup, upload with `TARGET`, optional encrypted secrets and the `flareway` tag, `workers.dev` enablement, delete. |
-| `flareway` | The binary: `serve`, `quick`, `proxy`, `ssh` and `cleanup`. `expose` holds origins and routes. `serve_cmd` composes recovery, storage and deployment; `session` owns cancellation. `ssh_config` renders profiles and owns their file transaction; `account` loads credentials; `target` parses carrier endpoints. `ready` probes readiness; `state` stores tunnel checkpoints and locks; `platform` supplies paths, command grammar and permissions; `logging` configures console/file sinks. |
+| `flareway` | The binary: `serve`, `quick`, `proxy`, `forward`, `ssh` and `cleanup`. `expose` holds origins and routes. `serve_cmd` composes recovery, storage and deployment; `session` owns cancellation; `forward_cmd` manages concurrent local TCP listeners. `ssh_config` renders profiles and owns their file transaction; `account` loads credentials; `target` parses carrier endpoints. `ready` probes readiness; `state` stores tunnel checkpoints and locks; `platform` supplies paths, command grammar and permissions; `logging` configures console/file sinks. |
 
 ## `flareway-edge` modules
 
@@ -37,7 +38,7 @@
 | `headers` | Serialized response headers (`cf-cloudflared-response-headers`) and the response meta header | `connection/header.go` |
 | `h2io` | `AsyncRead`/`AsyncWrite` and `http_body` adapters over h2 streams, with flow control at the boundary | `http2RespWriter` |
 | `ingress` | Routes by path prefix on whole segments; the longest prefix wins; with a fallback service | `ingress/` |
-| `carrier` | TCP-over-WebSocket, shared by the TCP origin and `flareway proxy`: independent inbound and outbound halves, a flush after every message, close replies, pings every 54 s, and an explicit transport shutdown so the final frames aren't lost to an HTTP/2 reset | `carrier/`, `websocket/` |
+| `carrier` | TCP-over-WebSocket, shared by TCP/SSH origins, `flareway proxy` and `flareway forward`: independent inbound and outbound halves, reusable TLS client config, a flush after every message, close replies, pings every 54 s, and an explicit transport shutdown so the final frames aren't lost to an HTTP/2 reset | `carrier/`, `websocket/` |
 | `service` | Origin services: the HTTP reverse proxy (with WebSocket upgrade), TCP-over-WebSocket (SSH), and a fixed status | `proxy/`, `ingress/origin_service.go` |
 | `tunnel` | The supervisor: N HA connections (default 4) with backoff, per-keeper address-cycle rediscovery, a typed `TunnelEvent` stream, and graceful drain on cancellation or fatal refusal | `supervisor/` |
 
@@ -106,10 +107,11 @@ See [ADR 007](docs/adr/007-credential-lifecycle.md) for the state and recovery b
 only the exact broker callback accepts direct requests without the relay proof. HTTP sign-in and finish are
 connector services; actual TCP routes bypass email login while retaining the Worker SSH gate.
 
-The Worker owns `RELAY_SECRET` and `SSH_SECRET` as encrypted bindings. It overwrites provenance headers,
-checks the SSH key before an upstream fetch, and removes the client key. The guard validates its proof
-and relay host before dispatch. The HTTP origin adapter removes authentication headers and cookies in every
-mode, so stale browser cookies and bindings never reach HTTP or application WebSocket origins.
+The Worker owns `RELAY_SECRET`, `TCP_SECRET` and `SSH_SECRET` as encrypted bindings. It overwrites provenance headers,
+checks `--tcp` (`TCP_SECRET`) and SSH (`SSH_SECRET || TCP_SECRET`) carrier secrets before an upstream fetch, and removes
+the client header. The guard validates its proof and relay host before dispatch. The HTTP origin adapter removes
+authentication headers and cookies in every mode, so stale browser cookies and bindings never reach HTTP or application
+WebSocket origins. Unconfigured `/.flareway/tcp/*` paths resolve to a connector `404`, never falling through to HTTP.
 
 The browser receives a pending cookie on the fixed host. The broker posts an assertion to the quick hostname;
 signature and policy verification produce a short-lived ticket and a 200 landing page. Navigation to the

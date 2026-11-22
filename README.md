@@ -1,11 +1,12 @@
 # flareway
 
-SSH and dev HTTP over a fixed, free HTTPS URL on Cloudflare. It needs no domain and no `cloudflared` binary.
+SSH, TCP ports and dev HTTP over a fixed, free HTTPS URL on Cloudflare. It needs no domain and no `cloudflared` binary.
 
 flareway is a single Rust binary:
 
 - On the machine you want to reach, it **is** the tunnel connector. It speaks Cloudflare's edge protocol natively.
-- On the machine you connect from, it is the SSH `ProxyCommand` that carries SSH over HTTPS WebSockets.
+- On the machine you connect from, it acts as the SSH `ProxyCommand` (`proxy`) and local TCP port forwarder (`forward`)
+  over HTTPS WebSockets.
 
 > Status: pre-release (see [ROADMAP.md](ROADMAP.md)).
 
@@ -33,7 +34,7 @@ You need a free Cloudflare account and an account API token with the **Workers S
 ```sh
 export CLOUDFLARE_ACCOUNT_ID=...   # dashboard → Workers & Pages → Account ID
 export CLOUDFLARE_API_TOKEN=...
-flareway serve --name mybox --http 8080 --ssh 22
+flareway serve --name mybox --http 8080 --ssh 22 --tcp pg=5432
 ```
 
 - The first run deploys a tiny relay Worker at `https://mybox.<your-subdomain>.workers.dev`.
@@ -59,18 +60,20 @@ domain (a domain rule excludes its subdomains). Login returns to the original pa
 last at most four hours, end earlier when the Cloudflare identity expires, and disappear when the connector restarts.
 Sign in with an ordinary HTTP GET before making API requests or opening an application WebSocket.
 
-To add a shared secret before SSH's normal key authentication, put a random secret of 32–256 visible ASCII
-characters in a private file. Give the client the same file through a secure channel:
+To add a shared secret before SSH or `--tcp` connections, put a random secret of 32–256 visible ASCII bytes in a
+private file and distribute it to clients through a secure channel:
 
 ```sh
-flareway serve --name mybox --ssh 22 --ssh-secret-file ./secrets/ssh-secret
-flareway proxy mybox.example.workers.dev --ssh-secret-file ./secrets/ssh-secret
-flareway ssh add mybox mybox.example.workers.dev --user user --ssh-secret-file ./secrets/ssh-secret
+flareway serve --name mybox --ssh 22 --tcp pg=5432 --tcp-secret-file ./secrets/tcp-secret
+flareway proxy mybox.example.workers.dev --tcp-secret-file ./secrets/tcp-secret
+flareway ssh add mybox mybox.example.workers.dev --user user --tcp-secret-file ./secrets/tcp-secret
+flareway forward mybox.example.workers.dev/pg --listen 5432 --tcp-secret-file ./secrets/tcp-secret
 ```
 
-The SSH profile stores the file's absolute path, never its contents. Either protection option also blocks origin
-traffic sent directly to the random quick hostname; readiness and the signed broker callback remain reachable.
-Changing HTTP between public and OTP mode provisions a matching quick tunnel and keeps the same relay URL.
+On `serve`, `--ssh-secret-file` can also override the secret for `/.flareway/ssh` while `--tcp-secret-file` continues
+to gate `--tcp` routes. The SSH profile stores the file's absolute path, never its contents. Either protection option
+also blocks origin traffic sent directly to the random quick hostname; readiness and the signed broker callback remain
+reachable. Changing HTTP between public and OTP mode provisions a matching quick tunnel and keeps the same relay URL.
 
 ## Temporary URL (no account)
 
@@ -108,6 +111,20 @@ ssh -o ProxyCommand="flareway proxy %h" user@mybox.<your-subdomain>.workers.dev
 This works the same way for `scp`, `sftp`, and `git` over SSH.
 - A bare hostname implies the `/.flareway/ssh` path.
 - SSH keys authenticate as usual; the tunnel carries the encrypted SSH stream unchanged.
+
+## Forwarding TCP services
+
+Expose local databases, RDP, VNC or other TCP ports with repeatable `--tcp NAME=ADDR` flags on `serve` or `quick`, and
+bind a local port on the client with `flareway forward`:
+
+```sh
+flareway serve --name mybox --tcp pg=5432 --tcp vnc=5900
+flareway forward mybox.<your-subdomain>.workers.dev/pg --listen 5432
+```
+
+- `--listen` (`-l`) accepts a bare port (bound to `127.0.0.1`) or `host:port`.
+- `HOST/NAME` expands to `https://HOST/.flareway/tcp/NAME`; full `https://` URLs are also accepted.
+- Add `--tcp-secret-file PATH` on server and client when exposing unauthenticated internal services.
 
 To save an alias in your SSH config:
 

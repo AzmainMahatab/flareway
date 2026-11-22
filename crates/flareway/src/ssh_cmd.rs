@@ -33,9 +33,9 @@ struct AddArgs {
     user: Option<String>,
     #[arg(long)]
     identity_file: Option<PathBuf>,
-    /// File containing the relay's SSH shared secret; the profile stores only its path.
+    /// File containing the relay's shared TCP secret; the profile stores only its path.
     #[arg(long)]
-    ssh_secret_file: Option<PathBuf>,
+    tcp_secret_file: Option<PathBuf>,
     /// SSH config to edit; defaults to ~/.ssh/config.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -47,12 +47,12 @@ struct AddArgs {
 pub fn run(args: SshArgs) -> anyhow::Result<()> {
     match args.command {
         SshCommand::Add(args) => {
-            let AddArgs { alias, target, user, identity_file, ssh_secret_file, config, program } = *args;
+            let AddArgs { alias, target, user, identity_file, tcp_secret_file, config, program } = *args;
             let config = resolve_config(config)?;
             let program = program.map_or_else(std::env::current_exe, Ok)?.canonicalize()?;
             anyhow::ensure!(program.is_file(), "proxy executable must be a regular file");
             let identity = identity_file.map(|path| platform::ssh_path_text(&path.canonicalize()?)).transpose()?;
-            let secret_file = ssh_secret_file
+            let secret_file = tcp_secret_file
                 .map(|path| -> anyhow::Result<String> {
                     let path = path.canonicalize()?;
                     crate::auth_options::read_secret(&path)?;

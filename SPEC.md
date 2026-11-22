@@ -24,7 +24,8 @@ Explicit `4` or `6` restricts discovery to one family.
 
 ### `flareway serve`
 
-`flareway serve --name NAME [--http ADDR] [--ssh ADDR]` needs at least one of `--http` and `--ssh`.
+`flareway serve --name NAME [--http ADDR] [--ssh ADDR] [--tcp NAME=ADDR]...` needs at least one of `--http`, `--ssh`
+or `--tcp`. Each `--tcp` route names a 1–63 lowercase alphanumeric/inner-hyphen route with no duplicates.
 
 - **`NAME`** is 1–63 characters: lowercase letters, digits and inner hyphens.
 - **Credentials:** `--account-id` / `CLOUDFLARE_ACCOUNT_ID`, plus exactly one of `--api-token` /
@@ -40,7 +41,7 @@ Explicit `4` or `6` restricts discovery to one family.
      Worker; updates upload and deploy a complete version without inherited bindings. Set `TARGET`, tag it
      `flareway`, enable `workers.dev`, then save the checkpoint.
   4. Wait until `/.flareway/ready` on the fixed URL has answered `204` for 15 s with no failure (deadline 120 s).
-  5. Print `HTTP: https://NAME.SUB.workers.dev` and/or the `ssh` command line.
+  5. Print `HTTP: https://NAME.SUB.workers.dev`, `SSH: ...` and/or `TCP (ROUTE): ...` lines.
 - **Recovery:** a permanent registration refusal of saved credentials or a tunnel that already registered
   provisions and saves a replacement, then repeats registration, deployment and readiness on the same fixed URL.
   A freshly provisioned tunnel refused before any registration exits non-zero, preventing a provisioning loop.
@@ -69,22 +70,27 @@ Explicit `4` or `6` restricts discovery to one family.
 - **Responses without `x-flareway-connector`** get the 502 offline page, with `x-flareway-offline-reason`.
   Otherwise the marker is stripped, and a `Location` header on the tunnel host is rewritten to the fixed host.
 
-### HTTP authentication and SSH shared secrets
+### HTTP authentication and carrier shared secrets
 
 `serve --allow-email RULE` requires `--http`; repeat it for up to 100 rules. A rule is a normalized bare ASCII
 email address or `*@domain`; domain rules match that exact DNS domain, excluding subdomains. With no rules,
 HTTP remains public. OTP tunnels are provisioned with `auth_mode: "otp"`; switching broker mode replaces the
 quick tunnel before registration. The fixed relay name remains unchanged.
 
-`--ssh-secret-file PATH` on `serve` requires `--ssh`. On `proxy` and `ssh add`, it supplies the client secret.
+`--tcp-secret-file PATH` on `serve` requires `--ssh` or `--tcp` and deploys `TCP_SECRET` to gate both
+`/.flareway/ssh` and `/.flareway/tcp/*`. Optional `--ssh-secret-file PATH` on `serve` requires `--ssh` and deploys
+`SSH_SECRET`, overriding `/.flareway/ssh` while leaving `/.flareway/tcp/*` on `TCP_SECRET` (warning if used with
+`--tcp` and no `--tcp-secret-file`). On `proxy`, `forward` and `ssh add`, `--tcp-secret-file` supplies the client
+secret via header `x-flareway-tcp-secret`.
 The file contains 32–256 visible ASCII bytes plus an optional LF or CRLF. Secrets are absent from argv,
 diagnostics and managed SSH metadata; profiles store a canonical absolute file path. The Worker keeps secrets
 in encrypted `secret_text` bindings and compares SHA-256 digests using the native constant-time comparison.
-The gate matches `/.flareway/ssh` and whole descendant segments and refuses incorrect keys with `403`.
+Gates match `/.flareway/ssh` or `/.flareway/tcp` on whole path segments and refuse incorrect keys with `403`
+(`TCP secret required`).
 
 When either option is enabled, origin traffic requires a connector-generated relay proof and the relay host.
-The Worker overwrites those headers and strips the client SSH key before forwarding; the HTTP origin adapter
-removes authentication headers and cookies in every mode. Direct quick-host access receives `403`.
+The Worker overwrites those headers and strips the client TCP secret header before forwarding; the HTTP origin
+adapter removes authentication headers and cookies in every mode. Direct quick-host access receives `403`.
 Readiness remains public; the broker callback is separately authenticated by its assertion.
 
 For an unauthenticated HTTP GET/HEAD, the connector creates a ten-minute state and independent random browser
@@ -106,7 +112,7 @@ them. Authentication responses use `no-store` and `no-referrer`.
 
 ### `flareway quick`
 
-`flareway quick [--http ADDR] [--ssh ADDR]` needs at least one of the two flags.
+`flareway quick [--http ADDR] [--ssh ADDR] [--tcp NAME=ADDR]...` needs at least one exposed origin.
 
 - **`ADDR`** is either a bare port, meaning `127.0.0.1:PORT`, or `host:port`. A `user@` prefix is dropped. A missing
   port is an error.
@@ -114,13 +120,17 @@ them. Authentication responses use `no-store` and `no-referrer`.
   connections.
 - **Output:** once `/.flareway/ready` has answered `204` for 15 s with no failure, it prints to stdout:
   - `HTTP: https://<host>` when `--http` is given;
-  - the `ssh` command line when `--ssh` is given.
+  - the `ssh` command line when `--ssh` is given;
+  - `TCP (NAME): flareway forward <host>/NAME --listen PORT` for each `--tcp` route.
 
   The readiness probes resolve the hostname through Cloudflare's resolvers.
 - **Routing:**
   - `/.flareway/ready` always answers `204` from the connector itself.
-  - WebSocket requests on `/.flareway/ssh` (and paths below it) go to the SSH origin as TCP-over-WebSocket.
-  - Plain HTTP requests on that path get `426`.
+  - `/.flareway/tcp` answers `404` when no more specific `--tcp` route matches, so unknown TCP names never reach
+    `--http` or bypass HTTP authentication.
+  - WebSocket requests on `/.flareway/ssh` (and paths below it) and `/.flareway/tcp/NAME` go to their configured TCP
+    origin as TCP-over-WebSocket.
+  - Plain HTTP requests on configured TCP/SSH paths get `426`.
   - All other paths go to the HTTP origin, or get `404` when there's no `--http`.
 - **Exit:**
   - On Ctrl-C: status 0 after a graceful unregister.
@@ -129,7 +139,7 @@ them. Authentication responses use `no-store` and `no-referrer`.
 
 ### `flareway proxy`
 
-`flareway proxy TARGET [--ssh-secret-file PATH]` bridges stdin and stdout to a carrier WebSocket.
+`flareway proxy TARGET [--tcp-secret-file PATH]` bridges stdin and stdout to a carrier WebSocket.
 
 - **`TARGET`** is either a hostname, meaning `https://HOST/.flareway/ssh`, or an `https://` URL. A URL with no path,
   or with just `/`, gets the SSH path; a URL with any other path is used as given. Any other scheme is an error.
@@ -141,9 +151,22 @@ them. Authentication responses use `no-store` and `no-referrer`.
   - Non-zero if the connection fails, is reset, or hits a protocol error.
 - **Logging:** the console defaults to `warn`; see the common logging configuration below.
 
+### `flareway forward`
+
+`flareway forward TARGET --listen ADDR [-l ADDR] [--tcp-secret-file PATH]` binds a local TCP listener and bridges each
+accepted TCP connection over its own carrier WebSocket.
+
+- **`TARGET`** is either `HOST/NAME` (expanding to `https://HOST/.flareway/tcp/NAME`, where `NAME` follows `--tcp` route
+  naming) or an explicit `https://` URL with a non-root route path.
+- **`--listen` / `-l`** parses an origin address (`PORT` binds `127.0.0.1:PORT`, or `host:port`).
+- **Concurrency and lifecycle:** multiple local TCP clients run concurrently over independent WebSocket sessions sharing
+  TLS configuration; a failed upstream dial closes only that client socket without stopping the listener.
+- **Output and exit:** prints `Listening on LOCAL_ADDR -> URL` on stdout once bound; Ctrl-C drains/cancels active
+  sessions and exits 0. Bind or configuration failures exit non-zero.
+
 ### SSH profile commands
 
-`flareway ssh add ALIAS TARGET [--user USER] [--identity-file PATH] [--ssh-secret-file PATH] [--config PATH]
+`flareway ssh add ALIAS TARGET [--user USER] [--identity-file PATH] [--tcp-secret-file PATH] [--config PATH]
 [--program PATH]` upserts an alias; `flareway ssh remove ALIAS [--config PATH]` removes it. `TARGET` follows
 the proxy command's contract.
 Aliases start with a lowercase letter or digit and contain lowercase letters, digits, dots, hyphens or underscores.
@@ -188,13 +211,13 @@ non-blockingly and releases it at once.
 
 - **State root:** `%LOCALAPPDATA%/flareway` on Windows, `~/Library/Application Support/flareway` on macOS,
   `$XDG_STATE_HOME/flareway` on Linux (default `~/.local/state/flareway`). `FLAREWAY_STATE_DIR` overrides the root.
-- **Console filter:** `--log` / `FLAREWAY_LOG`, default `info` for `serve` and `quick`, `warn` for `proxy`.
+- **Console filter:** `--log` / `FLAREWAY_LOG`, default `info` for `serve`, `quick` and `forward`, `warn` for `proxy`.
 - **File filter:** `--file-log` / `FLAREWAY_FILE_LOG`, default `info`, independently applied.
 - **File directory:** `--log-dir` / `FLAREWAY_LOG_DIR`, default `<state-root>/logs`.
 - **Rotation:** daily files named `<command>.log.<UTC-date>`. `--log-retain` / `FLAREWAY_LOG_RETAIN` retains at most
   that many matching files per command (default 7, minimum 1). There is no per-file byte limit.
-- Invalid configuration or file IO errors fail explicitly. URL announcements and the proxy's carrier bytes are
-  stdout data output; runtime diagnostics use the logger and runtime failures exit non-zero.
+- Invalid configuration or file IO errors fail explicitly. Announcements (`serve`/`quick`/`forward`) and `proxy`'s
+  carrier bytes are stdout data output; runtime diagnostics use the logger and runtime failures exit non-zero.
 
 ## Edge reconnect and shutdown
 

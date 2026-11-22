@@ -218,7 +218,7 @@ async fn managed_proxy_command_executes_under_real_openssh_with_special_characte
             config.as_os_str(),
             OsStr::new("--program"),
             program.as_os_str(),
-            OsStr::new("--ssh-secret-file"),
+            OsStr::new("--tcp-secret-file"),
             secret.as_os_str(),
         ],
     )
@@ -264,7 +264,7 @@ async fn managed_proxy_command_executes_under_real_openssh_with_special_characte
                 rejected_config.as_os_str(),
                 OsStr::new("--program"),
                 program.as_os_str(),
-                OsStr::new("--ssh-secret-file"),
+                OsStr::new("--tcp-secret-file"),
                 rejected_secret.as_os_str(),
             ],
         )
@@ -305,4 +305,25 @@ async fn cleanup_refuses_an_active_connector_before_contacting_cloudflare() {
     let output = tokio::time::timeout(PROCESS_DEADLINE, command.output()).await.expect("deadline").expect("output");
     assert!(!output.status.success());
     assert!(String::from_utf8(output.stderr).expect("stderr").contains("locking the tunnel state"));
+}
+
+#[tokio::test]
+async fn forward_rejects_invalid_secret_file_before_binding() {
+    use std::ffi::OsStr;
+    let directory = tempfile::tempdir().expect("directory");
+    let short_secret = directory.path().join("short.txt");
+    std::fs::write(&short_secret, "too-short").expect("secret");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_flareway"));
+    command.kill_on_drop(true).arg("--log-dir").arg(directory.path()).args([
+        OsStr::new("forward"),
+        OsStr::new("box.example.workers.dev/pg"),
+        OsStr::new("--listen"),
+        OsStr::new("0"),
+        OsStr::new("--tcp-secret-file"),
+        short_secret.as_os_str(),
+    ]);
+    let output = tokio::time::timeout(PROCESS_DEADLINE, command.output()).await.expect("deadline").expect("output");
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"");
+    assert!(String::from_utf8(output.stderr).expect("stderr").contains("ERROR"));
 }

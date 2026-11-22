@@ -3,7 +3,7 @@ use clap::Args;
 use flareway_edge::EdgeError;
 use flareway_edge::quick::{self, AuthMode, QuickTunnel};
 use flareway_relay::api::{ApiError, CloudflareApi};
-use flareway_relay::worker::{Relay, RelaySettings, WorkerName, relay_url};
+use flareway_relay::worker::{Relay, WorkerName, relay_url};
 use http::Uri;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -36,7 +36,8 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 }
 
 async fn run_command(args: ServeArgs, shutdown: CancellationToken) -> anyhow::Result<()> {
-    let auth = AuthConfig::load(args.auth)?;
+    args.expose.validate()?;
+    let auth = AuthConfig::load(args.auth, &args.expose)?;
     let store = StateStore::open(&platform::state_root()?, args.account.account_id, &args.name)?;
     let http = http_client()?;
     let api = CloudflareApi::new(http.clone(), args.account.load()?);
@@ -146,15 +147,15 @@ impl ServeRuntime for Runtime {
         if self.auth.prepare(state).map_err(SessionError::Setup)? {
             self.store.save(state).map_err(SessionError::Setup)?;
         }
-        let ingress = self.auth.ingress(self.expose.ingress(), state, &self.public_url).map_err(SessionError::Setup)?;
+        let inner = self.expose.ingress().map_err(SessionError::Setup)?;
+        let ingress = self.auth.ingress(inner, state, &self.public_url).map_err(SessionError::Setup)?;
         session::run(state.quick.credentials.clone(), ingress, self.transport, shutdown, || self.publish(state)).await
     }
 }
 
 impl Runtime {
     async fn publish(&self, state: &mut ServeState) -> anyhow::Result<()> {
-        let settings =
-            RelaySettings { relay_secret: state.relay_secret.clone(), ssh_secret: self.auth.ssh_secret.clone() };
+        let settings = self.auth.relay_settings(state);
         ensure_relay_target(
             state,
             &settings.fingerprint(),
@@ -172,7 +173,7 @@ impl Runtime {
         .await?;
         let relay_host = self.public_url.host().context("relay URL has no hostname")?;
         wait_until_ready(relay_host, &Lookup::System, READY_DEADLINE).await?;
-        for line in self.expose.announcement(&self.public_url, self.auth.ssh_secret.is_some())? {
+        for line in self.expose.announcement(&self.public_url, self.auth.announcement_secrets())? {
             // Why: URL and SSH announcements are the command's data output, separate from diagnostics.
             println!("{line}");
         }

@@ -44,8 +44,20 @@ mod tests {
     #[test]
     fn generated_documentation_reflects_the_real_command_line() {
         let bash = printed(PrintCommand::Completions { shell: Shell::Bash });
-        assert!(bash.contains("--edge-ip-version") && bash.contains("cleanup"), "{bash}");
+        assert!(
+            bash.contains("--edge-ip-version")
+                && bash.contains("cleanup")
+                && bash.contains("forward")
+                && bash.contains("--tcp"),
+            "{bash}"
+        );
         let page = printed(PrintCommand::Man);
-        assert!(page.contains(".TH flareway") && page.contains("serve") && page.contains("proxy"), "{page}");
+        assert!(
+            page.contains(".TH flareway")
+                && page.contains("serve")
+                && page.contains("proxy")
+                && page.contains("forward"),
+            "{page}"
+        );
     }
 }

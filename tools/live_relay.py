@@ -61,7 +61,7 @@ async def http_origin(request: web.Request) -> web.StreamResponse:
         for name in (
             "x-flareway-relay-secret",
             "x-flareway-relay-host",
-            "x-flareway-ssh-secret",
+            "x-flareway-tcp-secret",
         )
     ):
         raise web.HTTPInternalServerError(
@@ -185,7 +185,7 @@ async def verify_protocols(
                     if response.status != 200 or await response.text() != HTTP_MARKER:
                         raise RuntimeError("Origin received stale authentication data")
             if secret_file is not None:
-                for headers in [{}, {"x-flareway-ssh-secret": "wrong"}]:
+                for headers in [{}, {"x-flareway-tcp-secret": "wrong"}]:
                     async with client.get(
                         urljoin(url, "/.flareway/ssh"), headers=headers
                     ) as response:
@@ -196,7 +196,7 @@ async def verify_protocols(
                         await response.read()
         command = [str(binary), "--log-dir", str(logs), "proxy", url]
         if secret_file is not None:
-            command.extend(["--ssh-secret-file", str(secret_file)])
+            command.extend(["--tcp-secret-file", str(secret_file)])
         # Why: this isolated no-auth server has an ephemeral key and cannot share the user's SSH configuration.
         async with asyncssh.connect(
             parsed.hostname,
@@ -294,7 +294,7 @@ async def verify_ssh_config(
                 "--program",
                 program,
                 *(
-                    ["--ssh-secret-file", secret_file]
+                    ["--tcp-secret-file", secret_file]
                     if secret_file is not None
                     else []
                 ),

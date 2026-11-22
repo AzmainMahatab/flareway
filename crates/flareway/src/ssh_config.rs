@@ -91,7 +91,7 @@ impl Profile {
         // Why: OpenSSH expands percent tokens after reading the command; URL escapes and path percents are literal.
         let mut command = format!("{program} proxy {url}");
         if let Some(path) = &self.secret_file {
-            write!(command, " --ssh-secret-file {}", command_argument(path, self.syntax)?)?;
+            write!(command, " --tcp-secret-file {}", command_argument(path, self.syntax)?)?;
         }
         let command = command.replace('%', "%%");
         writeln!(text, "    ProxyCommand {command}")?;

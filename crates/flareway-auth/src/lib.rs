@@ -17,7 +17,7 @@ pub const SESSION_COOKIE: &str = "__Host-flareway-session";
 pub const PENDING_COOKIE_PREFIX: &str = "__Secure-flareway-pending-";
 pub const RELAY_SECRET_HEADER: &str = "x-flareway-relay-secret";
 pub const RELAY_HOST_HEADER: &str = "x-flareway-relay-host";
-pub const SSH_SECRET_HEADER: &str = "x-flareway-ssh-secret";
+pub const TCP_SECRET_HEADER: &str = "x-flareway-tcp-secret";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {

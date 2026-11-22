@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use flareway_auth::{AuthError, RELAY_HOST_HEADER, RELAY_SECRET_HEADER, SSH_SECRET_HEADER, cookies};
+use flareway_auth::{AuthError, RELAY_HOST_HEADER, RELAY_SECRET_HEADER, TCP_SECRET_HEADER, cookies};
 use http::uri::{Authority, PathAndQuery};
 use http::{HeaderValue, Request, Response, StatusCode, Uri, header, request};
 use http_body_util::{BodyExt, Either, Empty};
@@ -121,7 +121,7 @@ impl HttpOrigin {
         headers.clone_from(&parts.headers);
         headers.remove(INTERNAL_UPGRADE);
         // Why: cookies and previous relay bindings can outlive a switch back to public mode.
-        for name in [RELAY_SECRET_HEADER, RELAY_HOST_HEADER, SSH_SECRET_HEADER] {
+        for name in [RELAY_SECRET_HEADER, RELAY_HOST_HEADER, TCP_SECRET_HEADER] {
             headers.remove(name);
         }
         cookies::strip_authentication(headers)?;
@@ -189,7 +189,7 @@ mod tests {
             .uri("https://relay.example/project?q=1")
             .header(RELAY_SECRET_HEADER, "old-relay-proof")
             .header(RELAY_HOST_HEADER, "relay.example")
-            .header(SSH_SECRET_HEADER, "client-key")
+            .header(TCP_SECRET_HEADER, "client-key")
             .header(
                 header::COOKIE,
                 "theme=dark; __Host-flareway-session=old-session; __Secure-flareway-pending-old=old-binding",
@@ -199,7 +199,7 @@ mod tests {
             .into_parts();
         for exchange in [Exchange::Http, Exchange::WebSocket] {
             let request = origin.origin_request(&parts, Either::Right(Empty::new()), exchange).expect("origin request");
-            for name in [RELAY_SECRET_HEADER, RELAY_HOST_HEADER, SSH_SECRET_HEADER] {
+            for name in [RELAY_SECRET_HEADER, RELAY_HOST_HEADER, TCP_SECRET_HEADER] {
                 assert!(!request.headers().contains_key(name), "{name}");
             }
             assert_eq!(request.headers()[header::COOKIE], "theme=dark");

@@ -8,14 +8,20 @@ not in a public issue. flareway is pre-release; only the latest `main` is suppor
 
 ## What flareway exposes
 
-A tunnel publishes the local services you name with `--http` and `--ssh` on two public hostnames: the fixed
+A tunnel publishes the local services you name with `--http`, `--ssh` and `--tcp` on two public hostnames: the fixed
 `NAME.<subdomain>.workers.dev` relay and a random `*.trycloudflare.com` quick hostname behind it.
 
-- **By default HTTP is public.** Anyone who learns either hostname can reach the HTTP origin. Quick hostnames are
-  random but are not secrets: they appear in DNS and in the relay's configuration.
+- **By default HTTP and unconfigured TCP routes are public if exposed.** Anyone who learns either hostname can reach
+  the HTTP origin or any exposed `/.flareway/tcp/NAME` endpoint. Quick hostnames are random but are not secrets: they
+  appear in DNS and in the relay's configuration. Unknown names under `/.flareway/tcp/*` return `404` and do not fall
+  through to HTTP.
 - **SSH is always protected by SSH itself.** The carrier forwards the encrypted SSH stream unchanged; host keys and
   user authentication work exactly as without flareway. Exposing sshd still exposes it to password guessing and
   sshd vulnerabilities, so prefer key-only authentication.
+- **Raw `--tcp` services depend on `--tcp-secret-file` and origin auth.** Unlike SSH, unauthenticated local ports
+  (databases without passwords, VNC, dev services) have no built-in login barrier, and plaintext TCP traffic inside
+  the WebSocket is visible at Cloudflare TLS termination unless the underlying protocol uses TLS. Protect `--tcp`
+  routes with `--tcp-secret-file`.
 - `/.flareway/ready` always answers `204` from the connector. It reveals that a connector is running, nothing else.
 
 ## Optional protection
@@ -30,9 +36,10 @@ are exempt.
   that started it, and issues a host-only, Secure, HttpOnly session cookie for at most four hours. Sessions live
   in memory and end when the connector restarts. Only a browser GET or HEAD starts a login; other methods
   and application WebSockets get `401` until the browser has a session. Rules match exact addresses or an exact domain; anyone who controls an allowed mailbox can sign in.
-- **`--ssh-secret-file PATH`** makes the relay refuse SSH carrier requests without the shared secret before they
-  reach the tunnel. It complements SSH authentication; it does not replace it. Distribute the file over a secure
-  channel and keep it private.
+- **`--tcp-secret-file PATH`** makes the relay refuse SSH and `--tcp` carrier requests (`x-flareway-tcp-secret`) without
+  the shared secret before they reach the tunnel. It complements application/SSH authentication; it does not replace it.
+  Optional **`--ssh-secret-file PATH`** on `serve` overrides `/.flareway/ssh` only while keeping `--tcp` on
+  `--tcp-secret-file`. Distribute secret files over a secure channel and keep them private.
 
 Origins never receive flareway's authentication headers or cookies, in any mode.
 
@@ -51,5 +58,5 @@ Origins never receive flareway's authentication headers or cookies, in any mode.
   encrypts end to end). The relay runs as a Worker in your account.
 - Anyone who can edit Workers in the account can change the relay. Cleanup and deployment refuse Workers without
   flareway's tag, but the local lock does not serialize changes made outside flareway.
-- A local process running as the same user can read the state files and the SSH secret file.
+- A local process running as the same user can read the state files and any local TCP/SSH secret files.
 - Quick tunnels are a Cloudflare service without an uptime guarantee; flareway replaces expired ones automatically.

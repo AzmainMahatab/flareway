@@ -16,10 +16,13 @@
   - The URL is announced only after 15 s of uninterrupted successful probes of `/.flareway/ready`.
 - **Quick tunnels:** `flareway quick --http <addr> --ssh <addr>` gives a random `*.trycloudflare.com` URL. Its
   readiness probes resolve through Cloudflare DNS, so Windows' negative DNS cache can't poison the new name.
-- **One hostname for SSH and HTTP.** `/.flareway/ssh` carries SSH as TCP-over-WebSocket, and every other path goes
-  to the HTTP origin.
+- **One hostname for SSH, TCP and HTTP.** `/.flareway/ssh` carries SSH, `/.flareway/tcp/NAME` carries named TCP
+  services as TCP-over-WebSocket, and every other path goes to the HTTP origin.
 - **SSH client:** `flareway proxy <host>` is an SSH `ProxyCommand` that bridges stdin/stdout to the carrier
   WebSocket. It flushes every message, answers pings and closes, and pings every 54 s so idle sessions stay open.
+- **Generic TCP forwarding:** `serve` and `quick` accept repeatable `--tcp NAME=ADDR` routes (`/.flareway/tcp/NAME`,
+  with unconfigured names isolated on `404`), and `flareway forward TARGET --listen ADDR` (`HOST/NAME` or URL) binds a
+  local TCP listener bridging concurrent connections over shared-TLS carrier WebSockets.
 - **SSH aliases:** `flareway ssh add ALIAS TARGET` upserts a profile in a separate managed Include file;
   `ssh remove ALIAS` removes it. Optional user, identity, config and proxy executable paths are supported.
   Original config text is preserved, concurrent edits are locked, and new files have private permissions.
@@ -44,8 +47,10 @@
   and exact-domain wildcards are supported. Login tickets are browser-bound and single-use; sessions are capped
   at four hours and the Access identity expiry. Broker signature, issuer, audience, hostname, state and email
   policy are checked before login. Authentication headers and cookies are removed before forwarding to HTTP.
-- **SSH shared secret:** `serve`, `proxy` and `ssh add` accept `--ssh-secret-file`. The relay rejects missing/wrong
-  secrets before connecting upstream; SSH keys still authenticate normally. Profiles store only a file path.
+- **TCP and SSH shared secrets:** `--tcp-secret-file` (`TCP_SECRET`) gates both `/.flareway/ssh` and `/.flareway/tcp/*`
+  at the relay before requests reach the tunnel, with optional `--ssh-secret-file` (`SSH_SECRET`) override on `serve` for
+  SSH; `proxy`, `ssh add` and `forward` send `--tcp-secret-file` via `x-flareway-tcp-secret`. SSH keys still
+  authenticate normally, and SSH profiles store only a file path.
 - **Protected origins:** optional protection requires a relay proof before any origin service, blocking direct
   quick-host bypass. Readiness and the signed broker callback have explicit exceptions. Tunnel state files have
   private permissions on both Unix and Windows.
@@ -59,4 +64,6 @@
 
 See [ROADMAP.md](ROADMAP.md) for the full list. Highlights:
 - Execute the workflows, verify platform release builds and publish a first release.
-- Run as a background service, generic TCP forwarding, multiple HTTP routes, a configuration file and health reporting.
+- Scoped carrier capability tokens / public-key auth / revocation / audit logs, CLI Email OTP login for TCP and SSH,
+  and optional Noise end-to-end encryption for generic TCP streams.
+- Multiple HTTP routes, a configuration file, health reporting and running as a background service.

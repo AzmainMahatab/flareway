@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use flareway_auth::{SSH_SECRET_HEADER, Secret};
+use flareway_auth::{Secret, TCP_SECRET_HEADER};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use http::Uri;
@@ -41,10 +41,42 @@ pub enum CarrierError {
     InvalidUrl(String),
 }
 
+/// Reusable TLS configuration and optional carrier secret for opening multiple carrier streams.
+#[derive(Clone)]
+pub struct CarrierClient {
+    tls: Arc<ClientConfig>,
+    secret: Option<Secret>,
+}
+
+impl CarrierClient {
+    #[must_use]
+    pub fn new(secret: Option<Secret>) -> Self {
+        Self { tls: public_tls_config(), secret }
+    }
+
+    pub async fn connect(&self, url: &Uri) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
+        connect_with_tls(url, self.secret.as_ref(), Arc::clone(&self.tls)).await
+    }
+
+    pub async fn forward(&self, url: &Uri, tcp: TcpStream) -> Result<(), CarrierError> {
+        let socket = self.connect(url).await?;
+        let (read, write) = tcp.into_split();
+        pipe(socket, read, write).await
+    }
+}
+
 /// Opens a carrier WebSocket to an `https://` URL.
 pub async fn connect(
     url: &Uri,
     secret: Option<&Secret>,
+) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
+    connect_with_tls(url, secret, public_tls_config()).await
+}
+
+async fn connect_with_tls(
+    url: &Uri,
+    secret: Option<&Secret>,
+    tls: Arc<ClientConfig>,
 ) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
     let invalid = || CarrierError::InvalidUrl(url.to_string());
     if url.scheme_str() != Some("https") {
@@ -56,7 +88,7 @@ pub async fn connect(
 
     let tcp = TcpStream::connect((host, port)).await?;
     tcp.set_nodelay(true)?;
-    let tls = TlsConnector::from(public_tls_config()).connect(server_name, tcp).await?;
+    let tls = TlsConnector::from(tls).connect(server_name, tcp).await?;
     let ws_url = Uri::builder()
         .scheme("wss")
         .authority(url.authority().ok_or_else(invalid)?.clone())
@@ -77,7 +109,7 @@ fn handshake_request(
         let mut value =
             http::HeaderValue::from_str(secret.expose()).expect("invariant: secrets contain only visible ASCII");
         value.set_sensitive(true);
-        request.headers_mut().insert(SSH_SECRET_HEADER, value);
+        request.headers_mut().insert(TCP_SECRET_HEADER, value);
     }
     Ok(request)
 }
@@ -223,8 +255,8 @@ mod tests {
         let secret = Secret::random().expect("secret");
         let url = "wss://relay.example/.flareway/ssh".parse().expect("URL");
         let request = handshake_request(url, Some(&secret)).expect("handshake");
-        assert_eq!(request.headers()[SSH_SECRET_HEADER].to_str().expect("header"), secret.expose());
-        assert!(request.headers()[SSH_SECRET_HEADER].is_sensitive());
+        assert_eq!(request.headers()[TCP_SECRET_HEADER].to_str().expect("header"), secret.expose());
+        assert!(request.headers()[TCP_SECRET_HEADER].is_sensitive());
         assert!(!format!("{request:?}").contains(secret.expose()));
     }
     use tokio::io::duplex;

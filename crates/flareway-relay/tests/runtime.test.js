@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { Miniflare } from "miniflare";
 import { fileURLToPath } from "node:url";
 
-const SECRET = "relay-test-shared-secret-32-bytes-minimum";
+const TCP_SECRET = "relay-test-tcp-shared-secret-32-bytes";
+const SSH_SECRET = "relay-test-ssh-override-secret-32-byte";
 const PROOF = "connector-test-proof-32-bytes-minimum";
 const scriptPath = fileURLToPath(new URL("../src/relay.js", import.meta.url));
 
@@ -43,40 +44,89 @@ async function withWorker(protection, check, originHeaders = {}, originStatus = 
 test("public requests preserve public behavior and remove supplied secret headers", async () => {
   await withWorker({}, async (mf, seen) => {
     const response = await mf.dispatchFetch("https://relay.example/page", {
-      headers: { "x-flareway-relay-secret": "forged", "x-flareway-ssh-secret": SECRET },
+      headers: { "x-flareway-relay-secret": "forged", "x-flareway-tcp-secret": TCP_SECRET },
     });
     expect(response.status).toBe(200);
     expect(await response.text()).toBe("origin");
     expect(response.headers.has("x-flareway-connector")).toBe(false);
     expect(seen[0].has("x-flareway-relay-secret")).toBe(false);
-    expect(seen[0].has("x-flareway-ssh-secret")).toBe(false);
+    expect(seen[0].has("x-flareway-tcp-secret")).toBe(false);
   });
 });
 
-test("SSH gate rejects missing and wrong keys before forwarding and accepts the correct key", async () => {
-  await withWorker({ RELAY_SECRET: PROOF, SSH_SECRET: SECRET }, async (mf, seen) => {
-    for (const path of ["/.flareway/ssh", "/.flareway/ssh/child"]) {
-      for (const headers of [{}, { "x-flareway-ssh-secret": "wrong" }]) {
+test("TCP_SECRET gates both SSH and generic TCP routes before forwarding", async () => {
+  await withWorker({ RELAY_SECRET: PROOF, TCP_SECRET }, async (mf, seen) => {
+    for (const path of ["/.flareway/ssh", "/.flareway/ssh/child", "/.flareway/tcp/pg", "/.flareway/tcp/pg/sub"]) {
+      for (const headers of [{}, { "x-flareway-tcp-secret": "wrong" }]) {
         const response = await mf.dispatchFetch(`https://relay.example${path}`, { headers });
         expect(response.status).toBe(403);
         await response.text();
       }
     }
     expect(seen.length).toBe(0);
-    const response = await mf.dispatchFetch("https://relay.example/.flareway/ssh", {
-      headers: { "x-flareway-ssh-secret": SECRET, "x-flareway-relay-secret": "forged" },
-    });
-    expect(response.status).toBe(200);
-    await response.text();
-    expect(seen[0].get("x-flareway-relay-secret")).toBe(PROOF);
-    expect(seen[0].has("x-flareway-ssh-secret")).toBe(false);
-    expect(seen[0].get("x-flareway-relay-host")).toBe((await mf.ready).host);
+    for (const path of ["/.flareway/ssh", "/.flareway/tcp/pg"]) {
+      const response = await mf.dispatchFetch(`https://relay.example${path}`, {
+        headers: { "x-flareway-tcp-secret": TCP_SECRET, "x-flareway-relay-secret": "forged" },
+      });
+      expect(response.status).toBe(200);
+      await response.text();
+    }
+    expect(seen.length).toBe(2);
+    for (const headers of seen) {
+      expect(headers.get("x-flareway-relay-secret")).toBe(PROOF);
+      expect(headers.has("x-flareway-tcp-secret")).toBe(false);
+      expect(headers.get("x-flareway-relay-host")).toBe((await mf.ready).host);
+    }
   });
 });
 
-test("SSH protection applies at segment boundaries while HTTP receives the relay proof", async () => {
-  await withWorker({ RELAY_SECRET: PROOF, SSH_SECRET: SECRET }, async (mf, seen) => {
-    for (const path of ["/", "/.flareway/ssh-other", "/.flareway/auth/finish?ticket=x"]) {
+test("SSH_SECRET overrides /.flareway/ssh without relaxing TCP_SECRET on /.flareway/tcp/*", async () => {
+  await withWorker({ RELAY_SECRET: PROOF, TCP_SECRET, SSH_SECRET }, async (mf, seen) => {
+    const sshWithTcp = await mf.dispatchFetch("https://relay.example/.flareway/ssh", {
+      headers: { "x-flareway-tcp-secret": TCP_SECRET },
+    });
+    expect(sshWithTcp.status).toBe(403);
+    await sshWithTcp.text();
+
+    const tcpWithSsh = await mf.dispatchFetch("https://relay.example/.flareway/tcp/pg", {
+      headers: { "x-flareway-tcp-secret": SSH_SECRET },
+    });
+    expect(tcpWithSsh.status).toBe(403);
+    await tcpWithSsh.text();
+    expect(seen.length).toBe(0);
+
+    const sshOk = await mf.dispatchFetch("https://relay.example/.flareway/ssh", {
+      headers: { "x-flareway-tcp-secret": SSH_SECRET },
+    });
+    expect(sshOk.status).toBe(200);
+    await sshOk.text();
+
+    const tcpOk = await mf.dispatchFetch("https://relay.example/.flareway/tcp/pg", {
+      headers: { "x-flareway-tcp-secret": TCP_SECRET },
+    });
+    expect(tcpOk.status).toBe(200);
+    await tcpOk.text();
+    expect(seen.length).toBe(2);
+  });
+});
+
+test("SSH_SECRET alone gates SSH while leaving generic TCP paths ungated", async () => {
+  await withWorker({ RELAY_SECRET: PROOF, SSH_SECRET }, async (mf, seen) => {
+    const blocked = await mf.dispatchFetch("https://relay.example/.flareway/ssh");
+    expect(blocked.status).toBe(403);
+    await blocked.text();
+    expect(seen.length).toBe(0);
+
+    const allowed = await mf.dispatchFetch("https://relay.example/.flareway/tcp/pg");
+    expect(allowed.status).toBe(200);
+    await allowed.text();
+    expect(seen[0].get("x-flareway-relay-secret")).toBe(PROOF);
+  });
+});
+
+test("carrier protection applies at segment boundaries while HTTP receives the relay proof", async () => {
+  await withWorker({ RELAY_SECRET: PROOF, TCP_SECRET }, async (mf, seen) => {
+    for (const path of ["/", "/.flareway/ssh-other", "/.flareway/tcp-other", "/.flareway/auth/finish?ticket=x"]) {
       const response = await mf.dispatchFetch(`https://relay.example${path}`);
       expect(response.status).toBe(200);
       await response.text();

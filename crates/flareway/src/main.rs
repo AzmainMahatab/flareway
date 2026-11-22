@@ -2,6 +2,7 @@ mod account;
 mod auth_options;
 mod cleanup_cmd;
 mod expose;
+mod forward_cmd;
 mod generate;
 mod logging;
 mod origin;
@@ -48,6 +49,8 @@ enum RunCommand {
     Quick(quick_cmd::QuickArgs),
     /// Carry stdin/stdout over HTTPS to a flareway SSH endpoint (use as an SSH `ProxyCommand`).
     Proxy(proxy_cmd::ProxyArgs),
+    /// Forward a local TCP port to a flareway TCP route over HTTPS.
+    Forward(forward_cmd::ForwardArgs),
     /// Add or remove SSH aliases backed by a flareway carrier.
     Ssh(ssh_cmd::SshArgs),
     /// Delete an exactly named flareway-owned Worker and its saved tunnel state.
@@ -76,6 +79,7 @@ async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Res
         RunCommand::Serve(_) => ("serve", "info"),
         RunCommand::Quick(_) => ("quick", "info"),
         RunCommand::Proxy(_) => ("proxy", "warn"),
+        RunCommand::Forward(_) => ("forward", "info"),
         RunCommand::Ssh(_) => ("ssh", "info"),
         RunCommand::Cleanup(_) => ("cleanup", "info"),
         RunCommand::Status(_) => ("status", "warn"),
@@ -86,6 +90,7 @@ async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Res
         RunCommand::Serve(args) => serve_cmd::run(args).await,
         RunCommand::Quick(args) => quick_cmd::run(args).await,
         RunCommand::Proxy(args) => proxy_cmd::run(args).await,
+        RunCommand::Forward(args) => forward_cmd::run(args).await,
         RunCommand::Ssh(args) => ssh_cmd::run(args),
         RunCommand::Cleanup(args) => cleanup_cmd::run(args).await,
         RunCommand::Status(args) => status_cmd::run(&args),

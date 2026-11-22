@@ -44,6 +44,11 @@ impl OriginAddr {
     pub fn socket_address(&self) -> String {
         self.0.as_str().to_owned()
     }
+
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.0.port_u16().expect("invariant: OriginAddr always stores a port")
+    }
 }
 
 #[cfg(test)]
