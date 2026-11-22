@@ -264,7 +264,9 @@ mod tests {
         let native_aces = sorted_protected_aces(&native_sddl);
         let icacls_aces = sorted_protected_aces(&icacls_sddl);
         assert_eq!(native_aces, icacls_aces);
-        let user_ace = format!("(A;;FA;;;{sid})");
+        // Why: Win32 SDDL canonicalizes built-in administrator accounts (RID `-500`) to `LA` on readback.
+        let sddl_user = if sid.ends_with("-500") { "LA" } else { sid.as_str() };
+        let user_ace = format!("(A;;FA;;;{sddl_user})");
         let mut expected = vec!["(A;;FA;;;BA)", "(A;;FA;;;SY)", user_ace.as_str()];
         expected.sort_unstable();
         assert_eq!(native_aces, expected);
