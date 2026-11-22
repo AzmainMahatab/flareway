@@ -1,0 +1,27 @@
+# Release-note categories for GitHub's generated notes, keyed by conventional-commit labels.
+changelog:
+  categories:
+    - title: "🚀 Features"
+      labels:
+        - "feat"
+        - "feature"
+        - "enhancement"
+    - title: "🐛 Bug Fixes"
+      labels:
+        - "fix"
+        - "bug"
+    - title: "⚡ Performance & Build"
+      labels:
+        - "perf"
+        - "build"
+        - "ci"
+    - title: "📚 Documentation"
+      labels:
+        - "docs"
+        - "documentation"
+    - title: "🧹 Refactoring & Maintenance"
+      labels:
+        - "refactor"
+        - "chore"
+        - "style"
+        - "test"

@@ -181,7 +181,7 @@ mod tests {
             .iter()
             .map(|f| f.expect("text").to_str().expect("utf-8"))
             .collect();
-        assert!(features.is_empty());
+        assert_eq!(features, [] as [&str; 0]);
         assert_eq!(client.get_arch().expect("arch").to_str().expect("utf-8"), "linux_x86_64");
     }
 

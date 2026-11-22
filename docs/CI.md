@@ -1,23 +1,21 @@
 # Build and integration automation
 
-The workflow files pass local linting ([R2](roadmap/R2.md#r2-lint-and-dry-run-the-workflows-locally)) and hosted CI, live-edge, drift detection, and release-archive verification passed on `review/status-roadmap` ([R3](roadmap/R3.md#r3-execute-hosted-ci-drift-live-edge-and-release-matrices), run `45063538097`); license selection ([R1](roadmap/R1.md#r1-choose-a-project-license)) and tagged release publication ([R5](roadmap/R5.md#r5-publish-v010)) remain open in [ROADMAP.md](../ROADMAP.md).
+The repository follows the `trusted-repo` baseline ([R28](roadmap/R28.md#r28-adopt-trusted-repo-baseline)) with MPL-2.0 licensing ([R1](roadmap/R1.md#r1-choose-a-project-license)), repository-wide LF line endings (`.gitattributes` and `.editorconfig`), `cargo-deny` supply-chain enforcement (`deny.toml`), grouped daily Dependabot updates (`.github/dependabot.yml`), and attested release packaging (`release.yml`). Release publication (`R5`, enabling GitHub immutable releases and verifying a draft release before `v0.1.0`) remains open in [ROADMAP.md](../ROADMAP.md).
 
 ## Workflows
 
 | File | Trigger | Work |
 |---|---|---|
-| [`ci.yml`](../.github/workflows/ci.yml) | Push to `main`, pull request, manual dispatch, reusable call | Rust formatting, Clippy and workspace tests on Ubuntu 24.04, Windows 2025 and macOS 15; Bun/workerd tests; Ruff and actionlint |
+| [`ci.yml`](../.github/workflows/ci.yml) | Owner branch pushes, PRs into `main`, manual dispatch | Rustfmt, `cargo-deny` (`deny.toml`), Clippy/tests on Ubuntu 24.04, Windows x64, Windows 11 ARM64 and macOS 15; Bun/workerd tests; Ruff and actionlint |
+| [`release.yml`](../.github/workflows/release.yml) | `v*` tag push or manual dispatch (`draft`, `prerelease`) | Read version from `Cargo.toml`, tag/changelog (`github-tag-action@v7`), build 5 native release targets, smoke test per architecture, Sigstore build provenance + `gh attestation verify`, LF `SHA256SUMS.txt` + `sha256sum -c`, publish GitHub Release |
 | [`upstream-drift.yml`](../.github/workflows/upstream-drift.yml) | Monday 04:23 UTC or manual dispatch | Compare current cloudflared source against the reviewed revision |
 | [`live-edge.yml`](../.github/workflows/live-edge.yml) | Monday 04:41 UTC or manual dispatch | Real HTTP/2 and QUIC registration/reuse/unregister, followed by incompatible-ALPN fallback |
-| [`release-builds.yml`](../.github/workflows/release-builds.yml) | `v*` tag push or manual dispatch | Run CI gates, build native release binaries, smoke test, package and upload archives/checksums |
 
-Rust 1.98.1 is pinned in `rust-toolchain.toml`; Cargo builds/tests use `--locked`. Bun 1.4.2 installs the existing
-lockfile with `--frozen-lockfile`. GitHub Actions are pinned to reviewed full commit hashes, with release versions
-beside the references. Ordinary CI has no Cloudflare account or inbox credentials. Rust CLI tests require OpenSSH.
+Rust `1.100.0` is pinned in `rust-toolchain.toml`; Cargo checks and release builds use `--locked`. Bun `1.4.2` installs the existing lockfile with `--frozen-lockfile`. GitHub Actions sit on their latest major release tags (`@vN`) verified by the `trusted-repo` checks and kept current by daily grouped Dependabot PRs. Ordinary CI has no Cloudflare account or inbox credentials. Rust CLI and smoke tests require OpenSSH.
 
 ## Upstream drift
 
-The baseline is cloudflared `518d7f7969b764df628bb4b1088f0f154901dc4e` (Release `2026.11.1`), reviewed for R26.
+The baseline is cloudflared `518d7f7969b764df628bb4b1088f0f154901dc4e` (Release `2026.11.1`), reviewed for R26 (`upstream-drift.yml` run `45065801612` passed).
 Watched sources cover registration/control, HTTP/2 headers, QUIC selection/framing/half-close, feature flags,
 discovery, embedded Cloudflare roots, Cap'n Proto schemas, configuration RPC and quick-tunnel broker authentication.
 Entire protocol/broker directories are included where new files could affect the contract.
@@ -46,23 +44,15 @@ available through `tools/live_relay.py`; these workflows do not consume a token 
 | Ubuntu 24.04 x64 | `x86_64-unknown-linux-musl` | `.tar.gz` |
 | Ubuntu 24.04 ARM64 | `aarch64-unknown-linux-musl` | `.tar.gz` |
 | Windows 2025 x64 | `x86_64-pc-windows-msvc` | `.zip` |
+| Windows 11 ARM64 | `aarch64-pc-windows-msvc` | `.zip` |
 | macOS 15 ARM64 | `aarch64-apple-darwin` | `.tar.gz` |
 
-Linux runners install their native `musl-tools` compiler and select it explicitly for the corresponding target.
-Each binary is built with the committed release profile, then executed with `--version` on its native runner.
-PowerShell packaging reads structured `cargo metadata`, requires exactly one `flareway` package and rejects
-any tag other than `v<Cargo version>`. A manual dispatch packages the checked-out Cargo version without creating a tag.
+Linux runners install `musl-tools` and select `musl-gcc` explicitly. The `version` stage reads the workspace manifest with `.github/scripts/cargo-version.py`, rejects mismatched tags or already-released versions, and skips creating a tag on draft runs (`dry_run: true`). Each archive is named `flareway-v<version>-<target>` and contains the executable, `LICENSE` (MPL-2.0), `README.md`, `FEATURES.md`, `SPEC.md`, `ARCHITECTURE.md`, `SECURITY.md`, `CHANGELOG.md`, `docs/`, `proto/NOTICE`, shell completions and the `flareway.1` manual page. Each build job signs a Sigstore build-provenance attestation (`actions/attest-build-provenance@v4`).
 
-Archives are named `flareway-<version>-<target>` and contain the executable, README/features/spec/architecture/security/changelog,
-the documentation directory, `proto/NOTICE`, shell completions and the `flareway.1` manual page, both generated by
-the packaged binary itself. Each archive has a `.sha256` companion containing its SHA-256
-digest and filename. Work files stay in ignored `scratch/release/`; only final archives/checksums are uploaded.
-Artifacts include the run attempt in their upload name; reruns do not overwrite earlier uploads.
+The `smoke` stage unpacks every archive on a runner matching its own OS and CPU architecture via `.github/scripts/smoke-release.ps1`, verifies static musl linkage (`readelf -l -d`, refusing `PT_INTERP` and `DT_NEEDED`), confirms `--version` matches the tag, and runs `.github/scripts/smoke-scenario.ps1` (`status`, `ssh add`/`ssh -G`/`ssh remove`, `completions bash`, `man`). The `publish` stage verifies every archive's provenance (`gh attestation verify --signer-workflow`), consolidates a pure-LF `SHA256SUMS.txt`, checks it with `sha256sum -c`, and publishes via `softprops/action-gh-release@v3` with categories from `.github/release.yml`.
 
-The workflow does not publish a GitHub Release, create a tag, choose a project license or publish a crate.
-The project license remains undecided; `proto/NOTICE` describes vendored material rather than licensing the project.
-No Git remote or secrets were configured while writing these workflows.
+## Verification status
 
-## Remaining verification
-
-Hosted `release-builds.yml` run `45063538097` on `review/status-roadmap` (`5853f53`) passed all 5 CI jobs and built all 4 release target archives with verified SHA-256 checksums, required docs/completions/man page contents, static Linux musl ELF binaries (`pt_interp=False`, `dt_needed=0`), and a passing `flareway.exe --version` smoke check ([R3](roadmap/R3.md#r3-execute-hosted-ci-drift-live-edge-and-release-matrices)). Earlier `review/status-roadmap` and `main` runs verified `Live Cloudflare edge` (`39714637828`, `43873069305`) and `Cloudflared drift` pass/fail behavior (`39714634349`/`40305952099` passing; `41445976626`/`42621602663`/`43870621972` failing on upstream drift). Tagged GitHub Release publication remains open under [R5](roadmap/R5.md#r5-publish-v010) after [R1](roadmap/R1.md#r1-choose-a-project-license).
+- **R2 & R3 (`review/status-roadmap`):** Earlier hosted `release-builds.yml` run `45063538097` verified Linux/Windows/macOS CI and all 4 initial release archives (`pt_interp=False`, `dt_needed=0`, SHA-256 checksums, `flareway.exe --version`); `Live Cloudflare edge` (`39714637828`, `43873069305`) and `Cloudflared drift` (`45065801612` passing; `41445976626`/`42621602663`/`43870621972` failing on drift) are also proven.
+- **R28 (`trusted-repo` baseline on `main`):** Local `normalize_eol.py`, `trusted-repo` `verify.ts --release-ready`, `cargo deny --locked check`, Rust workspace gates (`1.100.0`), Bun tests, Ruff, actionlint and local Windows `smoke-release.ps1` run next; hosted CI verification on all 5 CI jobs (including `windows-11-arm` and `cargo-deny`) follows push to `main`.
+- **R5 (Release publication):** Enabling GitHub immutable releases and verifying a `release.yml` draft run before publishing `v0.1.0` wait on user confirmation in [R5](roadmap/R5.md#r5-publish-v010).

@@ -36,3 +36,11 @@ Artifact names include the run attempt so retried jobs preserve earlier output. 
 - [Checkout v7.0.1](https://github.com/actions/checkout/tree/3d3c42e5aac5ba805825da76410c181273ba90b1)
 - [Upload-artifact v7.0.1](https://github.com/actions/upload-artifact/tree/043fb46d1a93c77aae656e7c1c64a875d1fc6a0a)
 - [Automation operations and pending checks](../CI.md)
+
+## Superseded decisions (2026-11-23)
+
+Adopting the `trusted-repo` baseline ([R28](../roadmap/R28.md#r28-adopt-trusted-repo-baseline)) updated three parts of this design while retaining native-runner builds, `--locked` / `--frozen-lockfile` reproducibility, and the separate weekly drift/live-edge checks:
+
+- **License and packaging:** Adopted `MPL-2.0` (`LICENSE`, workspace `Cargo.toml` with `publish = false`), replacing the undecided license state (`R1`) and adding `cargo-deny` supply-chain enforcement (`deny.toml`).
+- **Action references and compiler pin:** Moved toolchain pin to Rust `1.100.0`, added `windows-11-arm` to CI and `aarch64-pc-windows-msvc` to releases, and switched workflow `uses:` references from commit SHAs to current major tags (`@vN`) managed alongside daily grouped `.github/dependabot.yml` updates.
+- **Attested release publication:** Replaced `release-builds.yml` with `release.yml`, adding `github-tag-action@v7` changelog/tagging driven by `Cargo.toml`, per-architecture smoke scripts (`.github/scripts/smoke-release.ps1` and `smoke-scenario.ps1`), Sigstore build-provenance attestations verified before publishing, and LF-guarded `SHA256SUMS.txt` verification (`sha256sum -c`).

@@ -1,0 +1,43 @@
+version: 2
+updates:
+  # GitHub Actions used by the workflows, grouped into one daily PR.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "ci"
+      include: "scope"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  # Cargo dependencies across the workspace, grouped into one daily PR.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 15
+    commit-message:
+      prefix: "deps"
+      include: "scope"
+    groups:
+      rust-dependencies:
+        patterns:
+          - "*"
+
+  # Relay worker test dependencies, grouped into one daily PR.
+  - package-ecosystem: "bun"
+    directory: "/crates/flareway-relay"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "deps"
+      include: "scope"
+    groups:
+      relay-dependencies:
+        patterns:
+          - "*"

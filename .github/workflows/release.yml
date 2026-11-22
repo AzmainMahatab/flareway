@@ -1,0 +1,367 @@
+name: Release
+
+on:
+  # The version released is the one Cargo.toml declares: bump it in a commit first.
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: "Create release as draft"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark release as pre-release"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────────
+  # STAGE 1: Version From Cargo.toml, Tag & Changelog
+  # ─────────────────────────────────────────────────────────────────────────────
+  version:
+    name: Determine Version & Generate Changelog
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version_output.outputs.tag }}
+      changelog: ${{ steps.version_output.outputs.changelog }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Why the manifest and not the commits: the binary reports the version Cargo.toml
+      # declares, so a tag computed from commits drifted from it (a release once shipped
+      # reporting its previous version). The tag is derived from the code; the code, the tag and the binary agree.
+      - name: Read the Declared Version
+        id: declared
+        run: echo "version=$(python3 .github/scripts/cargo-version.py Cargo.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Refuse a Released or Mismatched Version
+        env:
+          TAG: v${{ steps.declared.outputs.version }}
+          PUSHED_TAG: ${{ github.ref_name }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            if [ "$PUSHED_TAG" != "$TAG" ]; then
+              echo "::error::Pushed tag $PUSHED_TAG does not match the version Cargo.toml declares ($TAG)."
+              exit 1
+            fi
+          elif git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
+            echo "::error::$TAG is already released; bump the version in Cargo.toml first."
+            exit 1
+          fi
+
+      # The exact version is passed in (`custom_tag`), so the action only tags and writes the
+      # changelog from the conventional commits since the previous tag. A draft only calculates
+      # it (`dry_run`): the tag is created when the draft is published.
+      - name: Tag & Changelog
+        id: resolve_tag
+        uses: mathieudutour/github-tag-action@v7
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          custom_tag: ${{ steps.declared.outputs.version }}
+          release_branches: main
+          create_annotated_tag: true
+          dry_run: ${{ github.event.inputs.draft }}
+
+      # The changelog is built from commit messages, so it reaches the shell through the
+      # environment, never by template substitution into the script.
+      - name: Export Consolidated Version Output
+        id: version_output
+        env:
+          TAG: v${{ steps.declared.outputs.version }}
+          NEW_TAG: ${{ steps.resolve_tag.outputs.new_tag }}
+          CHANGELOG: ${{ steps.resolve_tag.outputs.changelog }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "changelog=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$NEW_TAG" != "$TAG" ]; then
+            echo "::error::The tag action produced '$NEW_TAG', not the declared $TAG."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          delimiter="CHANGELOG_$(openssl rand -hex 16)"
+          {
+            echo "changelog<<$delimiter"
+            echo "$CHANGELOG"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # STAGE 2: Multi-Architecture Build Matrix
+  # ─────────────────────────────────────────────────────────────────────────────
+  build:
+    name: Build (${{ matrix.target }})
+    needs: version
+    runs-on: ${{ matrix.os }}
+    # Why: release LTO and AWS-LC compilation take longer than the ordinary workspace gate.
+    timeout-minutes: 45
+    # The attestation is signed with this job's OIDC identity and stored with the repository.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            binary: flareway
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            binary: flareway
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: flareway.exe
+            archive: zip
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            binary: flareway.exe
+            archive: zip
+          - os: macos-15
+            target: aarch64-apple-darwin
+            binary: flareway
+            archive: tar.gz
+    env:
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install rustup (if the image lacks it)
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $installer = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest -Uri 'https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe' -OutFile $installer
+            & $installer -y --default-toolchain none --profile minimal
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed with exit code $LASTEXITCODE" }
+            Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:USERPROFILE '.cargo\bin')
+          }
+
+      - name: Install the native musl compiler
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools
+
+      # The target must be added to the toolchain rust-toolchain.toml pins, which is the one
+      # cargo runs; adding it to a separately installed toolchain leaves the pinned one
+      # without the cross-compilation standard library.
+      - name: Install Pinned Rust Toolchain
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+
+      - name: Restore Build Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Compile Release Binary
+        run: cargo build --locked --release -p flareway --target ${{ matrix.target }}
+
+      - name: Package Release Archive
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          RELEASE_TARGET: ${{ matrix.target }}
+          RELEASE_BINARY: ${{ matrix.binary }}
+          RELEASE_ARCHIVE: ${{ matrix.archive }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_TAG)) {
+            throw 'The version job produced no tag'
+          }
+          $package = "flareway-$env:RELEASE_TAG-$env:RELEASE_TARGET"
+          $staging = 'scratch/release/staging'
+          $stage = Join-Path $staging $package
+          $artifacts = 'scratch/release/artifacts'
+          if (Test-Path $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+          if (Test-Path $artifacts) { Remove-Item -LiteralPath $artifacts -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage,$artifacts | Out-Null
+
+          $binaryPath = Join-Path "target/$env:RELEASE_TARGET/release" $env:RELEASE_BINARY
+          Copy-Item -LiteralPath $binaryPath -Destination $stage
+          Copy-Item -LiteralPath LICENSE,README.md,FEATURES.md,SPEC.md,ARCHITECTURE.md,SECURITY.md,CHANGELOG.md -Destination $stage
+          Copy-Item -LiteralPath docs -Destination $stage -Recurse
+
+          $notices = Join-Path $stage 'proto'
+          New-Item -ItemType Directory -Path $notices | Out-Null
+          Copy-Item -LiteralPath proto/NOTICE -Destination $notices
+
+          $completions = Join-Path $stage 'completions'
+          New-Item -ItemType Directory -Path $completions | Out-Null
+          $scripts = [ordered]@{ bash = 'flareway.bash'; zsh = '_flareway'; fish = 'flareway.fish'; powershell = '_flareway.ps1'; elvish = 'flareway.elv' }
+          foreach ($shell in $scripts.Keys) {
+            & $binaryPath completions $shell > (Join-Path $completions $scripts[$shell])
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $binaryPath man > (Join-Path $stage 'flareway.1')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $archiveName = "$package.$env:RELEASE_ARCHIVE"
+          $archivePath = Join-Path $artifacts $archiveName
+          switch ($env:RELEASE_ARCHIVE) {
+            'zip' { Compress-Archive -LiteralPath $stage -DestinationPath $archivePath -Force }
+            'tar.gz' {
+              tar -czf $archivePath -C $staging $package
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            default { throw "Unsupported archive format: $env:RELEASE_ARCHIVE" }
+          }
+
+          $digest = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$PWD/$archivePath.sha256", "$digest  $archiveName`n", [Text.UTF8Encoding]::new($false))
+
+      # Records, signed through Sigstore, that this exact archive was built by this workflow from
+      # this commit; anyone can check a download with `gh attestation verify`.
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: scratch/release/artifacts/flareway-*-${{ matrix.target }}.${{ matrix.archive }}
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: flareway-artifact-${{ matrix.target }}
+          path: scratch/release/artifacts/*
+          if-no-files-found: error
+          # Why: archives are already compressed.
+          compression-level: 0
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # STAGE 3: Smoke-test each archive on a runner of its own architecture
+  # ─────────────────────────────────────────────────────────────────────────────
+  smoke:
+    name: Smoke Test (${{ matrix.target }})
+    needs: [version, build]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: zip
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+    steps:
+      - name: Checkout Smoke Script
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Download Build Artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: flareway-artifact-${{ matrix.target }}
+          path: artifact
+
+      - name: Run the Released Binary
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem -LiteralPath artifact -Filter "flareway-*-${{ matrix.target }}.${{ matrix.archive }}" | Select-Object -First 1
+          if (-not $archive) { throw "Missing release archive for ${{ matrix.target }}" }
+          ./.github/scripts/smoke-release.ps1 -Archive $archive.FullName -Arch ${{ matrix.target }} -Tag ${{ needs.version.outputs.tag }}
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # STAGE 4: Publish GitHub Release & Checksums
+  # ─────────────────────────────────────────────────────────────────────────────
+  publish:
+    name: Publish GitHub Release
+    needs: [version, build, smoke]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - name: Download Build Artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      # The last gate before anything is public: every archive must carry this repository's
+      # build-provenance attestation, signed by this workflow.
+      - name: Verify Build Provenance
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $archives = Get-ChildItem -LiteralPath release_assets -File | Where-Object { $_.Name -like 'flareway-*.zip' -or $_.Name -like 'flareway-*.tar.gz' }
+          if (-not $archives) { throw 'No release archives found to verify' }
+          foreach ($archive in $archives) {
+            gh attestation verify $archive.FullName --repo "${{ github.repository }}" --signer-workflow "${{ github.repository }}/.github/workflows/release.yml"
+            if ($LASTEXITCODE -ne 0) { throw "No valid build provenance for $($archive.Name)" }
+          }
+
+      - name: Consolidate SHA256 Checksums
+        shell: pwsh
+        run: |
+          # Why LF and not Out-File: `sha256sum -c` reads a CR as part of the file name, so a CRLF
+          #      list fails on Linux, macOS and Git Bash.
+          $lines = Get-ChildItem -LiteralPath release_assets -Filter '*.sha256' | Sort-Object Name | Get-Content
+          if (-not $lines) { throw 'No per-target .sha256 files found' }
+          [IO.File]::WriteAllText("$PWD/release_assets/SHA256SUMS.txt", ($lines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+          if ((Get-Content -Raw release_assets/SHA256SUMS.txt).Contains("`r")) {
+            throw 'SHA256SUMS.txt must use LF line endings'
+          }
+          Remove-Item release_assets/*.sha256 -Force
+
+      - name: Verify Checksums as Consumers Do
+        shell: bash
+        run: |
+          (cd release_assets && sha256sum -c SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: "flareway ${{ needs.version.outputs.tag }}"
+          body: ${{ needs.version.outputs.changelog }}
+          generate_release_notes: true
+          draft: ${{ github.event.inputs.draft == 'true' }}
+          prerelease: ${{ github.event.inputs.prerelease == 'true' }}
+          files: |
+            release_assets/flareway-*.zip
+            release_assets/flareway-*.tar.gz
+            release_assets/SHA256SUMS.txt
+          token: ${{ secrets.GITHUB_TOKEN }}

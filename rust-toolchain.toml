@@ -1,4 +1,6 @@
 [toolchain]
-channel = "1.98.1"
+# An exact release, so every machine and CI runner builds with the same compiler; refreshed on
+# purpose, never drifting.
+channel = "1.100.0"
 profile = "minimal"
-components = ["rustfmt", "clippy"]
+components = ["clippy", "rustfmt"]

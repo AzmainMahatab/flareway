@@ -5,6 +5,8 @@ members = ["crates/flareway", "crates/flareway-auth", "crates/flareway-edge", "c
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MPL-2.0"
+publish = false
 repository = "https://github.com/AzmainMahatab/flareway"
 
 [workspace.lints.rust]

@@ -3,6 +3,8 @@ name = "flareway-proto"
 description = "Cap'n Proto bindings for the Cloudflare Tunnel edge protocol, generated from vendored schemas"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+publish.workspace = true
 repository.workspace = true
 
 [dependencies]

@@ -1,12 +1,13 @@
 name: CI
 
 on:
-  # Why: pull requests already run the matrix for their branches; pushes run it once more only on main.
   push:
-    branches: [main]
+    branches:
+      - "**"
   pull_request:
+    branches:
+      - main
   workflow_dispatch:
-  workflow_call:
 
 permissions:
   contents: read
@@ -18,66 +19,143 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# Why the job-level `if`: GitHub cannot filter a push trigger by who pushed, so every branch
+#      push starts the workflow and the jobs run only for the repository owner's pushes. Pull
+#      requests into main always run, whoever opened them.
 jobs:
+  format:
+    name: Formatting
+    if: github.event_name == 'pull_request' || github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain
+        run: rustup toolchain install
+
+      - name: Verify Formatting
+        run: cargo fmt --all -- --check
+
+  supply-chain:
+    name: Advisories, Licences & Sources
+    if: github.event_name == 'pull_request' || github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # cargo-deny reads the dependency graph through `cargo metadata` on the pinned toolchain.
+      - name: Install Pinned Rust Toolchain
+        run: rustup toolchain install
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Check Dependencies (deny.toml)
+        run: cargo deny --locked check
+
   rust:
-    name: Rust (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Lint & Test Suite (${{ matrix.os }})
+    if: github.event_name == 'pull_request' || github.actor == github.repository_owner
     # Why: allow a cold AWS-LC/Rust build while bounding a stalled gate.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        os: [ubuntu-24.04, windows-latest, windows-11-arm, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout Repository
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install the pinned Rust toolchain
-        run: rustup show
+
+      - name: Install rustup (if the image lacks it)
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $installer = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest -Uri 'https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe' -OutFile $installer
+            & $installer -y --default-toolchain none --profile minimal
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed with exit code $LASTEXITCODE" }
+            Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:USERPROFILE '.cargo\bin')
+          }
+
+      # No MSVC environment action: `cc` finds the C/C++ compiler for each target through
+      # vswhere, and rustc finds the linker the same way.
+      - name: Install Pinned Rust Toolchain
+        run: rustup toolchain install
+
+      - name: Restore Build Cache
+        uses: Swatinem/rust-cache@v2
+
       - name: Check the OpenSSH dependency
         run: ssh -V
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Check Clippy
+
+      - name: Static Analysis & Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Run workspace tests
+
+      - name: Run Workspace Tests
         run: cargo test --locked --workspace
 
   worker:
     name: Worker runtime
+    if: github.event_name == 'pull_request' || github.actor == github.repository_owner
     runs-on: ubuntu-24.04
-    # Why: these five runtime tests are small; include time to download Bun and workerd.
+    # Why: these runtime tests are small; include time to download Bun and workerd.
     timeout-minutes: 10
     defaults:
       run:
         working-directory: crates/flareway-relay
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout Repository
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
+
       - name: Install locked runtime dependencies
         run: bun install --frozen-lockfile
+
       - name: Run Worker tests
         run: bun test
 
   tooling:
     name: Python and workflow lint
+    if: github.event_name == 'pull_request' || github.actor == github.repository_owner
     runs-on: ubuntu-24.04
     # Why: bound tool installation and linting without running network fixtures.
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout Repository
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10
         with:
           version: 0.11.29
+
       - name: Check Python lint
-        run: uvx ruff check tools
+        run: uvx ruff check tools .github/scripts
+
       - name: Check Python formatting
-        run: uvx ruff format --check tools
+        run: uvx ruff format --check tools .github/scripts
+
       - name: Check workflow syntax
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12

@@ -236,17 +236,18 @@ fn validate_claims(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
     use jsonwebtoken::{EncodingKey, encode};
-    use p256::SecretKey;
-    use p256::pkcs8::EncodePrivateKey;
     use serde_json::{Value, json};
+    use std::sync::OnceLock;
 
-    fn signing_key() -> SecretKey {
-        SecretKey::from_slice(&[7; 32]).expect("test private key")
+    fn signing_key() -> &'static EcdsaKeyPair {
+        static KEY: OnceLock<EcdsaKeyPair> = OnceLock::new();
+        KEY.get_or_init(|| EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).expect("test P-256 key pair"))
     }
 
     fn jwk() -> Value {
-        let point = signing_key().public_key().to_sec1_bytes();
+        let point = signing_key().public_key().as_ref();
         json!({"kty":"EC", "crv":"P-256", "alg":"ES256", "use":"sig", "kid":"test-key",
             "x":URL_SAFE_NO_PAD.encode(&point[1..33]), "y":URL_SAFE_NO_PAD.encode(&point[33..65])})
     }
@@ -258,8 +259,8 @@ mod tests {
     }
 
     fn token(claims: &Value, header: &Header) -> String {
-        let der = signing_key().to_pkcs8_der().expect("DER");
-        encode(header, claims, &EncodingKey::from_ec_der(der.as_bytes())).expect("sign")
+        let der = signing_key().to_pkcs8v1().expect("DER");
+        encode(header, claims, &EncodingKey::from_ec_der(der.as_ref())).expect("sign")
     }
 
     fn verify(claims: &Value, header: &Header, state: &Secret, now: u64) -> Result<Identity, AuthError> {
@@ -279,7 +280,8 @@ mod tests {
         let state = Secret::random().expect("state");
         assert_eq!(verify(&claims(&state), &header(), &state, 1_000).expect("verified").expires_at, 20_000);
         let mut key = jwk();
-        let different = SecretKey::from_slice(&[8; 32]).expect("key").public_key().to_sec1_bytes();
+        let different_pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).expect("key");
+        let different = different_pair.public_key().as_ref();
         key["x"] = URL_SAFE_NO_PAD.encode(&different[1..33]).into();
         key["y"] = URL_SAFE_NO_PAD.encode(&different[33..65]).into();
         let keys = parse_keys(&serde_json::to_vec(&json!({"keys":[key]})).expect("JSON")).expect("keys");

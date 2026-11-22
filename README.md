@@ -172,7 +172,7 @@ cargo build --locked --release
 ```
 
 The Cap'n Proto bindings are generated from the vendored schemas in `proto/` and committed to the repo, so
-ordinary builds need no extra tools. `scripts/gen-proto.sh` regenerates them. `rust-toolchain.toml` pins Rust 1.98.1
+ordinary builds need no extra tools. `scripts/gen-proto.sh` regenerates them. `rust-toolchain.toml` pins Rust 1.100.0
 with rustfmt and Clippy for local builds and automation.
 
 ## Verification
@@ -186,14 +186,19 @@ real-network and account-level tests, and [CONTRIBUTING.md](CONTRIBUTING.md) for
 
 ## Automation
 
-The workflows in `.github/workflows/` define Rust CI on Linux, Windows and macOS, Worker runtime and tooling gates,
-weekly cloudflared source drift checks, weekly account-free live edge tests, and release archives with SHA-256 checksums.
-Release builds cover Linux musl x64/ARM64, Windows x64 and macOS ARM64; tags must match the Cargo version.
-They upload workflow artifacts without publishing a GitHub Release. No Cloudflare token or inbox access is required.
-
-These new workflows have not been executed yet. See [docs/CI.md](docs/CI.md) for triggers, packaging and remaining checks.
+The workflows in `.github/workflows/` define Rust formatting, `cargo-deny` supply-chain checks, Clippy and tests on
+Linux x64, Windows x64, Windows ARM64 and macOS ARM64, Worker runtime tests, Ruff/actionlint tooling checks, daily
+grouped Dependabot updates, weekly cloudflared source drift checks and weekly account-free live edge tests.
+Release runs build Linux musl x64/ARM64, Windows x64/ARM64 and macOS ARM64 binaries, verify static musl linkage and
+first-use behavior on native architecture runners, sign Sigstore build-provenance attestations and consolidate an LF
+`SHA256SUMS.txt`. See [docs/CI.md](docs/CI.md) for triggers, packaging and release prerequisites.
 
 ## Predecessor
 
 This project succeeds [pyflared](https://github.com/AzmainMahatab/pyflared). pyflared wrapped a bundled `cloudflared`
 binary; flareway replaces it with a native connector.
+
+## License
+
+Licensed under the [Mozilla Public License Version 2.0](LICENSE) (`MPL-2.0`). Third-party vendored schemas and root
+certificates retain their upstream notices in [proto/NOTICE](proto/NOTICE).
