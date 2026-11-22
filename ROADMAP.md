@@ -6,38 +6,39 @@ Each item is one line saying what done means; decisions, notes and verification 
 
 ## Release readiness
 
-- [ ] R1 Choose a project license — a `LICENSE` file exists, README states it, and release archives include it [details](docs/roadmap/R1.md#r1-choose-a-project-license)
 - [x] R2 Lint and dry-run the workflows locally — actionlint passes on all four workflow files and the local gates pass [details](docs/roadmap/R2.md#r2-lint-and-dry-run-the-workflows-locally)
 - [ ] R3 Execute hosted CI, drift, live-edge and release matrices — CI is green on Linux/Windows/macOS, release archives build (static musl, verified checksums) and drift fails on a deliberate source difference [details](docs/roadmap/R3.md#r3-execute-hosted-ci-drift-live-edge-and-release-matrices)
-- [~] R4 Install documentation — README has an Install section (release archive, `cargo install --git`) and upgrade/uninstall notes [details](docs/roadmap/R4.md#r4-install-documentation)
+- [ ] R26 Review cloudflared upstream drift and advance baseline — inspect the upstream `cloudflared` changes since `059f86a`, adapt code or tests if needed, and update `CLOUDFLARED_BASELINE` so the weekly drift job passes [details](docs/roadmap/R26.md#r26-review-cloudflared-upstream-drift-and-advance-baseline)
+- [ ] R1 Choose a project license — a `LICENSE` file exists, README states it, and release archives include it [details](docs/roadmap/R1.md#r1-choose-a-project-license)
 - [ ] R5 Publish v0.1.0 — remote configured, tag pushed, GitHub Release carries the archives and checksums produced by R3 [details](docs/roadmap/R5.md#r5-publish-v010)
+- [~] R4 Install documentation — README has an Install section (release archive, `cargo install --git`) and upgrade/uninstall notes [details](docs/roadmap/R4.md#r4-install-documentation)
+
+## Security and platform
+
+- [x] R13 Security document — `SECURITY.md` states the threat model (relay proof, quick-host bypass, token scope, OTP limits) and how to report issues [details](docs/roadmap/R13.md#r13-security-document)
+- [ ] R14 Git for Windows OpenSSH — `ssh add` produces Include paths that MSYS OpenSSH (Git Bash's `ssh`) also reads, or refuses with a clear message [details](docs/roadmap/R14.md#r14-git-for-windows-openssh)
+- [ ] R12 Native Windows ACLs — replace the `whoami.exe`/`icacls.exe` subprocesses (resolved through `PATH`, run on every state save) with the Win32 security API through a maintained crate, with an identical resulting ACL [details](docs/roadmap/R12.md#r12-native-windows-acls)
+
+## Features
+
+- [x] R16 Status command — `flareway status` lists saved tunnels per account and name, the deployed host and whether a connector holds the lock, without network access [details](docs/roadmap/R16.md#r16-status-command)
+- [x] R20 Shell completions and man page — generated from the clap definitions [details](docs/roadmap/R20.md#r20-shell-completions-and-man-page)
+- [x] R21 IPv6 edge option — `--edge-ip-version 4|6` selects the edge IP family (`auto` split out as R25) [details](docs/roadmap/R21.md#r21-ipv6-edge-option)
+- [ ] R25 Automatic edge IP family — `--edge-ip-version auto` uses both families with a defined order and fallback, so dual-stack and IPv6-only hosts need no flag [details](docs/roadmap/R25.md#r25-automatic-edge-ip-family)
+- [ ] R17 Generic TCP forwarding — `serve --tcp NAME=ADDR` routes `/.flareway/tcp/NAME`, and a client `flareway forward` binds a local port to it (databases, RDP, VNC) [details](docs/roadmap/R17.md#r17-generic-tcp-forwarding)
+- [ ] R18 Multiple HTTP routes — path-prefix routes to several local HTTP origins on one tunnel [details](docs/roadmap/R18.md#r18-multiple-http-routes)
+- [ ] R19 Configuration file — an optional profile file reproduces `serve` options for services and long command lines [details](docs/roadmap/R19.md#r19-configuration-file)
+- [ ] R22 Health reporting — a local status endpoint or status file exposes connection count, protocol and readiness for monitoring [details](docs/roadmap/R22.md#r22-health-reporting)
+- [ ] R15 Background service — `flareway service install|uninstall` for a systemd user unit, a launchd agent and Windows, with restart on failure [details](docs/roadmap/R15.md#r15-background-service)
 
 ## Reliability
 
 - [x] R6 Retry initial edge discovery — a transient DNS/network failure at startup retries with backoff instead of exiting [details](docs/roadmap/R6.md#r6-retry-initial-edge-discovery)
 - [x] R7 Retry transient provisioning and API failures — quick-tunnel provisioning and Cloudflare API 5xx/transport errors retry with bounded backoff; 4xx refusals stay fatal [details](docs/roadmap/R7.md#r7-retry-transient-provisioning-and-api-failures)
-- [ ] R8 Resolve the relay 502 colo anomaly — reproduce with `x-flareway-offline-reason`, then fix or document the cause [details](docs/roadmap/R8.md#r8-resolve-the-relay-502-colo-anomaly)
 - [x] R9 Reconnect jitter — match `github.com/cloudflare/backoff`'s jitter distribution in `tunnel::retry_delay` so HA connections and connectors do not reconnect in lockstep [details](docs/roadmap/R9.md#r9-reconnect-jitter)
-- [ ] R10 Linux and macOS runtime verification — live `serve`/`quick`/`proxy`, SSH aliases and QUIC run on both platforms [details](docs/roadmap/R10.md#r10-linux-and-macos-runtime-verification)
 - [ ] R11 Measure QUIC against HTTP/2 — throughput/CPU numbers and a UDP packet-drop fallback test recorded in ADR 010 [details](docs/roadmap/R11.md#r11-measure-quic-against-http2)
-
-## Security and platform
-
-- [ ] R12 Native Windows ACLs — replace the `whoami.exe`/`icacls.exe` subprocesses (resolved through `PATH`, run on every state save) with the Win32 security API through a maintained crate, with an identical resulting ACL [details](docs/roadmap/R12.md#r12-native-windows-acls)
-- [x] R13 Security document — `SECURITY.md` states the threat model (relay proof, quick-host bypass, token scope, OTP limits) and how to report issues [details](docs/roadmap/R13.md#r13-security-document)
-- [ ] R14 Git for Windows OpenSSH — `ssh add` produces Include paths that MSYS OpenSSH (Git Bash's `ssh`) also reads, or refuses with a clear message [details](docs/roadmap/R14.md#r14-git-for-windows-openssh)
-
-## Features
-
-- [ ] R15 Background service — `flareway service install|uninstall` for a systemd user unit, a launchd agent and Windows, with restart on failure.
-- [x] R16 Status command — `flareway status` lists saved tunnels per account and name, the deployed host and whether a connector holds the lock, without network access [details](docs/roadmap/R16.md#r16-status-command)
-- [ ] R17 Generic TCP forwarding — `serve --tcp NAME=ADDR` routes `/.flareway/tcp/NAME`, and a client `flareway forward` binds a local port to it (databases, RDP, VNC).
-- [ ] R18 Multiple HTTP routes — path-prefix routes to several local HTTP origins on one tunnel.
-- [ ] R19 Configuration file — an optional profile file reproduces `serve` options for services and long command lines.
-- [x] R20 Shell completions and man page — generated from the clap definitions [details](docs/roadmap/R20.md#r20-shell-completions-and-man-page)
-- [x] R21 IPv6 edge option — `--edge-ip-version 4|6` selects the edge IP family (`auto` split out as R25) [details](docs/roadmap/R21.md#r21-ipv6-edge-option)
-- [ ] R25 Automatic edge IP family — `--edge-ip-version auto` uses both families with a defined order and fallback, so dual-stack and IPv6-only hosts need no flag [details](docs/roadmap/R25.md#r25-automatic-edge-ip-family)
-- [ ] R22 Health reporting — a local status endpoint or status file exposes connection count, protocol and readiness for monitoring.
+- [ ] R10 Linux and macOS runtime verification — live `serve`/`quick`/`proxy`, SSH aliases and QUIC run on both platforms [details](docs/roadmap/R10.md#r10-linux-and-macos-runtime-verification)
+- [?] R8 Resolve the relay 502 colo anomaly — reproduce with `x-flareway-offline-reason`, then fix or document the cause [details](docs/roadmap/R8.md#r8-resolve-the-relay-502-colo-anomaly)
 
 ## Documentation
 
