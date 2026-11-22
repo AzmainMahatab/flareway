@@ -7,7 +7,7 @@ Each item is one line saying what done means; decisions, notes and verification 
 ## Release readiness
 
 - [x] R2 Lint and dry-run the workflows locally — actionlint passes on all four workflow files and the local gates pass [details](docs/roadmap/R2.md#r2-lint-and-dry-run-the-workflows-locally)
-- [ ] R3 Execute hosted CI, drift, live-edge and release matrices — CI is green on Linux/Windows/macOS, release archives build (static musl, verified checksums) and drift fails on a deliberate source difference [details](docs/roadmap/R3.md#r3-execute-hosted-ci-drift-live-edge-and-release-matrices)
+- [~] R3 Execute hosted CI, drift, live-edge and release matrices — CI is green on Linux/Windows/macOS, release archives build (static musl, verified checksums) and drift fails on a deliberate source difference [details](docs/roadmap/R3.md#r3-execute-hosted-ci-drift-live-edge-and-release-matrices)
 - [ ] R26 Review cloudflared upstream drift and advance baseline — inspect the upstream `cloudflared` changes since `059f86a`, adapt code or tests if needed, and update `CLOUDFLARED_BASELINE` so the weekly drift job passes [details](docs/roadmap/R26.md#r26-review-cloudflared-upstream-drift-and-advance-baseline)
 - [ ] R1 Choose a project license — a `LICENSE` file exists, README states it, and release archives include it [details](docs/roadmap/R1.md#r1-choose-a-project-license)
 - [ ] R5 Publish v0.1.0 — remote configured, tag pushed, GitHub Release carries the archives and checksums produced by R3 [details](docs/roadmap/R5.md#r5-publish-v010)

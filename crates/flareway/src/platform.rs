@@ -79,6 +79,10 @@ pub struct PrivateFiles {
 }
 
 impl PrivateFiles {
+    #[cfg_attr(
+        not(windows),
+        expect(clippy::unnecessary_wraps, reason = "Windows resolves the current user SID fallibly")
+    )]
     pub fn resolve() -> anyhow::Result<Self> {
         #[cfg(windows)]
         {
@@ -100,6 +104,7 @@ impl PrivateFiles {
         }
     }
 
+    #[cfg_attr(not(windows), expect(clippy::unused_self, reason = "Windows reads the cached owner SID from self"))]
     pub fn protect(&self, path: &std::path::Path) -> anyhow::Result<()> {
         #[cfg(windows)]
         {
