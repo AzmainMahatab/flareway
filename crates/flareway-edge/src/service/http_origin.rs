@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use flareway_auth::{AuthError, RELAY_HOST_HEADER, RELAY_SECRET_HEADER, TCP_SECRET_HEADER, cookies};
+use flareway_auth::{AuthError, STRIPPED_ORIGIN_HEADERS, cookies};
 use http::uri::{Authority, PathAndQuery};
 use http::{HeaderValue, Request, Response, StatusCode, Uri, header, request};
 use http_body_util::{BodyExt, Either, Empty};
@@ -120,9 +120,9 @@ impl HttpOrigin {
         let headers = request.headers_mut();
         headers.clone_from(&parts.headers);
         headers.remove(INTERNAL_UPGRADE);
-        // Why: cookies and previous relay bindings can outlive a switch back to public mode.
-        for name in [RELAY_SECRET_HEADER, RELAY_HOST_HEADER, TCP_SECRET_HEADER] {
-            headers.remove(name);
+        // Why: cookies and previous relay bindings or carrier identity claims can outlive a switch back to public mode.
+        for name in STRIPPED_ORIGIN_HEADERS {
+            headers.remove(*name);
         }
         cookies::strip_authentication(headers)?;
         // Why: like cloudflared, the origin sees the public hostname the eyeball asked for, not our dial address.
@@ -184,12 +184,23 @@ mod tests {
 
     #[test]
     fn http_and_websocket_origins_receive_no_authentication_data_in_public_mode() {
+        use flareway_auth::{
+            CARRIER_POP_HEADER, CARRIER_TOKEN_HEADER, CLIENT_AUTH_HEADER, CLIENT_IAT_HEADER, CLIENT_JTI_HEADER,
+            CLIENT_KID_HEADER, CLIENT_SUB_HEADER, RELAY_HOST_HEADER, RELAY_SECRET_HEADER, TCP_SECRET_HEADER,
+        };
         let origin = HttpOrigin::new("127.0.0.1:8080".parse().expect("authority"));
         let (parts, ()) = Request::builder()
             .uri("https://relay.example/project?q=1")
             .header(RELAY_SECRET_HEADER, "old-relay-proof")
             .header(RELAY_HOST_HEADER, "relay.example")
             .header(TCP_SECRET_HEADER, "client-key")
+            .header(CARRIER_TOKEN_HEADER, "a.b.c")
+            .header(CARRIER_POP_HEADER, "v1.kid.1.nonce.sig")
+            .header(CLIENT_SUB_HEADER, "alice")
+            .header(CLIENT_AUTH_HEADER, "token")
+            .header(CLIENT_JTI_HEADER, "jti-123456")
+            .header(CLIENT_KID_HEADER, "kid-123456")
+            .header(CLIENT_IAT_HEADER, "1000")
             .header(
                 header::COOKIE,
                 "theme=dark; __Host-flareway-session=old-session; __Secure-flareway-pending-old=old-binding",
@@ -199,8 +210,8 @@ mod tests {
             .into_parts();
         for exchange in [Exchange::Http, Exchange::WebSocket] {
             let request = origin.origin_request(&parts, Either::Right(Empty::new()), exchange).expect("origin request");
-            for name in [RELAY_SECRET_HEADER, RELAY_HOST_HEADER, TCP_SECRET_HEADER] {
-                assert!(!request.headers().contains_key(name), "{name}");
+            for name in STRIPPED_ORIGIN_HEADERS {
+                assert!(!request.headers().contains_key(*name), "{name}");
             }
             assert_eq!(request.headers()[header::COOKIE], "theme=dark");
         }

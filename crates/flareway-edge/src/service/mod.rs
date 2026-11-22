@@ -2,6 +2,7 @@
 
 mod guarded_ingress;
 mod http_origin;
+mod sessions;
 mod tcp_origin;
 
 use std::time::Duration;
@@ -9,8 +10,9 @@ use std::time::Duration;
 use http::{Request, StatusCode};
 use tracing::debug;
 
-pub use guarded_ingress::{EmailOtp, GuardedIngress};
+pub use guarded_ingress::{CarrierGuardConfig, EmailOtp, GuardedIngress};
 pub use http_origin::HttpOrigin;
+pub use sessions::{AUDIT_TARGET, SessionRegistry};
 pub use tcp_origin::TcpOrigin;
 
 pub const SSH_PATH: &str = "/.flareway/ssh";
@@ -45,7 +47,7 @@ pub enum Service {
     TcpOverWebSocket(TcpOrigin),
     /// Answer every request with a fixed status.
     Status(StatusCode),
-    /// Enforce relay provenance and optional email authentication before dispatching to inner ingress.
+    /// Enforce relay provenance and optional email or carrier authentication before dispatching to inner ingress.
     Guarded(GuardedIngress),
 }
 

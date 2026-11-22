@@ -47,14 +47,18 @@
   and exact-domain wildcards are supported. Login tickets are browser-bound and single-use; sessions are capped
   at four hours and the Access identity expiry. Broker signature, issuer, audience, hostname, state and email
   policy are checked before login. Authentication headers and cookies are removed before forwarding to HTTP.
-- **TCP and SSH shared secrets:** `--tcp-secret-file` (`TCP_SECRET`) gates both `/.flareway/ssh` and `/.flareway/tcp/*`
-  at the relay before requests reach the tunnel, with optional `--ssh-secret-file` (`SSH_SECRET`) override on `serve` for
-  SSH; `proxy`, `ssh add` and `forward` send `--tcp-secret-file` via `x-flareway-tcp-secret`. SSH keys still
-  authenticate normally, and SSH profiles store only a file path.
+- **TCP and SSH shared secrets and scoped access policies:** `--tcp-secret-file` (`TCP_SECRET`) gates both
+  `/.flareway/ssh` and `/.flareway/tcp/*` at the relay before requests reach the tunnel, with optional
+  `--ssh-secret-file` (`SSH_SECRET`) override on `serve` for SSH. `--access-policy PATH` adds stateless Ed25519
+  capability tokens (`flareway token mint`), client proof-of-possession keys (`flareway keygen`, `flareway policy key add`),
+  per-subject/token revocation with live reload and active stream cancellation, and daily rotating JSONL audit logs
+  (`audit.log.<UTC-date>`). `proxy`, `ssh add` and `forward` accept `--tcp-secret-file`, `--token-file` or `--key-file`,
+  storing only canonical file paths in SSH profiles.
 - **Protected origins:** optional protection requires a relay proof before any origin service, blocking direct
   quick-host bypass. Readiness and the signed broker callback have explicit exceptions. Tunnel state files have
   private permissions on both Unix and Windows.
-- **Diagnostics:** independently filtered stderr and daily rotating file logs, with configurable location and retention.
+- **Diagnostics:** independently filtered stderr and daily rotating file logs (plus structured `audit.log.*` JSONL
+  streams on `serve` and `quick`), with configurable location and retention.
 - **Shell completions and manual page:** `flareway completions SHELL` and `flareway man`, generated from the CLI.
 - **Post-quantum TLS** to the edge (X25519MLKEM768 is preferred).
 - **Automation definitions:** CI, weekly upstream drift/live-edge checks, and release archives/checksums are supplied
@@ -64,6 +68,6 @@
 
 See [ROADMAP.md](ROADMAP.md) for the full list. Highlights:
 - Execute the workflows, verify platform release builds and publish a first release.
-- Scoped carrier capability tokens / public-key auth / revocation / audit logs, CLI Email OTP login for TCP and SSH,
-  and optional Noise end-to-end encryption for generic TCP streams.
+- CLI Email OTP login for TCP and SSH (`flareway forward` / `flareway proxy`), plus optional Noise end-to-end
+  encryption for generic TCP streams.
 - Multiple HTTP routes, a configuration file, health reporting and running as a background service.

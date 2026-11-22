@@ -17,9 +17,9 @@
 |---|---|
 | `flareway-proto` | Code generated from `proto/*.capnp` (the `cloudflared` tunnel RPC and Cap'n Proto `rpc.capnp`). Committed; regenerate with `scripts/gen-proto.sh`. |
 | `flareway-edge` | The connector library. It has no CLI, config files or global state, so it runs the same in a daemon, a test or another program. |
-| `flareway-auth` | Pure browser login transitions, typed email policy, secure cookies and secrets; an explicit broker key-resolution adapter and signature/claim validator. No edge transport, CLI, origin or filesystem dependency. |
-| `flareway-relay` | The Cloudflare v4 REST client, scoped to one account, and the relay Worker (`relay.js`, embedded with `include_str!`): subdomain lookup, upload with `TARGET`, optional encrypted secrets and the `flareway` tag, `workers.dev` enablement, delete. |
-| `flareway` | The binary: `serve`, `quick`, `proxy`, `forward`, `ssh` and `cleanup`. `expose` holds origins and routes. `serve_cmd` composes recovery, storage and deployment; `session` owns cancellation; `forward_cmd` manages concurrent local TCP listeners. `ssh_config` renders profiles and owns their file transaction; `account` loads credentials; `target` parses carrier endpoints. `ready` probes readiness; `state` stores tunnel checkpoints and locks; `platform` supplies paths, command grammar and permissions; `logging` configures console/file sinks. |
+| `flareway-auth` | Pure browser login transitions, typed email policy, secure cookies and secrets; Ed25519 capability tokens, PoP signing/verification and `AccessPolicy` (`#![forbid(unsafe_code)]`); an explicit broker key-resolution adapter and signature/claim validator. No edge transport, CLI, origin or filesystem dependency. |
+| `flareway-relay` | The Cloudflare v4 REST client, scoped to one account, and the relay Worker (`relay.js`, embedded with `include_str!`): subdomain lookup, upload with `TARGET`, optional encrypted secret/policy bindings and the `flareway` tag, `workers.dev` enablement, delete. |
+| `flareway` | The binary: `serve`, `quick`, `proxy`, `forward`, `ssh`, `keygen`, `token`, `policy`, `cleanup` and `status`. `expose` holds origins and routes. `serve_cmd` composes recovery, storage, deployment and live policy reload; `session` owns cancellation; `forward_cmd` manages concurrent local TCP listeners. `ssh_config` renders profiles and owns their file transaction; `account` loads credentials; `target` parses carrier endpoints. `ready` probes readiness; `state` stores tunnel checkpoints and locks; `platform` supplies paths, command grammar, atomic private writes and permissions; `logging` configures console, file and JSONL audit sinks. |
 
 ## `flareway-edge` modules
 
@@ -39,7 +39,7 @@
 | `h2io` | `AsyncRead`/`AsyncWrite` and `http_body` adapters over h2 streams, with flow control at the boundary | `http2RespWriter` |
 | `ingress` | Routes by path prefix on whole segments; the longest prefix wins; with a fallback service | `ingress/` |
 | `carrier` | TCP-over-WebSocket, shared by TCP/SSH origins, `flareway proxy` and `flareway forward`: independent inbound and outbound halves, reusable TLS client config, a flush after every message, close replies, pings every 54 s, and an explicit transport shutdown so the final frames aren't lost to an HTTP/2 reset | `carrier/`, `websocket/` |
-| `service` | Origin services: the HTTP reverse proxy (with WebSocket upgrade), TCP-over-WebSocket (SSH), and a fixed status | `proxy/`, `ingress/origin_service.go` |
+| `service` | Origin services: the HTTP reverse proxy (with WebSocket upgrade), cancellable audited TCP-over-WebSocket (`TcpOrigin` + `SessionRegistry`), fixed status, and `GuardedIngress` | `proxy/`, `ingress/origin_service.go` |
 | `tunnel` | The supervisor: N HA connections (default 4) with backoff, per-keeper address-cycle rediscovery, a typed `TunnelEvent` stream, and graceful drain on cancellation or fatal refusal | `supervisor/` |
 
 ## Key protocol facts (verified live)
@@ -107,11 +107,16 @@ See [ADR 007](docs/adr/007-credential-lifecycle.md) for the state and recovery b
 only the exact broker callback accepts direct requests without the relay proof. HTTP sign-in and finish are
 connector services; actual TCP routes bypass email login while retaining the Worker SSH gate.
 
-The Worker owns `RELAY_SECRET`, `TCP_SECRET` and `SSH_SECRET` as encrypted bindings. It overwrites provenance headers,
-checks `--tcp` (`TCP_SECRET`) and SSH (`SSH_SECRET || TCP_SECRET`) carrier secrets before an upstream fetch, and removes
-the client header. The guard validates its proof and relay host before dispatch. The HTTP origin adapter removes
-authentication headers and cookies in every mode, so stale browser cookies and bindings never reach HTTP or application
-WebSocket origins. Unconfigured `/.flareway/tcp/*` paths resolve to a connector `404`, never falling through to HTTP.
+The Worker owns `RELAY_SECRET`, `TCP_SECRET`, `SSH_SECRET` and `ACCESS_POLICY` as encrypted bindings. It overwrites
+provenance headers, verifies shared secrets (`TCP_SECRET` / `SSH_SECRET`) or Ed25519 tokens (`x-flareway-carrier-token`)
+and proof-of-possession signatures (`x-flareway-carrier-pop` with per-isolate nonce replay protection) before an
+upstream fetch, strips client credentials, and forwards verified `x-flareway-client-*` claims. The guard validates its
+proof, relay host and active `SessionRegistry` policy before dispatch. `serve` polls `--access-policy` every 1 s,
+updates `SessionRegistry` to cancel revoked active sessions at once, and redeploys `ACCESS_POLICY`. The HTTP origin
+adapter removes all `STRIPPED_ORIGIN_HEADERS` and owned cookies in every mode, so stale bindings never reach HTTP or
+application WebSocket origins. Unconfigured `/.flareway/tcp/*` paths resolve to a connector `404`, never falling
+through to HTTP. See [ADR 009](docs/adr/009-optional-authentication.md) and
+[ADR 012](docs/adr/012-carrier-access-policy.md).
 
 The browser receives a pending cookie on the fixed host. The broker posts an assertion to the quick hostname;
 signature and policy verification produce a short-lived ticket and a 200 landing page. Navigation to the

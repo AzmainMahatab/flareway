@@ -1,23 +1,23 @@
-use crate::target::CarrierTarget;
 use anyhow::Context;
 use clap::Args;
 use flareway_edge::carrier;
-use std::path::PathBuf;
+
+use crate::auth_options::CarrierAuthArgs;
+use crate::target::CarrierTarget;
 
 #[derive(Args)]
 pub struct ProxyArgs {
     /// Public hostname (SSH path implied) or full https:// carrier URL; in ~/.ssh/config use `%h`.
     target: CarrierTarget,
-    /// File containing the relay's shared TCP secret.
-    #[arg(long, value_name = "PATH")]
-    tcp_secret_file: Option<PathBuf>,
+    #[command(flatten)]
+    auth: CarrierAuthArgs,
 }
 
 /// Bridges stdin/stdout to the carrier WebSocket, for use as an SSH `ProxyCommand`.
 pub async fn run(args: ProxyArgs) -> anyhow::Result<()> {
     let url = args.target.0;
-    let secret = args.tcp_secret_file.as_deref().map(crate::auth_options::read_secret).transpose()?;
-    let socket = carrier::connect(&url, secret.as_ref()).await.with_context(|| format!("connecting to {url}"))?;
+    let auth = args.auth.load()?;
+    let socket = carrier::connect(&url, &auth).await.with_context(|| format!("connecting to {url}"))?;
     // Why: stdout carries the program's SSH data stream; diagnostics use the logger.
     carrier::pipe(socket, tokio::io::stdin(), tokio::io::stdout()).await.context("carrier session")
 }

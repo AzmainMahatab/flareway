@@ -2,23 +2,29 @@ use super::*;
 use crate::ingress::PathPrefix;
 use crate::service::{SSH_PATH, TCP_PATH_PREFIX, TcpOrigin};
 use flareway_auth::broker::Identity;
+use flareway_auth::carrier::{AccessPolicy, CarrierSigningKey};
+use flareway_auth::{CLIENT_AUTH_HEADER, CLIENT_IAT_HEADER, CLIENT_JTI_HEADER, CLIENT_KID_HEADER, CLIENT_SUB_HEADER};
 use tokio::task::JoinSet;
 
 fn guard(ssh: bool, email: bool) -> GuardedIngress {
+    guard_with_carrier(ssh, email, CarrierGuardConfig::default())
+}
+
+fn guard_with_carrier(ssh: bool, email: bool, carrier: CarrierGuardConfig) -> GuardedIngress {
     let mut inner = Ingress::default()
         .fallback(Service::Status(StatusCode::ACCEPTED))
         .route(PathPrefix::new(READY_PATH).expect("path"), Service::Status(StatusCode::NO_CONTENT))
         .route(PathPrefix::new(TCP_PATH_PREFIX).expect("path"), Service::Status(StatusCode::NOT_FOUND));
     if ssh {
+        let mut ssh_origin = TcpOrigin::new("127.0.0.1:0".into(), CarrierRoute::Ssh);
+        let mut pg_origin = TcpOrigin::new("127.0.0.1:0".into(), CarrierRoute::Tcp("pg".into()));
+        if let Some(sessions) = &carrier.sessions {
+            ssh_origin = ssh_origin.with_sessions(sessions.clone());
+            pg_origin = pg_origin.with_sessions(sessions.clone());
+        }
         inner = inner
-            .route(
-                PathPrefix::new(SSH_PATH).expect("path"),
-                Service::TcpOverWebSocket(TcpOrigin::new("127.0.0.1:0".into())),
-            )
-            .route(
-                PathPrefix::new("/.flareway/tcp/pg").expect("path"),
-                Service::TcpOverWebSocket(TcpOrigin::new("127.0.0.1:0".into())),
-            );
+            .route(PathPrefix::new(SSH_PATH).expect("path"), Service::TcpOverWebSocket(ssh_origin))
+            .route(PathPrefix::new("/.flareway/tcp/pg").expect("path"), Service::TcpOverWebSocket(pg_origin));
     }
     let email = email.then(|| {
         EmailOtp::new(vec!["dev@example.com".parse().expect("rule")], Arc::new(Broker::new().expect("broker")))
@@ -30,6 +36,7 @@ fn guard(ssh: bool, email: bool) -> GuardedIngress {
         "test.trycloudflare.com".into(),
         &"https://relay.example/".parse().expect("relay"),
         email,
+        carrier,
     )
     .expect("guard")
 }
@@ -174,4 +181,55 @@ async fn callback_requires_exact_post_form_host_and_pending_state() {
         *request.body_mut() = Bytes::from_static(body.as_bytes());
         assert_eq!(call(guard(false, true), request, Exchange::Http).await.status(), StatusCode::FORBIDDEN);
     }
+}
+
+#[tokio::test]
+async fn carrier_policy_enforces_identity_headers_and_hot_revocation() {
+    let issuer = CarrierSigningKey::generate().expect("issuer");
+    let mut policy = AccessPolicy::empty();
+    policy.add_issuer(issuer.public_key()).expect("issuer");
+    let registry = SessionRegistry::new(Some(policy.clone()), true);
+    let guard = guard_with_carrier(
+        true,
+        false,
+        CarrierGuardConfig { sessions: Some(registry.clone()), ssh_secret: true, tcp_secret: false },
+    );
+
+    // Direct spoofing without relay proof is always forbidden even with client identity headers.
+    let mut spoofed = request("/.flareway/tcp/pg", Method::GET, false);
+    spoofed.headers_mut().insert(CLIENT_SUB_HEADER, HeaderValue::from_static("shared-secret"));
+    spoofed.headers_mut().insert(CLIENT_AUTH_HEADER, HeaderValue::from_static("shared-secret"));
+    assert_eq!(call(guard.clone(), spoofed, Exchange::Http).await.status(), StatusCode::FORBIDDEN);
+
+    // Missing carrier identity or malformed identity headers fail closed when policy is active.
+    assert_eq!(
+        call(guard.clone(), request("/.flareway/tcp/pg", Method::GET, true), Exchange::Http).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut malformed = request("/.flareway/tcp/pg", Method::GET, true);
+    malformed.headers_mut().insert(CLIENT_AUTH_HEADER, HeaderValue::from_static("token"));
+    assert_eq!(call(guard.clone(), malformed, Exchange::Http).await.status(), StatusCode::FORBIDDEN);
+
+    // Shared-secret works on SSH (ssh_secret=true) and is refused on /tcp/pg (tcp_secret=false).
+    for (path, expected) in [(SSH_PATH, StatusCode::UPGRADE_REQUIRED), ("/.flareway/tcp/pg", StatusCode::FORBIDDEN)] {
+        let mut req = request(path, Method::GET, true);
+        req.headers_mut().insert(CLIENT_SUB_HEADER, HeaderValue::from_static("shared-secret"));
+        req.headers_mut().insert(CLIENT_AUTH_HEADER, HeaderValue::from_static("shared-secret"));
+        assert_eq!(call(guard.clone(), req, Exchange::Http).await.status(), expected);
+    }
+
+    // Valid token identity passes connector gate, then stops immediately once hot-revoked in registry.
+    let mut token_req = request("/.flareway/tcp/pg", Method::GET, true);
+    token_req.headers_mut().insert(CLIENT_SUB_HEADER, HeaderValue::from_static("alice"));
+    token_req.headers_mut().insert(CLIENT_AUTH_HEADER, HeaderValue::from_static("token"));
+    token_req.headers_mut().insert(CLIENT_JTI_HEADER, HeaderValue::from_static("jti-123456"));
+    token_req
+        .headers_mut()
+        .insert(CLIENT_KID_HEADER, HeaderValue::from_str(&issuer.public_key().key_id()).expect("kid"));
+    token_req.headers_mut().insert(CLIENT_IAT_HEADER, HeaderValue::from_static("1000"));
+    assert_eq!(call(guard.clone(), token_req.clone(), Exchange::Http).await.status(), StatusCode::UPGRADE_REQUIRED);
+
+    policy.revoke_sub("alice".parse().expect("sub")).expect("revoke");
+    assert_eq!(registry.update_policy(policy), 0);
+    assert_eq!(call(guard, token_req, Exchange::Http).await.status(), StatusCode::FORBIDDEN);
 }

@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -9,6 +8,7 @@ use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::auth_options::CarrierAuthArgs;
 use crate::origin::OriginAddr;
 use crate::session;
 use crate::target::ForwardTarget;
@@ -20,9 +20,8 @@ pub struct ForwardArgs {
     /// Local address to listen on, as a port (bound to 127.0.0.1) or host:port.
     #[arg(short = 'l', long, value_name = "ADDR")]
     listen: OriginAddr,
-    /// File containing the relay's shared TCP secret.
-    #[arg(long, value_name = "PATH")]
-    tcp_secret_file: Option<PathBuf>,
+    #[command(flatten)]
+    auth: CarrierAuthArgs,
 }
 
 /// Binds a local TCP listener and forwards each accepted connection over a flareway carrier WebSocket.
@@ -31,8 +30,7 @@ pub async fn run(args: ForwardArgs) -> anyhow::Result<()> {
 }
 
 async fn run_command(args: ForwardArgs, shutdown: CancellationToken) -> anyhow::Result<()> {
-    let secret = args.tcp_secret_file.as_deref().map(crate::auth_options::read_secret).transpose()?;
-    let client = CarrierClient::new(secret);
+    let client = CarrierClient::new(args.auth.load()?);
     let url = args.target.0;
     let listener = TcpListener::bind(args.listen.socket_address())
         .await
@@ -129,7 +127,25 @@ mod tests {
         .expect("valid forward args");
         assert_eq!(args.target.0.to_string(), "https://mybox.example.workers.dev/.flareway/tcp/pg");
         assert_eq!(args.listen.socket_address(), "127.0.0.1:5432");
-        assert_eq!(args.tcp_secret_file, Some(PathBuf::from("secret.txt")));
+        assert_eq!(args.auth.tcp_secret.as_deref(), Some(std::path::Path::new("secret.txt")));
+    }
+
+    #[test]
+    fn forward_rejects_conflicting_carrier_auth_flags() {
+        assert!(
+            Options::try_parse_from([
+                "flareway",
+                "forward",
+                "mybox.example.workers.dev/pg",
+                "-l",
+                "5432",
+                "--token-file",
+                "a.token",
+                "--key-file",
+                "b.key",
+            ])
+            .is_err()
+        );
     }
 
     #[tokio::test]

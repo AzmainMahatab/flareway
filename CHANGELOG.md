@@ -16,6 +16,7 @@ First release candidate (0.1.0).
 - `flareway proxy` and `flareway ssh add|remove`: SSH, SFTP and Git over the HTTPS carrier, with managed aliases.
 - `flareway serve` and `flareway quick`: `--tcp NAME=ADDR` to expose arbitrary local TCP origins over `/.flareway/tcp/NAME`, and `flareway forward TARGET --listen ADDR` (`-l`) to bind local ports to them.
 - Unified `--tcp-secret-file` (`TCP_SECRET`) across `serve`, `proxy`, `ssh add` and `forward` to gate `/.flareway/ssh` and `/.flareway/tcp/*`, with optional `--ssh-secret-file` (`SSH_SECRET`) override on `serve` for SSH.
+- Scoped Ed25519 carrier access control (`--access-policy`, `keygen`, `token mint`, `policy` subcommands) with capability tokens (`--token-file`), client proof-of-possession (`--key-file`), live revocation with active session cancellation, and daily rotating JSONL carrier audit logs (`audit.log.<UTC-date>`).
 - `--protocol auto|quic|http2` and `--edge-ip-version auto|4|6`.
 - `flareway completions SHELL`, `flareway man` and `flareway status`.
 - Retries for edge discovery at startup and for transient Cloudflare API and provisioning failures; reconnect

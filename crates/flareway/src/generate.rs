@@ -48,7 +48,13 @@ mod tests {
             bash.contains("--edge-ip-version")
                 && bash.contains("cleanup")
                 && bash.contains("forward")
-                && bash.contains("--tcp"),
+                && bash.contains("--tcp")
+                && bash.contains("keygen")
+                && bash.contains("token")
+                && bash.contains("policy")
+                && bash.contains("--access-policy")
+                && bash.contains("--token-file")
+                && bash.contains("--key-file"),
             "{bash}"
         );
         let page = printed(PrintCommand::Man);
@@ -56,7 +62,10 @@ mod tests {
             page.contains(".TH flareway")
                 && page.contains("serve")
                 && page.contains("proxy")
-                && page.contains("forward"),
+                && page.contains("forward")
+                && page.contains("keygen")
+                && page.contains("token")
+                && page.contains("policy"),
             "{page}"
         );
     }

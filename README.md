@@ -75,6 +75,30 @@ to gate `--tcp` routes. The SSH profile stores the file's absolute path, never i
 also blocks origin traffic sent directly to the random quick hostname; readiness and the signed broker callback remain
 reachable. Changing HTTP between public and OTP mode provisions a matching quick tunnel and keeps the same relay URL.
 
+For per-user scoped access, client public keys, instant revocation and local JSONL audit logs without extra Cloudflare
+services, use Ed25519 capability tokens or proof-of-possession keys with `--access-policy PATH`:
+
+```sh
+# 1. Create an issuer keypair (never uploaded to Cloudflare) and policy file
+flareway keygen --out ./issuer.key                        # prints ed25519:AAAA...
+flareway policy init ./access.json --issuer ed25519:AAAA...
+
+# 2. Optional: authorize a client's public key for SSH and Postgres only
+flareway keygen --out ~/.config/flareway/bob.key          # on client; prints ed25519:BBBB...
+flareway policy key add ./access.json --sub bob --pubkey ed25519:BBBB... --scope ssh --scope tcp:pg
+
+# 3. Serve with live policy reload + daily rotating JSONL audit logs (audit.log.YYYY-MM-DD)
+flareway serve --name mybox --ssh 22 --tcp pg=5432 --access-policy ./access.json
+
+# 4. Mint a scoped token (offline) or connect with a client key
+flareway token mint --key-file ./issuer.key --host mybox.<your-subdomain>.workers.dev --sub alice --scope tcp:pg --ttl 4h --out ./alice.token
+flareway forward mybox.<your-subdomain>.workers.dev/pg --listen 5432 --token-file ./alice.token
+flareway ssh add mybox mybox.<your-subdomain>.workers.dev --user user --key-file ~/.config/flareway/bob.key
+
+# 5. Revoke live (blocks new connections at connector + cancels active streams + redeploys Worker)
+flareway policy revoke ./access.json --sub alice
+```
+
 ## Temporary URL (no account)
 
 ```sh
@@ -157,9 +181,12 @@ Cleanup uses the same account/token options as `serve`. It requires the exact Wo
 refuses while a local connector holds the state lock, and lets Cloudflare refuse deletion when other Workers
 reference it. Repeated cleanup succeeds. SSH aliases are managed separately on the client machine.
 
+`flareway forward` also accepts `--token-file PATH` and `--key-file PATH`, and both carrier credentials work across `serve`, `proxy` and `ssh add`.
+
 Set the `FLAREWAY_LOG` environment variable to choose the log verbosity. It takes `tracing` directives, for example
 `flareway_edge=debug`. Logs also go to daily rotating files with an independent `FLAREWAY_FILE_LOG` filter
-(default `info`). `--log-dir` / `FLAREWAY_LOG_DIR` selects the directory, and `--log-retain` /
+(default `info`), and `serve`/`quick` additionally write structured JSONL carrier session records to
+`audit.log.<UTC-date>`. `--log-dir` / `FLAREWAY_LOG_DIR` selects the directory, and `--log-retain` /
 `FLAREWAY_LOG_RETAIN` sets the maximum files retained per command (default 7).
 
 State lives under `%LOCALAPPDATA%/flareway` on Windows, `~/Library/Application Support/flareway` on macOS,

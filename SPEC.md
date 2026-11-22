@@ -70,7 +70,7 @@ or `--tcp`. Each `--tcp` route names a 1–63 lowercase alphanumeric/inner-hyphe
 - **Responses without `x-flareway-connector`** get the 502 offline page, with `x-flareway-offline-reason`.
   Otherwise the marker is stripped, and a `Location` header on the tunnel host is rewritten to the fixed host.
 
-### HTTP authentication and carrier shared secrets
+### HTTP authentication, carrier secrets and scoped carrier access policies
 
 `serve --allow-email RULE` requires `--http`; repeat it for up to 100 rules. A rule is a normalized bare ASCII
 email address or `*@domain`; domain rules match that exact DNS domain, excluding subdomains. With no rules,
@@ -80,18 +80,38 @@ quick tunnel before registration. The fixed relay name remains unchanged.
 `--tcp-secret-file PATH` on `serve` requires `--ssh` or `--tcp` and deploys `TCP_SECRET` to gate both
 `/.flareway/ssh` and `/.flareway/tcp/*`. Optional `--ssh-secret-file PATH` on `serve` requires `--ssh` and deploys
 `SSH_SECRET`, overriding `/.flareway/ssh` while leaving `/.flareway/tcp/*` on `TCP_SECRET` (warning if used with
-`--tcp` and no `--tcp-secret-file`). On `proxy`, `forward` and `ssh add`, `--tcp-secret-file` supplies the client
-secret via header `x-flareway-tcp-secret`.
-The file contains 32–256 visible ASCII bytes plus an optional LF or CRLF. Secrets are absent from argv,
+`--tcp` and no `--tcp-secret-file`). On `proxy`, `forward` and `ssh add`, at most one of `--tcp-secret-file`,
+`--token-file` or `--key-file` may be supplied.
+Secret files contain 32–256 visible ASCII bytes plus an optional LF or CRLF. Secrets and keys are absent from argv,
 diagnostics and managed SSH metadata; profiles store a canonical absolute file path. The Worker keeps secrets
 in encrypted `secret_text` bindings and compares SHA-256 digests using the native constant-time comparison.
-Gates match `/.flareway/ssh` or `/.flareway/tcp` on whole path segments and refuse incorrect keys with `403`
-(`TCP secret required`).
+Gates match `/.flareway/ssh` or `/.flareway/tcp` on whole path segments and refuse incorrect keys with `403`.
 
-When either option is enabled, origin traffic requires a connector-generated relay proof and the relay host.
-The Worker overwrites those headers and strips the client TCP secret header before forwarding; the HTTP origin
-adapter removes authentication headers and cookies in every mode. Direct quick-host access receives `403`.
-Readiness remains public; the broker callback is separately authenticated by its assertion.
+`--access-policy PATH` on `serve` requires `--ssh` or `--tcp` and may coexist with shared secrets during migration.
+The policy JSON file stores version `1`, trusted Ed25519 issuer public keys (`ed25519:...`), authorized client public
+keys with route scopes (`ssh`, `tcp:<name>`, `tcp:*`, `*`), `revoked_subs`, `revoked_jtis`, and `sub_not_before`
+cutoffs, compactly serialized into the encrypted `ACCESS_POLICY` binding (max `5000` bytes). Private keys remain local
+in RFC 7468 PKCS#8 PEM files (`flareway keygen`).
+
+- **Capability tokens (`x-flareway-carrier-token`):** compact `EdDSA` JWS (`typ: flareway-cap+jwt`, `iss: flareway`,
+  `aud`: normalized `host[:port]`, `sub`, `jti`, `scopes`, `iat`, `exp` with TTL `1s..=365d` and `±30 s` skew) minted by
+  `flareway token mint` and distributed via `--token-file`.
+- **Proof-of-possession (`x-flareway-carrier-pop`):** clients using `--key-file` sign
+  `flareway-pop-v1\nGET\n{host}\n{path}\n{ts}\n{nonce}` per WebSocket upgrade (`v1.<kid>.<ts>.<nonce>.<sig>`) within
+  `±30 s`, tracked against a bounded per-isolate nonce replay cache (`2048` entries, `60 s` window) populated only after
+  signature verification. Both tokens and PoP reject non-canonical base64url encodings.
+- **Revocation and live reload:** `flareway policy init|issuer|key|revoke|unrevoke|show` edits `--access-policy`
+  atomically. A running `serve` polls the file every `1 s`, immediately updates its in-memory `SessionRegistry`
+  (blocking revoked requests in `GuardedIngress` before Worker deployment propagation finishes and cancelling open
+  matching `TcpOrigin` streams), and redeploys `ACCESS_POLICY` on the Worker (retaining the previous valid policy if a
+  file edit is malformed, and retrying failed uploads while enforcing connector revocation).
+
+When any protection option (`--allow-email`, `--tcp-secret-file`, `--ssh-secret-file`, or `--access-policy`) is
+enabled, origin traffic requires a connector-generated relay proof and the relay host. The Worker overwrites those
+headers, forwards verified `x-flareway-client-{sub,auth,jti,kid,iat}` headers to the connector, and strips client
+credentials before forwarding; the HTTP origin adapter removes all authentication headers and owned cookies in every
+mode. Direct quick-host access receives `403`. Readiness remains public; the broker callback is separately
+authenticated by its assertion.
 
 For an unauthenticated HTTP GET/HEAD, the connector creates a ten-minute state and independent random browser
 binding, then redirects to the Cloudflare broker. Other HTTP methods and application WebSockets receive `401`
@@ -139,7 +159,7 @@ them. Authentication responses use `no-store` and `no-referrer`.
 
 ### `flareway proxy`
 
-`flareway proxy TARGET [--tcp-secret-file PATH]` bridges stdin and stdout to a carrier WebSocket.
+`flareway proxy TARGET [--tcp-secret-file PATH | --token-file PATH | --key-file PATH]` bridges stdin and stdout to a carrier WebSocket.
 
 - **`TARGET`** is either a hostname, meaning `https://HOST/.flareway/ssh`, or an `https://` URL. A URL with no path,
   or with just `/`, gets the SSH path; a URL with any other path is used as given. Any other scheme is an error.
@@ -153,7 +173,7 @@ them. Authentication responses use `no-store` and `no-referrer`.
 
 ### `flareway forward`
 
-`flareway forward TARGET --listen ADDR [-l ADDR] [--tcp-secret-file PATH]` binds a local TCP listener and bridges each
+`flareway forward TARGET --listen ADDR [-l ADDR] [--tcp-secret-file PATH | --token-file PATH | --key-file PATH]` binds a local TCP listener and bridges each
 accepted TCP connection over its own carrier WebSocket.
 
 - **`TARGET`** is either `HOST/NAME` (expanding to `https://HOST/.flareway/tcp/NAME`, where `NAME` follows `--tcp` route
@@ -166,7 +186,7 @@ accepted TCP connection over its own carrier WebSocket.
 
 ### SSH profile commands
 
-`flareway ssh add ALIAS TARGET [--user USER] [--identity-file PATH] [--tcp-secret-file PATH] [--config PATH]
+`flareway ssh add ALIAS TARGET [--user USER] [--identity-file PATH] [--tcp-secret-file PATH | --token-file PATH | --key-file PATH] [--config PATH]
 [--program PATH]` upserts an alias; `flareway ssh remove ALIAS [--config PATH]` removes it. `TARGET` follows
 the proxy command's contract.
 Aliases start with a lowercase letter or digit and contain lowercase letters, digits, dots, hyphens or underscores.
@@ -214,8 +234,10 @@ non-blockingly and releases it at once.
 - **Console filter:** `--log` / `FLAREWAY_LOG`, default `info` for `serve`, `quick` and `forward`, `warn` for `proxy`.
 - **File filter:** `--file-log` / `FLAREWAY_FILE_LOG`, default `info`, independently applied.
 - **File directory:** `--log-dir` / `FLAREWAY_LOG_DIR`, default `<state-root>/logs`.
-- **Rotation:** daily files named `<command>.log.<UTC-date>`. `--log-retain` / `FLAREWAY_LOG_RETAIN` retains at most
-  that many matching files per command (default 7, minimum 1). There is no per-file byte limit.
+- **Rotation:** daily files named `<command>.log.<UTC-date>`. `serve` and `quick` also write daily JSONL files named
+  `audit.log.<UTC-date>` capturing structured `flareway::audit` events (`carrier_connect`, `carrier_disconnect`,
+  `carrier_denied`). `--log-retain` / `FLAREWAY_LOG_RETAIN` retains at most that many matching files per stream
+  (default 7, minimum 1). There is no per-file byte limit.
 - Invalid configuration or file IO errors fail explicitly. Announcements (`serve`/`quick`/`forward`) and `proxy`'s
   carrier bytes are stdout data output; runtime diagnostics use the logger and runtime failures exit non-zero.
 

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod broker;
+pub mod carrier;
 pub mod cookies;
 pub mod flow;
 pub mod recipient;
@@ -18,11 +19,35 @@ pub const PENDING_COOKIE_PREFIX: &str = "__Secure-flareway-pending-";
 pub const RELAY_SECRET_HEADER: &str = "x-flareway-relay-secret";
 pub const RELAY_HOST_HEADER: &str = "x-flareway-relay-host";
 pub const TCP_SECRET_HEADER: &str = "x-flareway-tcp-secret";
+pub const CARRIER_TOKEN_HEADER: &str = "x-flareway-carrier-token";
+pub const CARRIER_POP_HEADER: &str = "x-flareway-carrier-pop";
+pub const CLIENT_SUB_HEADER: &str = "x-flareway-client-sub";
+pub const CLIENT_AUTH_HEADER: &str = "x-flareway-client-auth";
+pub const CLIENT_JTI_HEADER: &str = "x-flareway-client-jti";
+pub const CLIENT_KID_HEADER: &str = "x-flareway-client-kid";
+pub const CLIENT_IAT_HEADER: &str = "x-flareway-client-iat";
+pub const CLIENT_IP_HEADER: &str = "x-flareway-client-ip";
+
+/// Relay and carrier authentication headers that must never reach proxied local origins.
+pub const STRIPPED_ORIGIN_HEADERS: &[&str] = &[
+    RELAY_SECRET_HEADER,
+    RELAY_HOST_HEADER,
+    TCP_SECRET_HEADER,
+    CARRIER_TOKEN_HEADER,
+    CARRIER_POP_HEADER,
+    CLIENT_SUB_HEADER,
+    CLIENT_AUTH_HEADER,
+    CLIENT_JTI_HEADER,
+    CLIENT_KID_HEADER,
+    CLIENT_IAT_HEADER,
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error("invalid authentication input: {0}")]
     Invalid(&'static str),
+    #[error("cryptographic operation failed: {0}")]
+    Crypto(&'static str),
     #[error("unknown or expired login attempt")]
     Pending,
     #[error("unknown, expired or already used login ticket")]

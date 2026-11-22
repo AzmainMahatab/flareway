@@ -4,9 +4,11 @@ mod cleanup_cmd;
 mod expose;
 mod forward_cmd;
 mod generate;
+mod keygen_cmd;
 mod logging;
 mod origin;
 mod platform;
+mod policy_cmd;
 mod proxy_cmd;
 mod quick_cmd;
 mod ready;
@@ -18,6 +20,7 @@ mod ssh_config;
 mod state;
 mod status_cmd;
 mod target;
+mod token_cmd;
 mod transport;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -53,6 +56,12 @@ enum RunCommand {
     Forward(forward_cmd::ForwardArgs),
     /// Add or remove SSH aliases backed by a flareway carrier.
     Ssh(ssh_cmd::SshArgs),
+    /// Generate an Ed25519 signing/client key file or inspect its public key.
+    Keygen(keygen_cmd::KeygenArgs),
+    /// Mint scoped capability tokens for SSH and TCP carrier routes.
+    Token(token_cmd::TokenArgs),
+    /// Manage declarative `--access-policy` JSON files, authorized keys and revocations.
+    Policy(policy_cmd::PolicyArgs),
     /// Delete an exactly named flareway-owned Worker and its saved tunnel state.
     Cleanup(cleanup_cmd::CleanupArgs),
     /// List the tunnels saved on this machine and whether a connector is running, without network access.
@@ -75,23 +84,29 @@ async fn main() -> anyhow::Result<ExitCode> {
 
 async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Result<ExitCode> {
     // Why: ssh shows a ProxyCommand's stderr in the user's terminal; its console defaults to warnings only.
-    let (name, default_filter) = match &command {
-        RunCommand::Serve(_) => ("serve", "info"),
-        RunCommand::Quick(_) => ("quick", "info"),
-        RunCommand::Proxy(_) => ("proxy", "warn"),
-        RunCommand::Forward(_) => ("forward", "info"),
-        RunCommand::Ssh(_) => ("ssh", "info"),
-        RunCommand::Cleanup(_) => ("cleanup", "info"),
-        RunCommand::Status(_) => ("status", "warn"),
+    let (name, default_filter, audit) = match &command {
+        RunCommand::Serve(_) => ("serve", "info", true),
+        RunCommand::Quick(_) => ("quick", "info", true),
+        RunCommand::Proxy(_) => ("proxy", "warn", false),
+        RunCommand::Forward(_) => ("forward", "info", false),
+        RunCommand::Ssh(_) => ("ssh", "info", false),
+        RunCommand::Keygen(_) => ("keygen", "warn", false),
+        RunCommand::Token(_) => ("token", "warn", false),
+        RunCommand::Policy(_) => ("policy", "warn", false),
+        RunCommand::Cleanup(_) => ("cleanup", "info", false),
+        RunCommand::Status(_) => ("status", "warn", false),
     };
     // Why: initialization failures are raised before a logger exists, so the runtime reports them to stderr.
-    logging::init(logging, name, default_filter)?;
+    logging::init(logging, name, default_filter, audit)?;
     let result = match command {
         RunCommand::Serve(args) => serve_cmd::run(args).await,
         RunCommand::Quick(args) => quick_cmd::run(args).await,
         RunCommand::Proxy(args) => proxy_cmd::run(args).await,
         RunCommand::Forward(args) => forward_cmd::run(args).await,
         RunCommand::Ssh(args) => ssh_cmd::run(args),
+        RunCommand::Keygen(args) => keygen_cmd::run(&args),
+        RunCommand::Token(args) => token_cmd::run(args),
+        RunCommand::Policy(args) => policy_cmd::run(args),
         RunCommand::Cleanup(args) => cleanup_cmd::run(args).await,
         RunCommand::Status(args) => status_cmd::run(&args),
     };

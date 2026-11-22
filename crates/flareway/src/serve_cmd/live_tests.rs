@@ -170,7 +170,7 @@ async fn run_fixture(authentication: bool) -> anyhow::Result<()> {
     let logs = std::env::var("FLAREWAY_LOG_DIR")?;
     let cli =
         crate::Cli::try_parse_from(["flareway", "--log-dir", &logs, "serve", "--name", name.as_str(), "--http", "1"])?;
-    crate::logging::init(&cli.logging, "live-relay", "info")?;
+    crate::logging::init(&cli.logging, "live-relay", "info", false)?;
     let request_deadline = if std::env::var_os("FLAREWAY_LIVE_BROWSER").is_some() {
         BROWSER_DEADLINE + REQUEST_DEADLINE
     } else {
@@ -418,11 +418,13 @@ fn auth_args(phase: &str) -> anyhow::Result<AuthArgs> {
             allow_email: vec![],
             tcp_secret_file: Some(std::env::var("FLAREWAY_LIVE_SECRET_FILE")?.into()),
             ssh_secret_file: None,
+            access_policy: None,
         }),
         "otp" => Ok(AuthArgs {
             allow_email: vec![std::env::var("FLAREWAY_LIVE_EMAIL")?.parse()?],
             tcp_secret_file: Some(std::env::var("FLAREWAY_LIVE_SECRET_FILE")?.into()),
             ssh_secret_file: None,
+            access_policy: None,
         }),
         _ => anyhow::bail!("unknown live-test phase"),
     }
@@ -431,7 +433,7 @@ fn auth_args(phase: &str) -> anyhow::Result<AuthArgs> {
 async fn check_services(runtime: &Runtime, phase: &str, previous_hostname: Option<&str>) -> anyhow::Result<()> {
     loop {
         let checkpoint_ready = runtime.store.load()?.is_some_and(|state| {
-            let settings = runtime.auth.relay_settings(&state);
+            let Ok(settings) = runtime.auth.relay_settings(&state) else { return false };
             !state.needs_deploy(&settings.fingerprint()) && previous_hostname != Some(state.quick.hostname.as_str())
         });
         if checkpoint_ready {

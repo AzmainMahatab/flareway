@@ -3,16 +3,19 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use flareway_auth::broker::{AUTHORIZE_URL, Broker};
+use flareway_auth::carrier::{CarrierAuthKind, CarrierIdentity, CarrierRoute};
 use flareway_auth::flow::{Flow, PENDING_TTL};
 use flareway_auth::{
-    AuthError, CALLBACK_PATH, FINISH_PATH, MailRule, RELAY_HOST_HEADER, RELAY_SECRET_HEADER, SESSION_COOKIE, Secret,
-    cookies,
+    AuthError, CALLBACK_PATH, CLIENT_IP_HEADER, FINISH_PATH, MailRule, RELAY_HOST_HEADER, RELAY_SECRET_HEADER,
+    SESSION_COOKIE, Secret, cookies,
 };
 use http::uri::Authority;
 use http::{HeaderValue, Method, Request, Response, StatusCode, Uri, header};
 use serde::Deserialize;
 use url::Url;
 
+use super::sessions::SessionRegistry;
+use super::tcp_origin::audit_denied;
 use super::{EdgeRequest, Exchange, READY_PATH, Service};
 use crate::ingress::Ingress;
 use crate::transport::{EdgeBody, EdgeResponder};
@@ -39,6 +42,14 @@ impl EmailOtp {
     }
 }
 
+/// Carrier-specific connector authorization settings complementing the relay Worker.
+#[derive(Debug, Clone, Default)]
+pub struct CarrierGuardConfig {
+    pub sessions: Option<SessionRegistry>,
+    pub ssh_secret: bool,
+    pub tcp_secret: bool,
+}
+
 #[derive(Clone)]
 pub struct GuardedIngress {
     inner: Arc<Ingress>,
@@ -46,6 +57,7 @@ pub struct GuardedIngress {
     quick_host: String,
     relay: Url,
     email: Option<Arc<EmailOtp>>,
+    carrier: CarrierGuardConfig,
 }
 
 impl std::fmt::Debug for GuardedIngress {
@@ -61,6 +73,7 @@ impl GuardedIngress {
         quick_host: String,
         relay: &Uri,
         email: Option<EmailOtp>,
+        carrier: CarrierGuardConfig,
     ) -> Result<Self, AuthError> {
         let relay = Url::parse(&relay.to_string()).map_err(|_| AuthError::Invalid("invalid relay URL"))?;
         if relay.scheme() != "https"
@@ -74,7 +87,7 @@ impl GuardedIngress {
         {
             return Err(AuthError::Invalid("relay must be an HTTPS origin"));
         }
-        Ok(Self { inner: Arc::new(inner), proof, quick_host, relay, email: email.map(Arc::new) })
+        Ok(Self { inner: Arc::new(inner), proof, quick_host, relay, email: email.map(Arc::new), carrier })
     }
 
     pub(super) async fn serve(&self, mut req: EdgeRequest) {
@@ -100,6 +113,9 @@ impl GuardedIngress {
         if !self.via_relay(&req.request) {
             return Ok(Some(text_response(StatusCode::FORBIDDEN, "use the fixed relay URL\n")));
         }
+        if let Service::TcpOverWebSocket(origin) = self.inner.resolve(req.request.uri().path()) {
+            return Ok(self.authorize_carrier(req, origin.route(), origin.address()));
+        }
         let Some(email) = &self.email else { return Ok(None) };
         if req.request.uri().path() == FINISH_PATH {
             return Self::finish(req, email).map(Some);
@@ -111,13 +127,76 @@ impl GuardedIngress {
             flow.expire(now);
             session.as_ref().is_some_and(|session| flow.authenticated(session, now))
         };
-        if matches!(self.inner.resolve(req.request.uri().path()), Service::TcpOverWebSocket(_)) || authenticated {
+        if authenticated {
             return Ok(None);
         }
         if req.exchange != Exchange::Http || !matches!(*req.request.method(), Method::GET | Method::HEAD) {
             return Ok(Some(text_response(StatusCode::UNAUTHORIZED, "sign in through the HTTP URL first\n")));
         }
         self.begin(req, email, now).map(Some)
+    }
+
+    fn authorize_carrier(
+        &self,
+        req: &mut EdgeRequest,
+        route: &CarrierRoute,
+        origin_addr: &str,
+    ) -> Option<Response<Bytes>> {
+        let client_ip =
+            req.request.headers().get(CLIENT_IP_HEADER).and_then(|value| value.to_str().ok()).map(str::to_owned);
+        let parsed = CarrierIdentity::from_relay_headers(req.request.headers());
+        let Ok(maybe_identity) = parsed else {
+            audit_denied(
+                route,
+                origin_addr,
+                &CarrierIdentity::public(),
+                client_ip.as_deref(),
+                "malformed_identity_headers",
+            );
+            return Some(text_response(StatusCode::FORBIDDEN, "carrier authentication required\n"));
+        };
+
+        let policy_required = self.carrier.sessions.as_ref().is_some_and(SessionRegistry::is_policy_required);
+        let shared_secret_for_route = match route {
+            CarrierRoute::Ssh => self.carrier.ssh_secret,
+            CarrierRoute::Tcp(_) => self.carrier.tcp_secret,
+        };
+        let auth_required = policy_required || shared_secret_for_route;
+
+        let Some(identity) = maybe_identity else {
+            if auth_required {
+                audit_denied(
+                    route,
+                    origin_addr,
+                    &CarrierIdentity::public(),
+                    client_ip.as_deref(),
+                    "missing_carrier_identity",
+                );
+                return Some(text_response(StatusCode::FORBIDDEN, "carrier authentication required\n"));
+            }
+            req.request.extensions_mut().insert(CarrierIdentity::public());
+            return None;
+        };
+
+        let allowed = match identity.auth {
+            CarrierAuthKind::SharedSecret => shared_secret_for_route,
+            CarrierAuthKind::Token | CarrierAuthKind::Pubkey => self
+                .carrier
+                .sessions
+                .as_ref()
+                .is_some_and(|reg| reg.is_policy_required() && reg.permits(&identity, route)),
+            CarrierAuthKind::Public => false,
+        };
+        if !allowed {
+            let reason = match identity.auth {
+                CarrierAuthKind::SharedSecret => "shared_secret_disabled",
+                CarrierAuthKind::Token | CarrierAuthKind::Pubkey | CarrierAuthKind::Public => "revoked_or_unauthorized",
+            };
+            audit_denied(route, origin_addr, &identity, client_ip.as_deref(), reason);
+            return Some(text_response(StatusCode::FORBIDDEN, "carrier authentication required\n"));
+        }
+        req.request.extensions_mut().insert(identity);
+        None
     }
 
     fn via_relay(&self, request: &Request<EdgeBody>) -> bool {
@@ -288,6 +367,7 @@ fn error_response(error: &AuthError) -> Response<Bytes> {
         AuthError::Network(_) | AuthError::Json(_) | AuthError::Key => StatusCode::SERVICE_UNAVAILABLE,
         AuthError::Random(_) | AuthError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         AuthError::Invalid(_)
+        | AuthError::Crypto(_)
         | AuthError::Pending
         | AuthError::Ticket
         | AuthError::Browser

@@ -1,10 +1,11 @@
-//! Independently filtered console and rotating file diagnostics.
+//! Independently filtered console, rotating diagnostic file and structured JSONL audit logs.
 
 use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::Args;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
@@ -34,7 +35,7 @@ fn positive_count(input: &str) -> anyhow::Result<usize> {
     Ok(count)
 }
 
-pub fn init(args: &LoggingArgs, command: &str, default_console: &str) -> anyhow::Result<()> {
+pub fn init(args: &LoggingArgs, command: &str, default_console: &str, audit: bool) -> anyhow::Result<()> {
     let console = EnvFilter::try_new(args.log.as_deref().unwrap_or(default_console)).context("console log filter")?;
     let file = EnvFilter::try_new(&args.file_log).context("file log filter")?;
     let directory = match &args.log_dir {
@@ -45,7 +46,8 @@ pub fn init(args: &LoggingArgs, command: &str, default_console: &str) -> anyhow:
         None => crate::platform::state_root()?.join("logs"),
     };
     let writer = appender(&directory, command, args.log_retain)?;
-    subscriber(console, file, writer).try_init().context("initializing logging")?;
+    let audit_writer = audit.then(|| appender(&directory, "audit", args.log_retain)).transpose()?;
+    subscriber(console, file, writer, audit_writer).try_init().context("initializing logging")?;
     Ok(())
 }
 
@@ -53,10 +55,16 @@ fn subscriber(
     console: EnvFilter,
     file: EnvFilter,
     writer: RollingFileAppender,
+    audit_writer: Option<RollingFileAppender>,
 ) -> impl tracing::Subscriber + Send + Sync {
+    let audit_layer = audit_writer.map(|audit| {
+        let targets = Targets::new().with_target(flareway_edge::service::AUDIT_TARGET, tracing::Level::INFO);
+        tracing_subscriber::fmt::layer().json().with_current_span(false).with_writer(audit).with_filter(targets)
+    });
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_filter(console))
         .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(writer).with_filter(file))
+        .with(audit_layer)
 }
 
 fn appender(directory: &std::path::Path, command: &str, retain: usize) -> anyhow::Result<RollingFileAppender> {
@@ -89,7 +97,7 @@ mod tests {
             std::fs::write(directory.path().join(format!("serve.log.{day}")), "old").expect("old log");
         }
         let writer = appender(directory.path(), "serve", 2).expect("appender");
-        let subscriber = subscriber(EnvFilter::new("error"), EnvFilter::new("info"), writer);
+        let subscriber = subscriber(EnvFilter::new("error"), EnvFilter::new("info"), writer, None);
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!("visible file event");
             tracing::debug!("filtered file event");
@@ -101,5 +109,36 @@ mod tests {
             files.iter().map(|path| std::fs::read_to_string(path).expect("log")).collect::<Vec<_>>().join("\n");
         assert!(contents.contains("visible file event"));
         assert!(!contents.contains("filtered file event"));
+    }
+
+    #[test]
+    fn audit_layer_captures_only_structured_carrier_audit_events_as_jsonl() {
+        let directory = tempfile::tempdir().expect("directory");
+        let writer = appender(directory.path(), "serve", 2).expect("appender");
+        let audit = appender(directory.path(), "audit", 2).expect("audit appender");
+        let subscriber = subscriber(EnvFilter::new("error"), EnvFilter::new("info"), writer, Some(audit));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("ordinary diagnostic line");
+            tracing::info!(
+                target: flareway_edge::service::AUDIT_TARGET,
+                event = "carrier_connect",
+                sub = "alice",
+                route = "tcp:pg",
+                "carrier session opened"
+            );
+        });
+        let audit_files: Vec<_> = std::fs::read_dir(directory.path())
+            .expect("logs")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|name| name.starts_with("audit.log.")))
+            .collect();
+        assert_eq!(audit_files.len(), 1);
+        let contents = std::fs::read_to_string(&audit_files[0]).expect("audit log");
+        let lines: Vec<_> = contents.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let json: serde_json::Value = serde_json::from_str(lines[0]).expect("valid JSON line");
+        assert_eq!(json["fields"]["event"], "carrier_connect");
+        assert_eq!(json["fields"]["sub"], "alice");
+        assert_eq!(json["fields"]["route"], "tcp:pg");
     }
 }

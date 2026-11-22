@@ -6,6 +6,10 @@ const TCP_SECRET = "relay-test-tcp-shared-secret-32-bytes";
 const SSH_SECRET = "relay-test-ssh-override-secret-32-byte";
 const PROOF = "connector-test-proof-32-bytes-minimum";
 const scriptPath = fileURLToPath(new URL("../src/relay.js", import.meta.url));
+// RFC 8032 Ed25519 PKCS#8 v1 vector (verified identical in Rust flareway-auth).
+const RFC8032_PKCS8_HEX =
+  "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+const RFC8032_PUBKEY_HEX = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 
 /**
  * @param {Record<string, string>} protection
@@ -41,16 +45,106 @@ async function withWorker(protection, check, originHeaders = {}, originStatus = 
   }
 }
 
-test("public requests preserve public behavior and remove supplied secret headers", async () => {
+/** @param {string} hex @returns {Uint8Array} */
+function hexToBytes(hex) {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+/** @param {Uint8Array} bytes @returns {string} */
+function toBase64Url(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+/** @param {string} text @returns {string} */
+function encodeJsonB64(value) {
+  return toBase64Url(new TextEncoder().encode(JSON.stringify(value)));
+}
+
+/** @returns {Promise<{privateKey: CryptoKey, pubB64: string, kid: string}>} */
+async function generateEd25519() {
+  const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+  return await exportKeyMaterial(pair.privateKey, raw);
+}
+
+/** @param {CryptoKey} privateKey @param {Uint8Array} rawPub @returns {Promise<{privateKey: CryptoKey, pubB64: string, kid: string}>} */
+async function exportKeyMaterial(privateKey, rawPub) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", rawPub));
+  return {
+    privateKey,
+    pubB64: toBase64Url(rawPub),
+    kid: toBase64Url(digest.slice(0, 8)),
+  };
+}
+
+/**
+ * @param {CryptoKey} privateKey
+ * @param {Record<string, unknown>} header
+ * @param {Record<string, unknown>} claims
+ * @returns {Promise<string>}
+ */
+async function signToken(privateKey, header, claims) {
+  const signingInput = `${encodeJsonB64(header)}.${encodeJsonB64(claims)}`;
+  const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", privateKey, new TextEncoder().encode(signingInput)));
+  return `${signingInput}.${toBase64Url(sig)}`;
+}
+
+/**
+ * @param {{privateKey: CryptoKey, kid: string}} key
+ * @param {string} host
+ * @param {string} path
+ * @param {number} ts
+ * @param {Uint8Array} [nonceBytes]
+ * @returns {Promise<string>}
+ */
+async function signPop(key, host, path, ts, nonceBytes = crypto.getRandomValues(new Uint8Array(16))) {
+  const nonceB64 = toBase64Url(nonceBytes);
+  const msg = `flareway-pop-v1\nGET\n${host}\n${path}\n${ts}\n${nonceB64}`;
+  const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", key.privateKey, new TextEncoder().encode(msg)));
+  return `v1.${key.kid}.${ts}.${nonceB64}.${toBase64Url(sig)}`;
+}
+
+test("public requests preserve public behavior and remove supplied secret and identity headers", async () => {
   await withWorker({}, async (mf, seen) => {
     const response = await mf.dispatchFetch("https://relay.example/page", {
-      headers: { "x-flareway-relay-secret": "forged", "x-flareway-tcp-secret": TCP_SECRET },
+      headers: {
+        "x-flareway-relay-secret": "forged",
+        "x-flareway-tcp-secret": TCP_SECRET,
+        "x-flareway-carrier-token": "a.b.c",
+        "x-flareway-carrier-pop": "v1.x.1.y.z",
+        "x-flareway-client-sub": "spoofed",
+        "x-flareway-client-auth": "token",
+        "x-flareway-client-jti": "spoof-jti",
+        "x-flareway-client-kid": "spoof-kid",
+        "x-flareway-client-iat": "123",
+        "x-flareway-client-ip": "1.2.3.4",
+      },
     });
     expect(response.status).toBe(200);
     expect(await response.text()).toBe("origin");
     expect(response.headers.has("x-flareway-connector")).toBe(false);
-    expect(seen[0].has("x-flareway-relay-secret")).toBe(false);
-    expect(seen[0].has("x-flareway-tcp-secret")).toBe(false);
+    for (const h of [
+      "x-flareway-relay-secret",
+      "x-flareway-tcp-secret",
+      "x-flareway-carrier-token",
+      "x-flareway-carrier-pop",
+      "x-flareway-client-sub",
+      "x-flareway-client-auth",
+      "x-flareway-client-jti",
+      "x-flareway-client-kid",
+      "x-flareway-client-iat",
+    ]) {
+      expect(seen[0].has(h)).toBe(false);
+    }
+    expect(seen[0].get("x-flareway-client-ip")).not.toBe("1.2.3.4");
   });
 });
 
@@ -66,7 +160,11 @@ test("TCP_SECRET gates both SSH and generic TCP routes before forwarding", async
     expect(seen.length).toBe(0);
     for (const path of ["/.flareway/ssh", "/.flareway/tcp/pg"]) {
       const response = await mf.dispatchFetch(`https://relay.example${path}`, {
-        headers: { "x-flareway-tcp-secret": TCP_SECRET, "x-flareway-relay-secret": "forged" },
+        headers: {
+          "x-flareway-tcp-secret": TCP_SECRET,
+          "x-flareway-relay-secret": "forged",
+          "x-flareway-client-sub": "forged",
+        },
       });
       expect(response.status).toBe(200);
       await response.text();
@@ -76,6 +174,8 @@ test("TCP_SECRET gates both SSH and generic TCP routes before forwarding", async
       expect(headers.get("x-flareway-relay-secret")).toBe(PROOF);
       expect(headers.has("x-flareway-tcp-secret")).toBe(false);
       expect(headers.get("x-flareway-relay-host")).toBe((await mf.ready).host);
+      expect(headers.get("x-flareway-client-sub")).toBe("shared-secret");
+      expect(headers.get("x-flareway-client-auth")).toBe("shared-secret");
     }
   });
 });
@@ -133,6 +233,267 @@ test("carrier protection applies at segment boundaries while HTTP receives the r
     }
     expect(seen.every((headers) => headers.get("x-flareway-relay-secret") === PROOF)).toBe(true);
   });
+});
+
+test("ACCESS_POLICY verifies scoped Ed25519 tokens, revocations and forwarded identity headers", async () => {
+  const pkcs8Key = await crypto.subtle.importKey("pkcs8", hexToBytes(RFC8032_PKCS8_HEX), { name: "Ed25519" }, false, [
+    "sign",
+  ]);
+  const issuer = await exportKeyMaterial(pkcs8Key, hexToBytes(RFC8032_PUBKEY_HEX));
+  expect(issuer.pubB64).toBe("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo");
+  const expectedSig = toBase64Url(hexToBytes(
+    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155" +
+      "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+  ));
+  const emptySig = toBase64Url(new Uint8Array(await crypto.subtle.sign("Ed25519", issuer.privateKey, new Uint8Array(0))));
+  expect(emptySig).toBe(expectedSig);
+  const unknownIssuer = await generateEd25519();
+  const now = Math.floor(Date.now() / 1000);
+  const policy = {
+    v: 1,
+    i: { [issuer.kid]: issuer.pubB64 },
+    k: {},
+    rs: ["charlie"],
+    rj: ["revoked-jti-1"],
+    nb: { dave: now + 10 },
+  };
+
+  await withWorker({ RELAY_SECRET: PROOF, ACCESS_POLICY: JSON.stringify(policy) }, async (mf, seen) => {
+    const host = (await mf.ready).host;
+    const baseHeader = { alg: "EdDSA", typ: "flareway-cap+jwt", kid: issuer.kid };
+    const goodPg = await signToken(issuer.privateKey, baseHeader, {
+      iss: "flareway",
+      aud: host,
+      sub: "alice",
+      jti: "valid-jti-001",
+      scopes: ["tcp:pg"],
+      iat: now - 5,
+      exp: now + 300,
+    });
+    const wildcardTcp = await signToken(issuer.privateKey, baseHeader, {
+      iss: "flareway",
+      aud: host,
+      sub: "bob",
+      jti: "valid-jti-002",
+      scopes: ["tcp:*"],
+      iat: now - 5,
+      exp: now + 300,
+    });
+    const allScope = await signToken(issuer.privateKey, baseHeader, {
+      iss: "flareway",
+      aud: host,
+      sub: "admin",
+      jti: "valid-jti-003",
+      scopes: ["*"],
+      iat: now - 5,
+      exp: now + 300,
+    });
+
+    const okPg = await mf.dispatchFetch(`https://${host}/.flareway/tcp/pg`, {
+      headers: {
+        "x-flareway-carrier-token": goodPg,
+        "x-flareway-client-sub": "spoofed",
+      },
+    });
+    expect(okPg.status).toBe(200);
+    await okPg.text();
+    expect(seen[0].get("x-flareway-client-sub")).toBe("alice");
+    expect(seen[0].get("x-flareway-client-auth")).toBe("token");
+    expect(seen[0].get("x-flareway-client-jti")).toBe("valid-jti-001");
+    expect(seen[0].get("x-flareway-client-kid")).toBe(issuer.kid);
+    expect(seen[0].get("x-flareway-client-iat")).toBe(String(now - 5));
+    expect(seen[0].has("x-flareway-carrier-token")).toBe(false);
+
+    // Wrong route rejected, tcp:* and * accepted cleanly.
+    const wrongScope = await mf.dispatchFetch(`https://${host}/.flareway/ssh`, {
+      headers: { "x-flareway-carrier-token": goodPg },
+    });
+    expect(wrongScope.status).toBe(403);
+    await wrongScope.text();
+
+    const okRedis = await mf.dispatchFetch(`https://${host}/.flareway/tcp/redis`, {
+      headers: { "x-flareway-carrier-token": wildcardTcp },
+    });
+    expect(okRedis.status).toBe(200);
+    await okRedis.text();
+
+    const okSsh = await mf.dispatchFetch(`https://${host}/.flareway/ssh`, {
+      headers: { "x-flareway-carrier-token": allScope },
+    });
+    expect(okSsh.status).toBe(200);
+    await okSsh.text();
+
+    // Negative cases: tampered signature, expired, future iat, wrong aud, unknown kid, wrong typ, revocations, malformed tcp path.
+    const dot = goodPg.lastIndexOf(".");
+    const tamperedBit =
+      goodPg.slice(0, dot + 5) + (goodPg[dot + 5] === "A" ? "B" : "A") + goodPg.slice(dot + 6);
+    const nonCanonicalSig = goodPg.slice(0, -1) + (goodPg.endsWith("A") ? "B" : "A");
+    const badTokens = [
+      tamperedBit,
+      nonCanonicalSig,
+      await signToken(issuer.privateKey, baseHeader, {
+        iss: "flareway",
+        aud: host,
+        sub: "alice",
+        jti: "expired-1",
+        scopes: ["*"],
+        iat: now - 100,
+        exp: now - 1,
+      }),
+      await signToken(issuer.privateKey, baseHeader, {
+        iss: "flareway",
+        aud: host,
+        sub: "alice",
+        jti: "future-iat-1",
+        scopes: ["*"],
+        iat: now + 31,
+        exp: now + 300,
+      }),
+      await signToken(issuer.privateKey, baseHeader, {
+        iss: "flareway",
+        aud: "other.example.workers.dev",
+        sub: "alice",
+        jti: "wrong-aud-1",
+        scopes: ["*"],
+        iat: now - 5,
+        exp: now + 300,
+      }),
+      await signToken(unknownIssuer.privateKey, { ...baseHeader, kid: unknownIssuer.kid }, {
+        iss: "flareway",
+        aud: host,
+        sub: "alice",
+        jti: "unknown-kid-1",
+        scopes: ["*"],
+        iat: now - 5,
+        exp: now + 300,
+      }),
+      await signToken(issuer.privateKey, { ...baseHeader, typ: "JWT" }, {
+        iss: "flareway",
+        aud: host,
+        sub: "alice",
+        jti: "wrong-typ-1",
+        scopes: ["*"],
+        iat: now - 5,
+        exp: now + 300,
+      }),
+      await signToken(issuer.privateKey, baseHeader, {
+        iss: "flareway",
+        aud: host,
+        sub: "charlie",
+        jti: "revoked-sub-1",
+        scopes: ["*"],
+        iat: now - 5,
+        exp: now + 300,
+      }),
+      await signToken(issuer.privateKey, baseHeader, {
+        iss: "flareway",
+        aud: host,
+        sub: "alice",
+        jti: "revoked-jti-1",
+        scopes: ["*"],
+        iat: now - 5,
+        exp: now + 300,
+      }),
+      await signToken(issuer.privateKey, baseHeader, {
+        iss: "flareway",
+        aud: host,
+        sub: "dave",
+        jti: "before-cutoff-1",
+        scopes: ["*"],
+        iat: now,
+        exp: now + 300,
+      }),
+    ];
+    for (const token of badTokens) {
+      const resp = await mf.dispatchFetch(`https://${host}/.flareway/tcp/pg`, {
+        headers: { "x-flareway-carrier-token": token },
+      });
+      expect(resp.status).toBe(403);
+      await resp.text();
+    }
+    const bareTcp = await mf.dispatchFetch(`https://${host}/.flareway/tcp`, {
+      headers: { "x-flareway-carrier-token": allScope },
+    });
+    expect(bareTcp.status).toBe(403);
+    await bareTcp.text();
+    expect(seen.length).toBe(3);
+  });
+});
+
+test("ACCESS_POLICY verifies PoP signatures, enforces nonce replay protection, and coexists with TCP_SECRET", async () => {
+  const client = await generateEd25519();
+  const now = Math.floor(Date.now() / 1000);
+  const policy = {
+    v: 1,
+    i: {},
+    k: {
+      [client.kid]: { s: "bob", p: client.pubB64, c: ["ssh", "tcp:pg"] },
+    },
+    rs: [],
+    rj: [],
+    nb: {},
+  };
+
+  await withWorker(
+    { RELAY_SECRET: PROOF, TCP_SECRET, ACCESS_POLICY: JSON.stringify(policy) },
+    async (mf, seen) => {
+      const host = (await mf.ready).host;
+      const fixedNonce = new Uint8Array(16).fill(9);
+      const pop = await signPop(client, host, "/.flareway/tcp/pg", now, fixedNonce);
+
+      // Valid PoP succeeds and injects trusted pubkey identity.
+      const ok = await mf.dispatchFetch(`https://${host}/.flareway/tcp/pg`, {
+        headers: { "x-flareway-carrier-pop": pop },
+      });
+      expect(ok.status).toBe(200);
+      await ok.text();
+      expect(seen[0].get("x-flareway-client-sub")).toBe("bob");
+      expect(seen[0].get("x-flareway-client-auth")).toBe("pubkey");
+      expect(seen[0].get("x-flareway-client-kid")).toBe(client.kid);
+      expect(seen[0].has("x-flareway-carrier-pop")).toBe(false);
+
+      // Exact same nonce replayed must be refused immediately.
+      const replay = await mf.dispatchFetch(`https://${host}/.flareway/tcp/pg`, {
+        headers: { "x-flareway-carrier-pop": pop },
+      });
+      expect(replay.status).toBe(403);
+      await replay.text();
+
+      // Presenting multiple credential types simultaneously must be refused.
+      const freshPop = await signPop(client, host, "/.flareway/tcp/pg", now);
+      const ambiguous = await mf.dispatchFetch(`https://${host}/.flareway/tcp/pg`, {
+        headers: { "x-flareway-carrier-pop": freshPop, "x-flareway-tcp-secret": TCP_SECRET },
+      });
+      expect(ambiguous.status).toBe(403);
+      await ambiguous.text();
+
+      // Wrong path, wrong host signature, and out-of-window timestamps are rejected.
+      const wrongPath = await signPop(client, host, "/.flareway/tcp/redis", now);
+      const stalePop = await signPop(client, host, "/.flareway/tcp/pg", now - 31);
+      const wrongHost = await signPop(client, "other.workers.dev", "/.flareway/tcp/pg", now);
+      for (const [path, header] of [
+        ["/.flareway/tcp/redis", wrongPath],
+        ["/.flareway/tcp/pg", stalePop],
+        ["/.flareway/tcp/pg", wrongHost],
+      ]) {
+        const resp = await mf.dispatchFetch(`https://${host}${path}`, {
+          headers: { "x-flareway-carrier-pop": header },
+        });
+        expect(resp.status).toBe(403);
+        await resp.text();
+      }
+
+      // Migration coexistence: TCP_SECRET alone still works on the same Worker.
+      const legacy = await mf.dispatchFetch(`https://${host}/.flareway/ssh`, {
+        headers: { "x-flareway-tcp-secret": TCP_SECRET },
+      });
+      expect(legacy.status).toBe(200);
+      await legacy.text();
+      expect(seen[1].get("x-flareway-client-sub")).toBe("shared-secret");
+      expect(seen[1].get("x-flareway-client-auth")).toBe("shared-secret");
+      expect(seen.length).toBe(2);
+    },
+  );
 });
 
 test("tunnel redirects move to the relay host and unparseable locations pass through", async () => {

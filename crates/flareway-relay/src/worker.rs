@@ -4,6 +4,7 @@ use std::str::FromStr;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use flareway_auth::Secret;
+use flareway_auth::carrier::WorkerPolicyJson;
 use http::Uri;
 use reqwest::Method;
 use reqwest::multipart::{Form, Part};
@@ -25,6 +26,7 @@ pub struct RelaySettings {
     pub relay_secret: Option<Secret>,
     pub tcp_secret: Option<Secret>,
     pub ssh_secret: Option<Secret>,
+    pub access_policy: Option<WorkerPolicyJson>,
 }
 
 impl RelaySettings {
@@ -180,6 +182,9 @@ impl Relay {
                 bindings.push(Binding { kind: "secret_text", name, text: secret.expose() });
             }
         }
+        if let Some(policy) = &settings.access_policy {
+            bindings.push(Binding { kind: "secret_text", name: "ACCESS_POLICY", text: policy.as_str() });
+        }
         let metadata = Metadata {
             main_module: MAIN_MODULE,
             compatibility_date: COMPATIBILITY_DATE,
@@ -242,8 +247,12 @@ mod tests {
     #[test]
     fn settings_changes_invalidate_the_deployment_checkpoint() {
         let public = RelaySettings::default();
-        let protected =
-            RelaySettings { relay_secret: Some(Secret::random().expect("proof")), tcp_secret: None, ssh_secret: None };
+        let protected = RelaySettings {
+            relay_secret: Some(Secret::random().expect("proof")),
+            tcp_secret: None,
+            ssh_secret: None,
+            access_policy: None,
+        };
         assert_ne!(public.fingerprint(), protected.fingerprint());
         let mut with_tcp = protected.clone();
         with_tcp.tcp_secret = Some(Secret::random().expect("TCP key"));
@@ -251,9 +260,14 @@ mod tests {
         let mut with_ssh = with_tcp.clone();
         with_ssh.ssh_secret = Some(Secret::random().expect("SSH key"));
         assert_ne!(with_tcp.fingerprint(), with_ssh.fingerprint());
-        assert_eq!(with_ssh.fingerprint(), with_ssh.fingerprint());
-        assert!(!format!("{with_ssh:?}").contains(with_ssh.tcp_secret.as_ref().expect("tcp secret").expose()));
-        assert!(!format!("{with_ssh:?}").contains(with_ssh.ssh_secret.as_ref().expect("ssh secret").expose()));
+        let mut with_policy = with_ssh.clone();
+        with_policy.access_policy =
+            Some(flareway_auth::carrier::AccessPolicy::empty().to_worker_binding_json().expect("policy json"));
+        assert_ne!(with_ssh.fingerprint(), with_policy.fingerprint());
+        assert_eq!(with_policy.fingerprint(), with_policy.fingerprint());
+        assert!(!format!("{with_policy:?}").contains(with_policy.tcp_secret.as_ref().expect("tcp secret").expose()));
+        assert!(!format!("{with_policy:?}").contains(with_policy.ssh_secret.as_ref().expect("ssh secret").expose()));
+        assert!(!format!("{with_policy:?}").contains("\"rs\""));
     }
 
     #[test]

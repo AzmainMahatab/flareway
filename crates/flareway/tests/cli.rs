@@ -327,3 +327,153 @@ async fn forward_rejects_invalid_secret_file_before_binding() {
     assert_eq!(output.stdout, b"");
     assert!(String::from_utf8(output.stderr).expect("stderr").contains("ERROR"));
 }
+
+async fn run_cli_ok(directory: &Path, args: &[&std::ffi::OsStr]) -> String {
+    let out = run_cli(directory, args).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("utf8")
+}
+
+#[tokio::test]
+async fn keygen_policy_token_and_ssh_key_profiles_work_end_to_end() {
+    use std::ffi::OsStr;
+    let directory = tempfile::tempdir().expect("directory");
+    let issuer_key = directory.path().join("issuer.key");
+    let bob_key = directory.path().join("bob.key");
+    let policy_file = directory.path().join("access.json");
+    let token_file = directory.path().join("alice.token");
+
+    let issuer_pub = run_cli_ok(directory.path(), &[OsStr::new("keygen"), OsStr::new("--out"), issuer_key.as_os_str()])
+        .await
+        .trim()
+        .to_owned();
+    assert!(issuer_pub.starts_with("ed25519:"));
+    let bob_pub = run_cli_ok(directory.path(), &[OsStr::new("keygen"), OsStr::new("--out"), bob_key.as_os_str()])
+        .await
+        .trim()
+        .to_owned();
+
+    run_cli_ok(
+        directory.path(),
+        &[
+            OsStr::new("policy"),
+            OsStr::new("init"),
+            policy_file.as_os_str(),
+            OsStr::new("--issuer"),
+            OsStr::new(&issuer_pub),
+        ],
+    )
+    .await;
+    run_cli_ok(
+        directory.path(),
+        &[
+            OsStr::new("policy"),
+            OsStr::new("key"),
+            OsStr::new("add"),
+            policy_file.as_os_str(),
+            OsStr::new("--sub"),
+            OsStr::new("bob"),
+            OsStr::new("--pubkey"),
+            OsStr::new(&bob_pub),
+            OsStr::new("--scope"),
+            OsStr::new("ssh"),
+            OsStr::new("--scope"),
+            OsStr::new("tcp:pg"),
+        ],
+    )
+    .await;
+    run_cli_ok(
+        directory.path(),
+        &[
+            OsStr::new("token"),
+            OsStr::new("mint"),
+            OsStr::new("--key-file"),
+            issuer_key.as_os_str(),
+            OsStr::new("--host"),
+            OsStr::new("box.example.workers.dev"),
+            OsStr::new("--sub"),
+            OsStr::new("alice"),
+            OsStr::new("--scope"),
+            OsStr::new("tcp:pg"),
+            OsStr::new("--ttl"),
+            OsStr::new("4h"),
+            OsStr::new("--out"),
+            token_file.as_os_str(),
+        ],
+    )
+    .await;
+    assert!(token_file.is_file());
+    run_cli_ok(
+        directory.path(),
+        &[
+            OsStr::new("policy"),
+            OsStr::new("revoke"),
+            policy_file.as_os_str(),
+            OsStr::new("--sub"),
+            OsStr::new("alice"),
+        ],
+    )
+    .await;
+
+    let summary =
+        run_cli_ok(directory.path(), &[OsStr::new("policy"), OsStr::new("show"), policy_file.as_os_str()]).await;
+    assert!(summary.contains("ISSUERS\t1") && summary.contains("KEYS\t1") && summary.contains("REVOKED SUBS\talice"));
+
+    verify_ssh_credential_profiles_and_forward_conflicts(directory.path(), &bob_key, &token_file).await;
+}
+
+async fn verify_ssh_credential_profiles_and_forward_conflicts(directory: &Path, bob_key: &Path, token_file: &Path) {
+    use std::ffi::OsStr;
+    let ssh_config = directory.join("ssh_config");
+    std::fs::write(&ssh_config, "# personal\n").expect("config");
+    run_cli_ok(
+        directory,
+        &[
+            OsStr::new("ssh"),
+            OsStr::new("add"),
+            OsStr::new("key-box"),
+            OsStr::new("box.example.workers.dev"),
+            OsStr::new("--config"),
+            ssh_config.as_os_str(),
+            OsStr::new("--key-file"),
+            bob_key.as_os_str(),
+        ],
+    )
+    .await;
+    run_cli_ok(
+        directory,
+        &[
+            OsStr::new("ssh"),
+            OsStr::new("add"),
+            OsStr::new("tok-box"),
+            OsStr::new("box.example.workers.dev"),
+            OsStr::new("--config"),
+            ssh_config.as_os_str(),
+            OsStr::new("--token-file"),
+            token_file.as_os_str(),
+        ],
+    )
+    .await;
+    for ssh in openssh_clients() {
+        let key_opts = ssh_options(&ssh, &ssh_config, "key-box").await;
+        assert!(ssh_option_values(&key_opts, "proxycommand")[0].contains("--key-file"));
+        let tok_opts = ssh_options(&ssh, &ssh_config, "tok-box").await;
+        assert!(ssh_option_values(&tok_opts, "proxycommand")[0].contains("--token-file"));
+    }
+
+    let conflict = run_cli(
+        directory,
+        &[
+            OsStr::new("forward"),
+            OsStr::new("box.example.workers.dev/pg"),
+            OsStr::new("--listen"),
+            OsStr::new("0"),
+            OsStr::new("--token-file"),
+            token_file.as_os_str(),
+            OsStr::new("--key-file"),
+            bob_key.as_os_str(),
+        ],
+    )
+    .await;
+    assert!(!conflict.status.success());
+}

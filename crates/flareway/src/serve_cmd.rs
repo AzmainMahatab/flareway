@@ -1,12 +1,22 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
 use anyhow::Context;
 use clap::Args;
+use flareway_auth::carrier::AccessPolicy;
 use flareway_edge::EdgeError;
 use flareway_edge::quick::{self, AuthMode, QuickTunnel};
+use flareway_edge::service::SessionRegistry;
 use flareway_relay::api::{ApiError, CloudflareApi};
-use flareway_relay::worker::{Relay, WorkerName, relay_url};
+use flareway_relay::worker::{Relay, RelaySettings, WorkerName, relay_url};
 use http::Uri;
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+
+// Why: 1 s polling propagates local revocations promptly across all OSes without platform watcher quirks.
+const POLICY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 use crate::account::AccountArgs;
 use crate::auth_options::{AuthArgs, AuthConfig};
@@ -147,21 +157,82 @@ impl ServeRuntime for Runtime {
         if self.auth.prepare(state).map_err(SessionError::Setup)? {
             self.store.save(state).map_err(SessionError::Setup)?;
         }
-        let inner = self.expose.ingress().map_err(SessionError::Setup)?;
-        let ingress = self.auth.ingress(inner, state, &self.public_url).map_err(SessionError::Setup)?;
-        session::run(state.quick.credentials.clone(), ingress, self.transport, shutdown, || self.publish(state)).await
+        let sessions = self.auth.session_registry();
+        let inner = self.expose.ingress_with_sessions(Some(&sessions)).map_err(SessionError::Setup)?;
+        let ingress = self.auth.ingress(inner, state, &self.public_url, &sessions).map_err(SessionError::Setup)?;
+        let credentials = state.quick.credentials.clone();
+        let shared_state = Arc::new(Mutex::new(state.clone()));
+        let published = Notify::new();
+        let watcher_stop = shutdown.child_token();
+
+        let session_fut = async {
+            let outcome = session::run(credentials, ingress, self.transport, shutdown.clone(), || async {
+                self.publish(&shared_state).await?;
+                published.notify_one();
+                Ok(())
+            })
+            .await;
+            watcher_stop.cancel();
+            outcome
+        };
+        let watcher_fut = async {
+            if let (Some(policy_path), Some(initial_policy)) =
+                (&self.auth.access_policy_path, self.auth.initial_policy().cloned())
+            {
+                tokio::select! {
+                    biased;
+                    () = watcher_stop.cancelled() => return,
+                    () = published.notified() => {}
+                }
+                watch_access_policy(
+                    policy_path,
+                    POLICY_POLL_INTERVAL,
+                    &sessions,
+                    initial_policy,
+                    |updated| {
+                        let shared = &shared_state;
+                        async move { self.redeploy_policy(shared, &updated).await }
+                    },
+                    watcher_stop.clone(),
+                )
+                .await;
+            }
+        };
+        let (outcome, ()) = tokio::join!(session_fut, watcher_fut);
+        *state = shared_state.lock().await.clone();
+        outcome
     }
 }
 
 impl Runtime {
-    async fn publish(&self, state: &mut ServeState) -> anyhow::Result<()> {
-        let settings = self.auth.relay_settings(state);
+    async fn publish(&self, shared_state: &Mutex<ServeState>) -> anyhow::Result<()> {
+        {
+            let mut guard = shared_state.lock().await;
+            let settings = self.auth.relay_settings(&guard)?;
+            self.deploy_with_settings(&mut guard, &settings).await?;
+        }
+        let relay_host = self.public_url.host().context("relay URL has no hostname")?;
+        wait_until_ready(relay_host, &Lookup::System, READY_DEADLINE).await?;
+        for line in self.expose.announcement(&self.public_url, self.auth.announcement_secrets())? {
+            // Why: URL and SSH announcements are the command's data output, separate from diagnostics.
+            println!("{line}");
+        }
+        Ok(())
+    }
+
+    async fn redeploy_policy(&self, shared_state: &Mutex<ServeState>, policy: &AccessPolicy) -> anyhow::Result<()> {
+        let mut guard = shared_state.lock().await;
+        let settings = self.auth.relay_settings_with_policy(&guard, Some(policy))?;
+        self.deploy_with_settings(&mut guard, &settings).await
+    }
+
+    async fn deploy_with_settings(&self, state: &mut ServeState, settings: &RelaySettings) -> anyhow::Result<()> {
         ensure_relay_target(
             state,
             &settings.fingerprint(),
             |target| async move {
                 retry::transient("deploying the relay Worker", ApiError::is_transient, || {
-                    self.relay.deploy(&self.name, &target, &settings)
+                    self.relay.deploy(&self.name, &target, settings)
                 })
                 .await
                 .context("deploying the relay Worker")?;
@@ -170,14 +241,52 @@ impl Runtime {
             },
             |state| self.store.save(state),
         )
-        .await?;
-        let relay_host = self.public_url.host().context("relay URL has no hostname")?;
-        wait_until_ready(relay_host, &Lookup::System, READY_DEADLINE).await?;
-        for line in self.expose.announcement(&self.public_url, self.auth.announcement_secrets())? {
-            // Why: URL and SSH announcements are the command's data output, separate from diagnostics.
-            println!("{line}");
+        .await
+    }
+}
+
+async fn watch_access_policy<F, Fut>(
+    path: &Path,
+    interval: Duration,
+    sessions: &SessionRegistry,
+    initial: AccessPolicy,
+    mut deploy: F,
+    stop: CancellationToken,
+) where
+    F: FnMut(AccessPolicy) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let mut active_policy = initial.clone();
+    let mut deployed_policy = initial;
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(interval) => {}
         }
-        Ok(())
+        let candidate = match crate::auth_options::read_access_policy(path) {
+            Ok(policy) => policy,
+            Err(err) => {
+                warn!(%err, path = %path.display(), "ignoring invalid access policy update; keeping active policy");
+                continue;
+            }
+        };
+        if candidate != active_policy {
+            let cancelled = sessions.update_policy(candidate.clone());
+            info!(path = %path.display(), cancelled_sessions = cancelled, "reloaded carrier access policy in connector");
+            active_policy = candidate;
+        }
+        if deployed_policy != active_policy {
+            match deploy(active_policy.clone()).await {
+                Ok(()) => {
+                    deployed_policy = active_policy.clone();
+                    info!(path = %path.display(), "deployed updated carrier access policy to relay Worker");
+                }
+                Err(err) => {
+                    warn!(%err, path = %path.display(), "relay Worker deploy failed after policy reload; will retry");
+                }
+            }
+        }
     }
 }
 
@@ -422,5 +531,85 @@ mod tests {
         assert!(outcome.is_err());
         assert_eq!(state.deployed_hostname.as_deref(), Some("old.trycloudflare.com"));
         assert!(state.needs_deploy("test-deployment"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_policy_reload_cancels_revoked_sessions_ignores_broken_files_and_retries_deploy() {
+        use flareway_auth::carrier::{CarrierAuthKind, CarrierIdentity, CarrierRoute, CarrierSigningKey};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("access.json");
+        let issuer = CarrierSigningKey::generate().expect("issuer");
+        let mut initial = AccessPolicy::empty();
+        initial.add_issuer(issuer.public_key()).expect("issuer");
+        std::fs::write(&path, serde_json::to_vec_pretty(&initial).expect("json")).expect("write");
+
+        let registry = SessionRegistry::new(Some(initial.clone()), true);
+        let id = CarrierIdentity {
+            sub: Some("alice".parse().expect("sub")),
+            auth: CarrierAuthKind::Token,
+            jti: Some("jti-watch-1".parse().expect("jti")),
+            kid: Some(issuer.public_key().key_id()),
+            iat: Some(1_000),
+        };
+        let (_guard, session_cancel) =
+            registry.register_if_permitted(CarrierRoute::Tcp("pg".into()), id.clone()).expect("register");
+
+        let stop = CancellationToken::new();
+        let deploy_calls = Arc::new(Mutex::new(0usize));
+        let deploy_calls_ref = Arc::clone(&deploy_calls);
+        let watcher = tokio::spawn({
+            let path = path.clone();
+            let registry = registry.clone();
+            let stop = stop.clone();
+            async move {
+                watch_access_policy(
+                    &path,
+                    Duration::from_secs(1),
+                    &registry,
+                    initial,
+                    move |_| {
+                        let calls = Arc::clone(&deploy_calls_ref);
+                        async move {
+                            let mut n = calls.lock().await;
+                            *n += 1;
+                            if *n == 1 {
+                                anyhow::bail!("transient upload failure");
+                            }
+                            Ok(())
+                        }
+                    },
+                    stop,
+                )
+                .await;
+            }
+        });
+
+        // Unchanged policy causes no deploy; corrupted JSON keeps existing active policy and session alive.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        std::fs::write(&path, b"{broken json").expect("broken");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(!session_cancel.is_cancelled());
+        assert_eq!(*deploy_calls.lock().await, 0);
+
+        // Valid revocation cancels open session immediately on next tick, then retries failed deploy cleanly.
+        let mut revoked = AccessPolicy::empty();
+        revoked.add_issuer(issuer.public_key()).expect("issuer");
+        revoked.revoke_sub("alice".parse().expect("sub")).expect("revoke");
+        std::fs::write(&path, serde_json::to_vec_pretty(&revoked).expect("revoked json")).expect("write revoked");
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(session_cancel.is_cancelled());
+        assert!(!registry.permits(&id, &CarrierRoute::Tcp("pg".into())));
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(*deploy_calls.lock().await, 2);
+
+        stop.cancel();
+        watcher.await.expect("watcher finished");
     }
 }

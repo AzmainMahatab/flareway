@@ -54,9 +54,13 @@ pub struct Profile {
     pub program: String,
     pub user: Option<String>,
     pub identity: Option<String>,
-    // Why: existing managed profiles omit this optional path and must still render byte for byte.
+    // Why: existing managed profiles omit optional auth paths and must still render byte for byte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<String>,
     pub syntax: CommandSyntax,
 }
 
@@ -70,9 +74,12 @@ impl Profile {
         if let Some(identity) = &self.identity {
             validate_path_argument(identity)?;
         }
-        if let Some(path) = &self.secret_file {
-            validate_path_argument(path)?;
+        let mut credentials = 0u8;
+        for field in [&self.secret_file, &self.token_file, &self.key_file].into_iter().flatten() {
+            validate_path_argument(field)?;
+            credentials += 1;
         }
+        ensure!(credentials <= 1, "SSH profile may store at most one carrier credential file");
         Ok(target)
     }
 
@@ -92,6 +99,10 @@ impl Profile {
         let mut command = format!("{program} proxy {url}");
         if let Some(path) = &self.secret_file {
             write!(command, " --tcp-secret-file {}", command_argument(path, self.syntax)?)?;
+        } else if let Some(path) = &self.token_file {
+            write!(command, " --token-file {}", command_argument(path, self.syntax)?)?;
+        } else if let Some(path) = &self.key_file {
+            write!(command, " --key-file {}", command_argument(path, self.syntax)?)?;
         }
         let command = command.replace('%', "%%");
         writeln!(text, "    ProxyCommand {command}")?;
@@ -320,6 +331,8 @@ mod tests {
             user: Some("dev user".into()),
             identity: Some("/keys/my % key".into()),
             secret_file: None,
+            token_file: None,
+            key_file: None,
             syntax: CommandSyntax::Posix,
         }
     }

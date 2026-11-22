@@ -40,8 +40,16 @@ are exempt.
   the shared secret before they reach the tunnel. It complements application/SSH authentication; it does not replace it.
   Optional **`--ssh-secret-file PATH`** on `serve` overrides `/.flareway/ssh` only while keeping `--tcp` on
   `--tcp-secret-file`. Distribute secret files over a secure channel and keep them private.
+- **`--access-policy PATH`** validates Ed25519 capability tokens (`x-flareway-carrier-token`) and client public-key
+  proof-of-possession headers (`x-flareway-carrier-pop`, `±30 s` window, per-isolate nonce replay guard) at the
+  Worker, optionally coexisting with `--tcp-secret-file`. Only **public** verification keys and compact revocations
+  (`ACCESS_POLICY`, max 5000 bytes) are deployed to Cloudflare; private issuer keys (`flareway keygen`) never leave local
+  admin hosts. `serve` watches the policy file every 1 s, enforces revocations at the connector immediately before
+  Cloudflare's Worker update finishes propagating, cancels active matching sessions, and logs carrier events in
+  `<log-dir>/audit.log.<UTC-date>`.
 
-Origins never receive flareway's authentication headers or cookies, in any mode.
+Origins never receive flareway's authentication headers (`x-flareway-relay-*`, `x-flareway-tcp-secret`,
+`x-flareway-carrier-*`, `x-flareway-client-sub|auth|jti|kid|iat`) or owned cookies, in any mode.
 
 ## Credentials and local state
 

@@ -116,3 +116,19 @@ impl PrivateFiles {
         Ok(())
     }
 }
+
+/// Atomically writes `contents` to `path` via a synced same-directory temporary file.
+pub fn write_atomic(path: &std::path::Path, contents: &[u8], private: bool) -> anyhow::Result<()> {
+    use std::io::Write;
+    let abs = std::path::absolute(path).context("resolving output path")?;
+    let parent = abs.parent().context("output path has no parent directory")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("creating parent directory {}", parent.display()))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).context("creating temporary file")?;
+    if private {
+        PrivateFiles::resolve()?.protect(file.path()).context("protecting private file")?;
+    }
+    file.write_all(contents).with_context(|| format!("writing {}", path.display()))?;
+    file.as_file().sync_all().with_context(|| format!("syncing {}", path.display()))?;
+    file.persist(path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}

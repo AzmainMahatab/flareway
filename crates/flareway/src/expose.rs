@@ -5,15 +5,13 @@ use std::str::FromStr;
 
 use anyhow::Context;
 use clap::Args;
+use flareway_auth::carrier::{CarrierRoute, validate_tcp_name};
 use flareway_edge::ingress::{Ingress, PathPrefix};
-use flareway_edge::service::{HttpOrigin, READY_PATH, SSH_PATH, Service, TCP_PATH_PREFIX, TcpOrigin};
+use flareway_edge::service::{HttpOrigin, READY_PATH, SSH_PATH, Service, SessionRegistry, TCP_PATH_PREFIX, TcpOrigin};
 use http::uri::Scheme;
 use http::{StatusCode, Uri};
 
 use crate::origin::OriginAddr;
-
-// Why: TCP route names are single URL path segments under /.flareway/tcp/<name>.
-const MAX_TCP_NAME: usize = 63;
 
 /// A named TCP route exposed under `/.flareway/tcp/<name>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,16 +21,11 @@ impl FromStr for TcpName {
     type Err = anyhow::Error;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
-        let valid = !input.is_empty()
-            && input.len() <= MAX_TCP_NAME
-            && input.chars().all(allowed)
-            && !input.starts_with('-')
-            && !input.ends_with('-');
-        anyhow::ensure!(
-            valid,
-            "{input:?} is not a valid TCP route name: use 1-63 lowercase letters, digits and inner hyphens"
-        );
+        validate_tcp_name(input).map_err(|_| {
+            anyhow::anyhow!(
+                "{input:?} is not a valid TCP route name: use 1-63 lowercase letters, digits and inner hyphens"
+            )
+        })?;
         Ok(Self(input.to_owned()))
     }
 }
@@ -67,11 +60,12 @@ impl FromStr for TcpRoute {
     }
 }
 
-/// Which shared-secret flags apply to announced client commands.
+/// Which carrier authentication flags apply to announced client commands.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AnnouncementSecrets {
     pub ssh: bool,
     pub tcp: bool,
+    pub access_policy: bool,
 }
 
 #[derive(Args)]
@@ -103,19 +97,24 @@ impl ExposeArgs {
     }
 
     pub fn ingress(&self) -> anyhow::Result<Ingress> {
+        self.ingress_with_sessions(None)
+    }
+
+    pub fn ingress_with_sessions(&self, sessions: Option<&SessionRegistry>) -> anyhow::Result<Ingress> {
         self.validate()?;
         let mut ingress = Ingress::default()
             .route(prefix(READY_PATH), Service::Status(StatusCode::NO_CONTENT))
             // Why: keep unconfigured /.flareway/tcp/* names on 404 instead of falling through to --http.
             .route(prefix(TCP_PATH_PREFIX), Service::Status(StatusCode::NOT_FOUND));
         if let Some(ssh) = &self.ssh {
-            ingress = ingress.route(prefix(SSH_PATH), Service::TcpOverWebSocket(TcpOrigin::new(ssh.socket_address())));
+            ingress = ingress.route(prefix(SSH_PATH), tcp_service(ssh.socket_address(), CarrierRoute::Ssh, sessions));
         }
         for route in &self.tcp {
             let route_path = format!("{TCP_PATH_PREFIX}/{}", route.name);
             let path = PathPrefix::new(&route_path)
                 .expect("invariant: TCP route names are single path segments without slashes");
-            ingress = ingress.route(path, Service::TcpOverWebSocket(TcpOrigin::new(route.origin.socket_address())));
+            let tcp_route = CarrierRoute::Tcp(route.name.as_str().to_owned());
+            ingress = ingress.route(path, tcp_service(route.origin.socket_address(), tcp_route, sessions));
         }
         if let Some(http) = &self.http {
             ingress = ingress.fallback(Service::Http(HttpOrigin::new(http.authority().clone())));
@@ -132,19 +131,37 @@ impl ExposeArgs {
             lines.push(format!("HTTP: {base_url}"));
         }
         if self.ssh.is_some() {
-            let secret_option = if secrets.ssh { " --tcp-secret-file PATH" } else { "" };
-            lines.push(format!("SSH:  ssh -o ProxyCommand=\"flareway proxy %h{secret_option}\" <user>@{host}"));
+            let auth_option = auth_flag_hint(secrets.ssh, secrets.access_policy);
+            lines.push(format!("SSH:  ssh -o ProxyCommand=\"flareway proxy %h{auth_option}\" <user>@{host}"));
         }
         for route in &self.tcp {
-            let secret_option = if secrets.tcp { " --tcp-secret-file PATH" } else { "" };
+            let auth_option = auth_flag_hint(secrets.tcp, secrets.access_policy);
             lines.push(format!(
-                "TCP ({}): flareway forward {host}/{} --listen {}{secret_option}",
+                "TCP ({}): flareway forward {host}/{} --listen {}{auth_option}",
                 route.name,
                 route.name,
                 route.origin.port()
             ));
         }
         Ok(lines)
+    }
+}
+
+fn tcp_service(addr: String, route: CarrierRoute, sessions: Option<&SessionRegistry>) -> Service {
+    let mut origin = TcpOrigin::new(addr, route);
+    if let Some(sessions) = sessions {
+        origin = origin.with_sessions(sessions.clone());
+    }
+    Service::TcpOverWebSocket(origin)
+}
+
+fn auth_flag_hint(shared_secret: bool, access_policy: bool) -> &'static str {
+    if shared_secret {
+        " --tcp-secret-file PATH"
+    } else if access_policy {
+        " --key-file PATH"
+    } else {
+        ""
     }
 }
 
@@ -212,10 +229,19 @@ mod tests {
                 "TCP (pg): flareway forward mybox.example.workers.dev/pg --listen 5432",
             ]
         );
-        let protected = expose.announcement(&url, AnnouncementSecrets { ssh: true, tcp: false }).expect("ssh only");
+        let protected = expose
+            .announcement(&url, AnnouncementSecrets { ssh: true, tcp: false, access_policy: false })
+            .expect("ssh only");
         assert!(protected[0].contains("--tcp-secret-file PATH"));
         assert!(!protected[1].contains("--tcp-secret-file"));
-        let both = expose.announcement(&url, AnnouncementSecrets { ssh: true, tcp: true }).expect("both");
+        let policy_only = expose
+            .announcement(&url, AnnouncementSecrets { ssh: false, tcp: false, access_policy: true })
+            .expect("policy");
+        assert!(policy_only[0].contains("--key-file PATH"));
+        assert!(policy_only[1].contains("--key-file PATH"));
+        let both = expose
+            .announcement(&url, AnnouncementSecrets { ssh: true, tcp: true, access_policy: false })
+            .expect("both");
         assert!(both[0].contains("--tcp-secret-file PATH"));
         assert!(both[1].contains("--tcp-secret-file PATH"));
     }
