@@ -247,7 +247,7 @@ mod tests {
                 tunnel_id: uuid::Uuid::from_u128(1),
                 secret: vec![1],
             }),
-            identity: Arc::new(ClientIdentity::for_this_process(Protocol::Quic)),
+            identity: Arc::new(ClientIdentity::for_this_process()),
             ingress: Arc::new(Ingress::default()),
         };
         let dial = Dial { conn_index: 0, edge: listener.local_addr().expect("address"), previous_attempts: 0 };

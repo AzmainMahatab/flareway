@@ -56,8 +56,9 @@
   start with a six-byte data or RPC signature. Data streams then carry version `01`, a Cap'n Proto ConnectRequest,
   and body bytes terminated by FIN. ConnectResponse metadata carries status and repeated headers; 101 stays 101.
   Metadata frames are capped at 1 MiB. QUIC configuration RPC acknowledges versions while keeping ingress local.
-- **Advertised features:** `allow_remote_config`, `serialized_headers`, and `support_quic_eof` on QUIC only.
-  No datagram or private-network features are advertised; inbound unidirectional streams and datagrams are disabled.
+- **Advertised features:** none at registration (matching `cloudflared` 2026.11.1 `TUN-10904`; the edge universally
+  enables serialized headers, remote config acknowledgements and QUIC EOF). No datagram or private-network features are
+  advertised; inbound unidirectional streams and datagrams are disabled.
 
 For the full reverse-engineered reference (Cap'n Proto layouts, quick-tunnel limits, the relay design, the OTP
 bridge), see [docs/research/feasibility.md](docs/research/feasibility.md).

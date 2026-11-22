@@ -17,7 +17,7 @@ beside the references. Ordinary CI has no Cloudflare account or inbox credential
 
 ## Upstream drift
 
-The baseline is cloudflared `059f86a8ddde4f0d71fc97e85dc58522d8baa43a`, the revision reviewed for ADR 010.
+The baseline is cloudflared `518d7f7969b764df628bb4b1088f0f154901dc4e` (Release `2026.11.1`), reviewed for R26.
 Watched sources cover registration/control, HTTP/2 headers, QUIC selection/framing/half-close, feature flags,
 discovery, embedded Cloudflare roots, Cap'n Proto schemas, configuration RPC and quick-tunnel broker authentication.
 Entire protocol/broker directories are included where new files could affect the contract.

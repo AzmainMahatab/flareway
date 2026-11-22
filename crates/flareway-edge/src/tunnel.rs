@@ -93,17 +93,15 @@ pub async fn run(
         tls: edge_client_config(protocol),
         protocol,
         credentials: Arc::new(config.credentials),
-        identity: Arc::new(ClientIdentity::for_this_process(protocol)),
+        identity: Arc::new(ClientIdentity::for_this_process()),
         ingress: Arc::new(config.ingress),
     });
     let fallback = (config.protocol == ProtocolMode::Auto).then(|| {
-        let mut identity = (*connector.identity).clone();
-        identity.protocol = Protocol::Http2;
         Arc::new(Connector {
             tls: edge_client_config(Protocol::Http2),
             protocol: Protocol::Http2,
             credentials: Arc::clone(&connector.credentials),
-            identity: Arc::new(identity),
+            identity: Arc::clone(&connector.identity),
             ingress: Arc::clone(&connector.ingress),
         })
     });
@@ -304,6 +302,7 @@ mod tests {
                 should_retry
             }));
         }
+        assert!(!should_fallback(&EdgeError::DuplicateConnection));
         assert!(should_fallback(&EdgeError::Timeout("the edge QUIC handshake")));
         assert!(should_fallback(&EdgeError::Io(std::io::Error::new(
             std::io::ErrorKind::NetworkUnreachable,
@@ -320,23 +319,21 @@ mod tests {
         let edges = discover(IpVersion::V4).await.expect("edge discovery");
         let credentials = Arc::new(quick.credentials);
         let ingress = Arc::new(Ingress::default());
-        let identity = ClientIdentity::for_this_process(Protocol::Quic);
-        let mut h2_identity = identity.clone();
-        h2_identity.protocol = Protocol::Http2;
+        let identity = Arc::new(ClientIdentity::for_this_process());
         let mut tls = (*edge_client_config(Protocol::Quic)).clone();
         tls.alpn_protocols = vec![b"flareway-test-incompatible".to_vec()];
         let connector = Arc::new(Connector {
             tls: Arc::new(tls),
             protocol: Protocol::Quic,
             credentials: Arc::clone(&credentials),
-            identity: Arc::new(identity),
+            identity: Arc::clone(&identity),
             ingress: Arc::clone(&ingress),
         });
         let fallback = Arc::new(Connector {
             tls: edge_client_config(Protocol::Http2),
             protocol: Protocol::Http2,
             credentials,
-            identity: Arc::new(h2_identity),
+            identity,
             ingress,
         });
         let stop = CancellationToken::new();

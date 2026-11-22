@@ -11,14 +11,9 @@ use uuid::Uuid;
 use crate::EdgeError;
 use crate::credentials::TunnelCredentials;
 use crate::rpc::{ImportId, RpcConn};
-use crate::tunnel::Protocol;
 
 const REGISTER_CONNECTION: u16 = 0;
 const UNREGISTER_CONNECTION: u16 = 1;
-
-/// Features shared by both transports. Datagram features are never advertised.
-pub const FEATURES: &[&str] = &["allow_remote_config", "serialized_headers"];
-const QUIC_FEATURES: &[&str] = &["allow_remote_config", "serialized_headers", "support_quic_eof"];
 
 /// How this connector introduces itself; one identity per process, shared by all its connections.
 #[derive(Debug, Clone)]
@@ -26,17 +21,15 @@ pub struct ClientIdentity {
     pub client_id: Uuid,
     pub version: String,
     pub arch: String,
-    pub protocol: Protocol,
 }
 
 impl ClientIdentity {
     #[must_use]
-    pub fn for_this_process(protocol: Protocol) -> Self {
+    pub fn for_this_process() -> Self {
         Self {
             client_id: Uuid::new_v4(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             arch: format!("{}_{}", std::env::consts::OS, std::env::consts::ARCH),
-            protocol,
         }
     }
 }
@@ -103,15 +96,9 @@ fn fill_register_params(
         client.set_client_id(request.identity.client_id.as_bytes());
         client.set_version(request.identity.version.as_str());
         client.set_arch(request.identity.arch.as_str());
-        let advertised = match request.identity.protocol {
-            Protocol::Http2 => FEATURES,
-            Protocol::Quic => QUIC_FEATURES,
-        };
-        let count = u32::try_from(advertised.len()).expect("invariant: the feature list is tiny");
-        let mut features = client.init_features(count);
-        for (slot, feature) in (0..count).zip(advertised) {
-            features.set(slot, *feature);
-        }
+        // Why: cloudflared TUN-10904 (2026.11.1) stopped advertising serialized_headers, allow_remote_config,
+        // and support_quic_eof because the edge universally enables them; datagrams remain unadvertised.
+        client.init_features(0);
     }
     let local_ip = match request.origin_local_ip {
         IpAddr::V4(v4) => v4.octets().to_vec(),
@@ -127,9 +114,15 @@ fn parse_connection_response(response: connection_response::Reader<'_>) -> Resul
     match response.get_result().which().map_err(capnp::Error::from)? {
         connection_response::result::Error(err) => {
             let err = err?;
+            let cause = err.get_cause()?.to_string()?;
+            // Why: cloudflared treats EDUPCONN as a retryable duplicate-connection error before checking shouldRetry,
+            // so the supervisor rotates to another edge IP instead of aborting the tunnel.
+            if cause == "EDUPCONN" {
+                return Err(EdgeError::DuplicateConnection);
+            }
             let retry_ns = u64::try_from(err.get_retry_after()).unwrap_or(0);
             Err(EdgeError::Registration {
-                cause: err.get_cause()?.to_string()?,
+                cause,
                 retry_after: (retry_ns > 0).then(|| Duration::from_nanos(retry_ns)),
                 should_retry: err.get_should_retry(),
             })
@@ -153,12 +146,7 @@ mod tests {
     use capnp::message::Builder;
 
     fn identity() -> ClientIdentity {
-        ClientIdentity {
-            client_id: Uuid::from_u128(1),
-            version: "0.1.0".into(),
-            arch: "linux_x86_64".into(),
-            protocol: Protocol::Http2,
-        }
+        ClientIdentity { client_id: Uuid::from_u128(1), version: "0.1.0".into(), arch: "linux_x86_64".into() }
     }
 
     #[test]
@@ -193,7 +181,7 @@ mod tests {
             .iter()
             .map(|f| f.expect("text").to_str().expect("utf-8"))
             .collect();
-        assert_eq!(features, FEATURES);
+        assert!(features.is_empty());
         assert_eq!(client.get_arch().expect("arch").to_str().expect("utf-8"), "linux_x86_64");
     }
 
@@ -215,32 +203,23 @@ mod tests {
     }
 
     #[test]
-    fn only_quic_advertises_request_eof_and_neither_transport_advertises_datagrams() {
+    fn encodes_no_deprecated_legacy_or_datagram_features() {
         let credentials =
             TunnelCredentials { account_tag: "acct".into(), tunnel_id: Uuid::from_u128(9), secret: vec![1] };
-        for protocol in [Protocol::Http2, Protocol::Quic] {
-            let identity = ClientIdentity::for_this_process(protocol);
-            let request = RegistrationRequest {
-                credentials: &credentials,
-                conn_index: 0,
-                identity: &identity,
-                origin_local_ip: IpAddr::from([127, 0, 0, 1]),
-                previous_attempts: 0,
-            };
-            let mut message = Builder::new_default();
-            fill_register_params(message.init_root(), &request);
-            let params: registration_server::register_connection_params::Reader<'_> =
-                message.get_root_as_reader().expect("params");
-            let client = params.get_options().expect("options").get_client().expect("client");
-            let features: Vec<_> = client
-                .get_features()
-                .expect("features")
-                .iter()
-                .map(|value| value.expect("value").to_str().expect("text"))
-                .collect();
-            assert_eq!(features.contains(&"support_quic_eof"), protocol == Protocol::Quic);
-            assert!(features.iter().all(|feature| !feature.starts_with("support_datagram")));
-        }
+        let identity = ClientIdentity::for_this_process();
+        let request = RegistrationRequest {
+            credentials: &credentials,
+            conn_index: 0,
+            identity: &identity,
+            origin_local_ip: IpAddr::from([127, 0, 0, 1]),
+            previous_attempts: 0,
+        };
+        let mut message = Builder::new_default();
+        fill_register_params(message.init_root(), &request);
+        let params: registration_server::register_connection_params::Reader<'_> =
+            message.get_root_as_reader().expect("params");
+        let client = params.get_options().expect("options").get_client().expect("client");
+        assert_eq!(client.get_features().expect("features").len(), 0);
     }
 
     #[test]
@@ -275,5 +254,19 @@ mod tests {
             // Why: live edges requested retries for 31 s before returning the same cause as a terminal refusal.
             assert_eq!(error.is_retryable(), should_retry);
         }
+    }
+
+    #[test]
+    fn duplicate_connection_is_retryable_even_when_edge_clears_should_retry() {
+        let mut builder = Builder::new_default();
+        {
+            let root = builder.init_root::<connection_response::Builder<'_>>();
+            let mut err = root.init_result().init_error();
+            err.set_cause("EDUPCONN");
+            err.set_should_retry(false);
+        }
+        let err = parse_connection_response(builder.get_root_as_reader().expect("readable")).expect_err("duplicate");
+        assert!(matches!(err, EdgeError::DuplicateConnection));
+        assert!(err.is_retryable());
     }
 }

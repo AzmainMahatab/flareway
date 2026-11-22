@@ -8,7 +8,7 @@ Each item is one line saying what done means; decisions, notes and verification 
 
 - [x] R2 Lint and dry-run the workflows locally — actionlint passes on all four workflow files and the local gates pass [details](docs/roadmap/R2.md#r2-lint-and-dry-run-the-workflows-locally)
 - [~] R3 Execute hosted CI, drift, live-edge and release matrices — CI is green on Linux/Windows/macOS, release archives build (static musl, verified checksums) and drift fails on a deliberate source difference [details](docs/roadmap/R3.md#r3-execute-hosted-ci-drift-live-edge-and-release-matrices)
-- [ ] R26 Review cloudflared upstream drift and advance baseline — inspect the upstream `cloudflared` changes since `059f86a`, adapt code or tests if needed, and update `CLOUDFLARED_BASELINE` so the weekly drift job passes [details](docs/roadmap/R26.md#r26-review-cloudflared-upstream-drift-and-advance-baseline)
+- [x] R26 Review cloudflared upstream drift and advance baseline — inspect the upstream `cloudflared` changes since `059f86a`, adapt code or tests if needed, and update `CLOUDFLARED_BASELINE` so the weekly drift job passes [details](docs/roadmap/R26.md#r26-review-cloudflared-upstream-drift-and-advance-baseline)
 - [ ] R1 Choose a project license — a `LICENSE` file exists, README states it, and release archives include it [details](docs/roadmap/R1.md#r1-choose-a-project-license)
 - [ ] R5 Publish v0.1.0 — remote configured, tag pushed, GitHub Release carries the archives and checksums produced by R3 [details](docs/roadmap/R5.md#r5-publish-v010)
 - [~] R4 Install documentation — README has an Install section (release archive, `cargo install --git`) and upgrade/uninstall notes [details](docs/roadmap/R4.md#r4-install-documentation)
@@ -36,6 +36,7 @@ Each item is one line saying what done means; decisions, notes and verification 
 - [x] R6 Retry initial edge discovery — a transient DNS/network failure at startup retries with backoff instead of exiting [details](docs/roadmap/R6.md#r6-retry-initial-edge-discovery)
 - [x] R7 Retry transient provisioning and API failures — quick-tunnel provisioning and Cloudflare API 5xx/transport errors retry with bounded backoff; 4xx refusals stay fatal [details](docs/roadmap/R7.md#r7-retry-transient-provisioning-and-api-failures)
 - [x] R9 Reconnect jitter — match `github.com/cloudflare/backoff`'s jitter distribution in `tunnel::retry_delay` so HA connections and connectors do not reconnect in lockstep [details](docs/roadmap/R9.md#r9-reconnect-jitter)
+- [x] R27 Rotate edge address on EDUPCONN registration refusal — treat the edge's `EDUPCONN` response as a retryable address-rotation error rather than a terminal refusal [details](docs/roadmap/R27.md#r27-rotate-edge-address-on-edupconn-registration-refusal)
 - [ ] R11 Measure QUIC against HTTP/2 — throughput/CPU numbers and a UDP packet-drop fallback test recorded in ADR 010 [details](docs/roadmap/R11.md#r11-measure-quic-against-http2)
 - [ ] R10 Linux and macOS runtime verification — live `serve`/`quick`/`proxy`, SSH aliases and QUIC run on both platforms [details](docs/roadmap/R10.md#r10-linux-and-macos-runtime-verification)
 - [?] R8 Resolve the relay 502 colo anomaly — reproduce with `x-flareway-offline-reason`, then fix or document the cause [details](docs/roadmap/R8.md#r8-resolve-the-relay-502-colo-anomaly)

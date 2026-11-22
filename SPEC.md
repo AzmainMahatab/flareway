@@ -213,11 +213,12 @@ the cancellation path used by Ctrl-C; it does not inject a Windows console signa
 
 ## Wire contract with the edge
 
-The connector follows `cloudflared` 2026.9.3 for HTTP/2 and commit `059f86a8ddde4f0d71fc97e85dc58522d8baa43a`
-for QUIC. See ARCHITECTURE.md, ADR 010 and docs/research/feasibility.md §4.
+The connector follows `cloudflared` 2026.11.1 (commit `518d7f7969b764df628bb4b1088f0f154901dc4e`).
+See ARCHITECTURE.md, ADR 010 and docs/research/feasibility.md §4.
 
 **Deviations, all deliberate:**
-- Features are `allow_remote_config`, `serialized_headers`, and `support_quic_eof` on QUIC only.
+- Registration advertises no legacy or datagram features (matching `cloudflared` 2026.11.1 `TUN-10904`; the edge
+  universally enables serialized headers, remote config acknowledgements and QUIC EOF).
 - The client version is flareway's own semver; the edge doesn't enforce it.
 - Remote configuration pushes are acknowledged, not applied.
 - Origin responses drop the `transfer-encoding` and `keep-alive` headers, which the Go client never exposes.

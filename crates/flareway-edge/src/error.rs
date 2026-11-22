@@ -52,6 +52,9 @@ pub enum EdgeError {
     #[error("edge refused the connection registration: {cause}")]
     Registration { cause: String, retry_after: Option<Duration>, should_retry: bool },
 
+    #[error("already connected to this edge server; trying another address")]
+    DuplicateConnection,
+
     #[error("timed out waiting for {0}")]
     Timeout(&'static str),
 

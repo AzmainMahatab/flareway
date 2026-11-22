@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Why: this is the source revision reviewed for native QUIC and the current broker contracts (ADR 010).
-  CLOUDFLARED_BASELINE: 059f86a8ddde4f0d71fc97e85dc58522d8baa43a
+  # Why: this is the source revision reviewed for Release 2026.11.1 and TUN-10904 (R26).
+  CLOUDFLARED_BASELINE: 518d7f7969b764df628bb4b1088f0f154901dc4e
 
 jobs:
   drift:

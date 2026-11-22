@@ -390,7 +390,7 @@ mod tests {
                 tunnel_id: uuid::Uuid::from_u128(1),
                 secret: vec![1],
             }),
-            identity: Arc::new(ClientIdentity::for_this_process(Protocol::Http2)),
+            identity: Arc::new(ClientIdentity::for_this_process()),
             ingress: Arc::new(Ingress::default()),
         };
         let shutdown = CancellationToken::new();
