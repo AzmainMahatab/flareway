@@ -155,8 +155,10 @@ prevent different processes acquiring different lock inodes. External editors do
 
 Control characters, Host patterns, malformed metadata, modified managed content, moved/duplicated Include markers,
 symlink files and nonregular files fail explicitly. Include paths reject glob/percent characters and `${...}`;
-identity and secret-file paths reject `${...}`. Proxy arguments use the platform's command grammar and literal percents are
-escaped for OpenSSH. Config/Include files are atomically replaced from synced, protected temporary files. Unix
+identity and secret-file paths reject `${...}`. On Windows, managed SSH paths use forward slashes (`X:/...`,
+`//server/share/...`), drive-letter `Include` directives list both `"X:/..."` and `"/x/..."` so Windows OpenSSH and
+Git for Windows (MSYS) OpenSSH both load the managed file once, and Windows proxy arguments refuse `$`, `` ` ``, `\`,
+and `"` (preventing MSYS `/bin/sh -c` expansion while preserving `CreateProcessW` double-quoting). On Unix, proxy arguments use POSIX single quoting. Literal percents are escaped for OpenSSH. Config/Include files are atomically replaced from synced, protected temporary files. Unix
 files use `0600`; Windows ACL inheritance is removed, with full access for the current user, SYSTEM and
 Administrators. Newly created Unix config directories use `0700`; existing parent directory permissions are preserved.
 

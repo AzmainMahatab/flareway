@@ -4,7 +4,7 @@
 
 - Rust: `rust-toolchain.toml` pins the compiler, rustfmt and Clippy; rustup installs them on first use.
 - Bun runs the relay Worker's runtime tests (`crates/flareway-relay`).
-- OpenSSH is needed by the SSH alias tests (Windows: Windows OpenSSH first on `PATH`; see [docs/TESTING.md](docs/TESTING.md)).
+- OpenSSH is needed by the SSH alias tests (on Windows, the CLI suite exercises `ssh` on `PATH` alongside built-in Windows OpenSSH and Git for Windows MSYS OpenSSH; see [docs/TESTING.md](docs/TESTING.md)).
 - `uv` runs the Python live-test driver in `tools/`.
 
 ## Before committing

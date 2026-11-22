@@ -121,9 +121,11 @@ flareway ssh remove mybox
 prepends an Include directive. `--config PATH` selects an isolated config; `--program PATH` selects the proxy
 executable, otherwise its current absolute path is saved. Removing the last alias restores the original config.
 Existing unmanaged text is preserved. Edited managed files and symlink config files are refused. Unix files use
-`0600`; Windows files grant access to the current user, SYSTEM and Administrators. Config paths cannot contain
-glob characters, percent characters or `${...}` expansions; executable and identity paths can contain spaces and
-literal percent signs. The ordinary test suite requires an installed OpenSSH client for its configuration checks.
+`0600`; Windows files grant access to the current user, SYSTEM and Administrators. Both Windows OpenSSH and Git for
+Windows (Git Bash MSYS OpenSSH) are supported. Config paths cannot contain glob characters, percent characters or
+`${...}` expansions; executable and identity paths can contain spaces and literal percent signs (on Windows, proxy
+command arguments cannot contain `$`, `` ` `` or `"`). The ordinary test suite requires an installed OpenSSH client
+for its configuration checks.
 
 `flareway status` lists the tunnels saved on this machine and whether a connector is running for each.
 

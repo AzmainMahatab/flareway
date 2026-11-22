@@ -58,9 +58,10 @@ curl -sI https://NAME.SUBDOMAIN.workers.dev/ | grep -i x-flareway-offline-reason
 **`flareway proxy` fails with HTTP 403:** the relay requires an SSH shared secret (its response body is
 `SSH secret required`). Pass `--ssh-secret-file` with the same secret as the server's.
 
-**`ssh mybox` ignores the alias on Windows:** Git Bash runs its own MSYS OpenSSH, which cannot read the Windows
-path of the managed `Include`. Use Windows OpenSSH (`C:\Windows\System32\OpenSSH\ssh.exe`, or PowerShell's
-`ssh`) until this is supported (ROADMAP R14).
+**`ssh add` refuses a path on Windows or a pre-existing alias does not work in Git Bash:** Windows OpenSSH and Git
+Bash's MSYS OpenSSH share the same `Include` file (`Include "X:/..." "/x/..."`); if an alias was created by an older
+build, remove and re-add it so both path forms are written. Windows proxy arguments reject `$`, `` ` ``, `\` and `"`, and
+SSH config paths reject `%`, globs and `${...}`.
 
 **`ssh -v` shows the connection closing right after it starts:** run `FLAREWAY_LOG=debug ssh ...` to see the
 proxy's own log on stderr, and check that the server's `--ssh` address is the local sshd.

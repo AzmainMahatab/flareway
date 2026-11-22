@@ -58,7 +58,12 @@ pub fn ssh_path_text(path: &std::path::Path) -> anyhow::Result<String> {
         normalized.extend(components);
         normalized
     };
-    path.to_str().map(str::to_owned).context("SSH paths must be UTF-8")
+    let text = path.to_str().map(str::to_owned).context("SSH paths must be UTF-8")?;
+    // Why: forward slashes work across both Windows OpenSSH and Git for Windows (MSYS) OpenSSH while
+    // eliminating backslashes that MSYS `/bin/sh -c` would interpret as escapes in ProxyCommand.
+    #[cfg(windows)]
+    let text = text.replace('\\', "/");
+    Ok(text)
 }
 
 pub fn command_syntax() -> crate::ssh_config::CommandSyntax {

@@ -125,25 +125,14 @@ fn command_argument(value: &str, syntax: CommandSyntax) -> anyhow::Result<String
     match syntax {
         CommandSyntax::Posix => Ok(format!("'{}'", value.replace('\'', "'\\''"))),
         CommandSyntax::Windows => {
-            // Why: Windows argv doubles backslashes before quotes and the closing delimiter.
-            let mut argument = String::from("\"");
-            let mut slashes = 0;
-            for c in value.chars() {
-                if c == '\\' {
-                    slashes += 1;
-                    continue;
-                }
-                if c == '"' {
-                    argument.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
-                } else {
-                    argument.extend(std::iter::repeat_n('\\', slashes));
-                }
-                argument.push(c);
-                slashes = 0;
-            }
-            argument.extend(std::iter::repeat_n('\\', slashes * 2));
-            argument.push('"');
-            Ok(argument)
+            // Why: Windows OpenSSH runs ProxyCommand via CreateProcessW (requiring double quotes), while
+            // Git for Windows (MSYS) OpenSSH runs it through /bin/sh -c (which interprets $, `, \ and " inside
+            // double quotes). Refusing those four characters keeps every argument identical across both clients.
+            ensure!(
+                !value.contains(['$', '`', '\\', '"']),
+                "Windows SSH proxy arguments cannot contain '$', '`', '\\' or '\"' across Windows OpenSSH and Git for Windows OpenSSH"
+            );
+            Ok(format!("\"{value}\""))
         }
     }
 }
@@ -174,16 +163,32 @@ fn parse_profiles(text: &str) -> anyhow::Result<Profiles> {
     Ok(profiles)
 }
 
+fn msys_drive_path(path: &str) -> Option<String> {
+    let &[drive, b':', b'/', ..] = path.as_bytes() else {
+        return None;
+    };
+    drive.is_ascii_alphabetic().then(|| format!("/{}{}", char::from(drive).to_ascii_lowercase(), &path[2..]))
+}
+
 fn include_prefix(path: &Path) -> anyhow::Result<String> {
-    let path = crate::platform::ssh_path_text(path)?;
-    validate_path_argument(&path)?;
+    include_prefix_for_text(&crate::platform::ssh_path_text(path)?)
+}
+
+fn include_prefix_for_text(path: &str) -> anyhow::Result<String> {
+    validate_path_argument(path)?;
     ensure!(!path.contains(['*', '?', '[', ']']), "SSH include paths cannot contain glob characters");
     // Why: OpenSSH 9.5 treats Include percents literally, while newer releases expand tokens; neither encoding is portable.
     ensure!(
         !path.contains('%'),
         "SSH config paths cannot contain percent characters across supported OpenSSH versions"
     );
-    Ok(format!("{INCLUDE_MARKER}Include {}\n", config_argument(&path, false)?))
+    let include = match msys_drive_path(path) {
+        // Why: Windows OpenSSH requires drive letters while Git for Windows (MSYS) OpenSSH only reads `/drive/...`;
+        // each skips the foreign syntax, so listing both loads the file once in every OpenSSH client.
+        Some(msys) => format!("{} {}", config_argument(path, false)?, config_argument(&msys, false)?),
+        None => config_argument(path, false)?,
+    };
+    Ok(format!("{INCLUDE_MARKER}Include {include}\n"))
 }
 
 fn original_config<'a>(text: &'a str, prefix: &str) -> anyhow::Result<&'a str> {
@@ -348,8 +353,30 @@ mod tests {
     #[test]
     fn quotes_shell_metacharacters_for_both_command_grammars() {
         assert_eq!(command_argument("a'b;$HOME", CommandSyntax::Posix).expect("quote"), "'a'\\''b;$HOME'");
-        assert_eq!(command_argument("a b\\", CommandSyntax::Windows).expect("quote"), "\"a b\\\\\"");
-        assert_eq!(command_argument("a\\\"b", CommandSyntax::Windows).expect("quote"), "\"a\\\\\\\"b\"");
+        assert_eq!(command_argument("a b ' & ;", CommandSyntax::Windows).expect("quote"), "\"a b ' & ;\"");
+        for rejected in ["a$var", "a`id`", "a\\b", "a\"b"] {
+            assert!(command_argument(rejected, CommandSyntax::Windows).is_err(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn include_prefix_pairs_windows_drive_paths_with_msys_paths() {
+        assert_eq!(
+            include_prefix_for_text("C:/Users/dev/.ssh/config with spaces.flareway").expect("drive"),
+            "# flareway managed include\nInclude \"C:/Users/dev/.ssh/config with spaces.flareway\" \"/c/Users/dev/.ssh/config with spaces.flareway\"\n"
+        );
+        assert_eq!(
+            include_prefix_for_text("D:/config.flareway").expect("drive root"),
+            "# flareway managed include\nInclude \"D:/config.flareway\" \"/d/config.flareway\"\n"
+        );
+        assert_eq!(
+            include_prefix_for_text("//server/share/config.flareway").expect("unc"),
+            "# flareway managed include\nInclude \"//server/share/config.flareway\"\n"
+        );
+        assert_eq!(
+            include_prefix_for_text("/home/dev/.ssh/config.flareway").expect("posix"),
+            "# flareway managed include\nInclude \"/home/dev/.ssh/config.flareway\"\n"
+        );
     }
 
     #[test]

@@ -10,8 +10,8 @@ bun install --cwd ./crates/flareway-relay --frozen-lockfile
 bun test --cwd ./crates/flareway-relay
 ```
 
-On Windows, run the Rust suite from PowerShell or another shell whose first `ssh` on `PATH` is Windows OpenSSH.
-Git Bash puts its MSYS OpenSSH first, which ignores the Windows-path `Include` that the SSH alias test relies on.
+On Windows, the Rust CLI suite works from both PowerShell (Windows OpenSSH) and Git Bash (MSYS OpenSSH); `tests/cli.rs`
+discovers and verifies every installed Windows OpenSSH and Git for Windows MSYS OpenSSH client alongside `ssh` on `PATH`.
 
 ## Real-network tests
 

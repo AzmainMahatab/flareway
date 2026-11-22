@@ -17,7 +17,7 @@ Each item is one line saying what done means; decisions, notes and verification 
 ## Security and platform
 
 - [x] R13 Security document — `SECURITY.md` states the threat model (relay proof, quick-host bypass, token scope, OTP limits) and how to report issues [details](docs/roadmap/R13.md#r13-security-document)
-- [ ] R14 Git for Windows OpenSSH — `ssh add` produces Include paths that MSYS OpenSSH (Git Bash's `ssh`) also reads, or refuses with a clear message [details](docs/roadmap/R14.md#r14-git-for-windows-openssh)
+- [x] R14 Git for Windows OpenSSH — `ssh add` produces Include paths that MSYS OpenSSH (Git Bash's `ssh`) also reads, or refuses with a clear message [details](docs/roadmap/R14.md#r14-git-for-windows-openssh)
 - [ ] R12 Native Windows ACLs — replace the `whoami.exe`/`icacls.exe` subprocesses (resolved through `PATH`, run on every state save) with the Win32 security API through a maintained crate, with an identical resulting ACL [details](docs/roadmap/R12.md#r12-native-windows-acls)
 
 ## Features
@@ -50,7 +50,7 @@ Each item is one line saying what done means; decisions, notes and verification 
 ## Side quests
 
 - [x] S1 Duplicate CI runs — `ci.yml` triggers on pushes to every branch and on `pull_request`, running PR branch matrices twice [details](docs/roadmap/S1.md#s1-duplicate-ci-runs)
-- [ ] S2 CLI test depends on which `ssh` is first on `PATH` — `managed_profiles_work_with_real_openssh_and_restore_personal_config` fails under Git Bash MSYS OpenSSH and passes with Windows OpenSSH [details](docs/roadmap/S2.md#s2-cli-test-depends-on-which-ssh-is-first-on-path)
+- [x] S2 CLI test depends on which `ssh` is first on `PATH` — `managed_profiles_work_with_real_openssh_and_restore_personal_config` fails under Git Bash MSYS OpenSSH and passes with Windows OpenSSH [details](docs/roadmap/S2.md#s2-cli-test-depends-on-which-ssh-is-first-on-path)
 - [x] S3 Long lines inside `tokio::select!` — rustfmt skips macro bodies; `connection.rs:136-138` and `quic_connection.rs:152,167` exceed 120 columns [details](docs/roadmap/S3.md#s3-long-lines-inside-tokioselect)
 - [x] S4 Token maps keyed by raw secrets — `flow.rs` keys pending, ticket and session maps by a SHA-256 digest with constant-time `Secret` equality instead of `BTreeMap<Secret, _>` [details](docs/roadmap/S4.md#s4-token-maps-keyed-by-raw-secrets)
 - [x] S5 Readiness probe rebuilds its HTTP client — `ready.rs` builds a new `reqwest::Client` (TLS roots included) every 2 s probe [details](docs/roadmap/S5.md#s5-readiness-probe-rebuilds-its-http-client)
