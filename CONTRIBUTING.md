@@ -34,7 +34,7 @@ Update the documents a change affects in the same commit:
 | [SPEC.md](SPEC.md) | Exact command, wire and state contracts |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Crates, modules and concurrency model |
 | [docs/adr/](docs/adr/) | Architectural decisions and their evidence |
-| [ROADMAP.md](ROADMAP.md) | Open and finished work items |
+| [ROADMAP.md](ROADMAP.md) & [docs/roadmap/](docs/roadmap/) | One-line work items and their detailed notes and verification |
 | [CHANGELOG.md](CHANGELOG.md) | User-visible changes per release |
 
 ## Protocol changes

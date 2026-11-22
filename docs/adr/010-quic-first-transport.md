@@ -53,6 +53,6 @@ Loopback QUIC tests use quinn with generated, trusted test certificates and real
 read cancellation, abnormal/normal control closure and response resets. Pure wire tests cover bounds, invalid
 metadata, duplicate fields, repeated headers, binary header values and configuration acknowledgements.
 
-Real-edge verification and remaining limits are recorded in [ROADMAP.md](../../ROADMAP.md) (phase 7). The fallback experiment
+Real-edge verification and remaining limits are recorded in [docs/roadmap/phases.md](../roadmap/phases.md) (phase 7). The fallback experiment
 offers an incompatible ALPN to the real edge; it does not claim to reproduce a firewall dropping UDP packets.
 The phase-6 real browser OTP login is retained as prior evidence; this phase's auth-mode test sends no mail.

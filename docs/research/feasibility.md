@@ -1,6 +1,6 @@
-# Handoff: SSH over a fixed, free HTTPS URL (successor to pyflared)
+# Research and feasibility: SSH over a fixed, free HTTPS URL
 
-> Research and feasibility handoff, written 2026-09-23 at the end of a research-only session.
+> Research and feasibility notes, recorded 2026-09-23 prior to implementation.
 > The project name and repo aren't chosen yet. Read this whole file before writing code: it records the decisions, the
 > reasons for them, the reverse-engineered protocol, and live test results you would otherwise have to redo.
 
@@ -117,8 +117,8 @@ Our spike matched release 2026.9.1. The key files:
   `argotunnel`. Pre-flight probes use `probe.cftunnel.com`.
 - **Root CAs:** the system pool **plus** the Cloudflare Origin CA roots embedded in `tlsconfig/cloudflare_ca.go`.
   The edge certificate is issued by "CloudFlare Origin SSL ECC Certificate Authority", with SAN `*.cftunnel.com`, so
-  the embedded roots are required. There are 3 PEMs. A copy is at `scratch/spike/cloudflare_roots.pem` in the old
-  pyflared checkout.
+  the embedded roots are required. There are 3 PEMs. The vendored PEMs are tracked in
+  [crates/flareway-edge/certs/cloudflare-roots.pem](../../crates/flareway-edge/certs/cloudflare-roots.pem).
 - **Observed:** TLS 1.3, `TLS_AES_128_GCM_SHA256`.
 - **Post-quantum:** cloudflared prefers `X25519MLKEM768` for QUIC and HTTP/2 (TUN-10413). rustls supports it. The
   `postquantum` feature flag is optional.
@@ -201,7 +201,7 @@ rpc.capnp:
 - **Recommendation:** in Rust, use the `capnp` crate to generate code from the vendored `.capnp` schemas.
   - **Don't use `capnp-rpc`:** libcfd notes its futures aren't `Send`.
   - Hand-roll the tiny RPC state machine (bootstrap, call, return, finish), the way libcfd's `rpc/` crate does.
-  - Or hand-roll the whole codec: the Python spike did it in about 250 lines (`scratch/spike/capnp_mini.py`).
+  - Or hand-roll the whole codec (the initial local Python spike did it in about 250 lines).
 
 ### 4.5 Gotchas found
 
@@ -314,7 +314,7 @@ Named tunnel REST calls, used only in the rejected option B test: `POST /account
 | Pure-Python connector (stdlib ssl + h2 + hand-written capnp) → trycloudflare quick tunnel | **Registered first try**; a public GET was served by Python, and serialized headers passed through |
 | libcfd (Rust, QUIC via quinn) quick-tunnel example | **Works**; release binary 4.97 MB |
 | B: Worker → `<uuid>.cfargotunnel.com` | **403 error 1102**, a dead end |
-| B2 (2026-09-24): every bypass variant (`test_b2_bypass.py`), with the origin recording hits | **0 origin hits.** fetch over https or http → 530 **1016**. `resolveOverride` via our own workers.dev host → 404 **1042**. Private v6 IP + `Host` → 403 **1003**. `connect()` TLS socket → cancelled (sockets to Cloudflare IPs are blocked by design). Conclusion: the edge only routes to a tunnel for hostnames proxied from a zone in the same account; Workers VPC is the only route without a zone. |
+| B2 (2026-09-24): every bypass variant (local bypass probe), with the origin recording hits | **0 origin hits.** fetch over https or http → 530 **1016**. `resolveOverride` via our own workers.dev host → 404 **1042**. Private v6 IP + `Host` → 403 **1003**. `connect()` TLS socket → cancelled (sockets to Cloudflare IPs are blocked by design). Conclusion: the edge only routes to a tunnel for hostnames proxied from a zone in the same account; Workers VPC is the only route without a zone. |
 | A: relay → quick tunnel, HTTP | Works |
 | A: WebSocket | Works (`echo:ping`) |
 | A: SSE | Buffered (all events arrive at the end), **caused by the quick tunnel itself** (control run without a Worker gave the same result) |
@@ -345,7 +345,7 @@ Named tunnel REST calls, used only in the rejected option B test: `POST /account
 
 ---
 
-### 8.1 Reusing quick-tunnel credentials (`test_c_quick_reuse.py`, 2026-09-24)
+### 8.1 Reusing quick-tunnel credentials (2026-09-24)
 
 - The `{id, secret, account_tag}` returned by `POST api.trycloudflare.com/tunnel` can be saved and used to reconnect
   (`cloudflared tunnel run --credentials-file …`, or our own connector) under the **same hostname**.
@@ -356,7 +356,7 @@ Named tunnel REST calls, used only in the rejected option B test: `POST /account
   (a network blip or reboot keeps the same backend, with no Worker re-upload). If registration fails with
   "Tunnel not found", provision a new quick tunnel and re-point the Worker.
 
-### 8.2 OTP-protected quick tunnels (`test_d_otp_probe.py`, 2026-09-24)
+### 8.2 OTP-protected quick tunnels (2026-09-24)
 
 - **Shipped** in cloudflared 2026.9.3 as `--allowed-mail a@b.com,*@corp.com`; provisioning uses the body
   `{"auth_mode":"otp"}`.
@@ -377,7 +377,7 @@ Named tunnel REST calls, used only in the rejected option B test: `POST /account
   then redirect to workers.dev with a one-time ticket that the Worker turns into a cookie.
 - **Unverified:** broker behaviour after a real login, and whether it serves any trycloudflare hostname. A full
   test needs a real email and the user entering the code.
-- **Live login results** (2026-09-24, `test_d_otp_live.py`, real email, user entering the code):
+- **Live login results** (2026-09-24, local live OTP probe, real email, user entering the code):
   - **Direct link, normal window: works.** `callback_authorized` → `session_valid` → the origin was reached. The
     connector strips its auth cookies before forwarding, so the origin saw `cookies=[]`.
   - **Direct link, incognito window: fails.** `callback_rejected`, "0 authentication-state cookies": the
@@ -388,7 +388,7 @@ Named tunnel REST calls, used only in the rejected option B test: `POST /account
   - **Conclusion:** stock OTP can't sit behind the relay. If we want email-OTP on the fixed URL, our connector must
     keep login state server-side and bridge back to workers.dev (see above), or the Worker must own authentication.
     Either way, also design for private-window cookie blocking.
-- **Option A proven** (2026-09-25, `scratch/live/test_e_otp_bridge.py`, pure-Python connector, incognito window):
+- **Option A proven** (2026-09-25, local pure-Python OTP bridge spike, incognito window):
   email-OTP on the fixed workers.dev URL, through the relay, with no cloudflared involved.
   - The trace in order: `BEGIN` (302 to the broker, plus a `wp_pending_<state>` cookie on workers.dev) →
     `CALLBACK verified` (ES256 JWT via JWKS `broker-key-2026-08`; iss, aud, type, `callback_host`, state and email all
@@ -495,38 +495,14 @@ There's no migration or compatibility work.
 
 ## 13. Artifacts and credentials
 
-- **All test code lives in the old pyflared checkout, under `scratch/`.** That directory is git-ignored and local only.
-  Copy it along if you want it.
-  - `scratch/spike/`: pure-Python connector spike.
-    - `quick_tunnel.py`: end-to-end quick tunnel.
-    - `capnp_mini.py`: hand-written Cap'n Proto codec.
-    - `probe_edge.py`: SRV lookup and TLS probe.
-    - `cloudflare_roots.pem`.
-  - `scratch/live/`: live Cloudflare tests.
-    - `cf.py`: REST helper.
-    - `harness.py`: origin, cloudflared runner, probes.
-    - `test_b_cfargotunnel.py`, `test_a_relay.py`, `test_a_sse_control.py`, `test_a_ssh_like.py`, `test_a_bulk.py`,
-      `test_a_duplex.py`, `test_a_duplex_direct.py`, `test_a_sftp.py`.
-    - `99_list_leftovers.py [--delete]`: removes any `pyflared-test-*` resources.
-    - `logs/`.
-- **`scratch/token.txt` holds a live account API token plus R2 S3 credentials. Never copy it into a repo.** The user
-  was advised to revoke the `claude` token after testing. Note that this token got a **403 on the Workers VPC
-  directory API**.
-- **All test resources were deleted** from the Cloudflare account. Verified with `99_list_leftovers.py`.
+- The initial Python spike scripts and live probes were kept locally outside version control and are superseded by
+  the Rust workspace and [tools/live_relay.py](../../tools/live_relay.py).
+- Live Cloudflare API tokens are kept locally outside the repository and are never committed.
+- All disposable spike resources were removed from the test account.
 
 ---
 
-## 14. How the user likes to work (observed)
-
-- Deep research before building. During feasibility spikes, code quality doesn't matter; the language and even the
-  project name may change.
-- Perpetual pre-release mindset: breaking changes are welcome, and there are no compatibility shims.
-- Wants free and permanent solutions only. A beta that is "free for now" is a non-starter.
-- Treats SSH over HTTPS as the product, not as a workaround.
-
----
-
-## 15. Key external links
+## 14. Key external links
 
 - **cloudflared:** https://github.com/cloudflare/cloudflared
 - **libcfd:** https://github.com/apersomany/libcfd (reference only, no license)

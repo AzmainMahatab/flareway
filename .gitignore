@@ -2,5 +2,4 @@
 
 # Local spikes, live tests, logs and credentials
 /scratch/
-/.agents/
 node_modules/

@@ -3,7 +3,7 @@
 ```
  client machine                       Cloudflare                                   server machine
 ┌──────────────────┐  wss (HTTPS)  ┌────────────────────────┐   QUIC or HTTP/2      ┌──────────────────────────┐
-│ ssh ─stdin/out─► │ ───────────►  │ relay Worker (phase 3) │                        │ flareway connector       │
+│ ssh ─stdin/out─► │ ───────────►  │ relay Worker           │                        │ flareway connector       │
 │ flareway proxy   │               │ <name>.<sub>.workers   │  fetch(TARGET)         │  flareway-edge           │
 │                  │               │ .dev ─────────────────►│ quick tunnel ────────► │  /.flareway/ssh ─► sshd  │
 └──────────────────┘               └────────────────────────┘ <x>.trycloudflare.com  │  /*  ─► localhost:HTTP   │

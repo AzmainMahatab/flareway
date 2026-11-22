@@ -59,5 +59,4 @@
 
 See [ROADMAP.md](ROADMAP.md) for the full list. Highlights:
 - Execute the workflows, verify platform release builds and publish a first release.
-- Retry transient startup failures (edge discovery, provisioning, Cloudflare API) instead of exiting.
-- Run as a background service, a `status` command, generic TCP forwarding and multiple HTTP routes.
+- Run as a background service, generic TCP forwarding, multiple HTTP routes, a configuration file, automatic edge IP family selection and health reporting.

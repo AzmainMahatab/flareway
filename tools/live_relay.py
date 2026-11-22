@@ -4,7 +4,7 @@
 # ///
 """Run the opt-in relay recovery test with disposable HTTP/SSH/SFTP origins.
 
-Usage: uv run tools/live_relay.py --token-file ./scratch/token.txt
+Usage: uv run tools/live_relay.py --token-file PATH_TO_TOKEN_FILE
 Account credentials reach cargo's environment only. The Rust test deletes its exact test Worker.
 """
 
@@ -461,7 +461,11 @@ async def run(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--token-file", type=Path, required=True)
-    parser.add_argument("--log-dir", type=Path, default=Path("scratch/resilience/live"))
+    parser.add_argument(
+        "--log-dir",
+        type=Path,
+        default=Path(tempfile.gettempdir()) / "flareway-live-relay",
+    )
     parser.add_argument(
         "--auth",
         action="store_true",

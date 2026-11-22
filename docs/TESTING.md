@@ -38,14 +38,16 @@ its path, then verifies alias removal restores the original config. Cleanup chec
 an intentionally untagged disposable Worker, token-file authentication, deletion and repeated deletion.
 
 ```sh
-uv run tools/live_relay.py --token-file ./scratch/token.txt
-uv run tools/live_relay.py --token-file ./scratch/token.txt --protocol quic
+uv run tools/live_relay.py --token-file PATH_TO_TOKEN_FILE
+uv run tools/live_relay.py --token-file PATH_TO_TOKEN_FILE --protocol quic
 ```
 
-The token file must contain `Account ID` and `Your API Token` labels, each followed by its value. Credentials
+The token file is kept locally outside version control and must contain `Account ID` and `Your API Token` labels,
+each followed by its value. Credentials
 are passed in the test process's environment. The test uses temporary state and origins, deletes its exact
-Worker after success or a reported test failure, and verifies deletion. Logs default to
-`scratch/resilience/live`; an abrupt process termination can leave the Worker named in those logs for manual
+Worker after success or a reported test failure, and verifies deletion. Logs default to a
+`flareway-live-relay` directory under the system temp directory (override with `--log-dir`); an abrupt process
+termination can leave the Worker named in those logs for manual
 cleanup. This test requires explicit account authorization and remains ignored by the ordinary suite.
 
 The authentication variant verifies public → SSH-secret → OTP → public mode on the same URL, rejects
@@ -53,7 +55,7 @@ missing/wrong SSH secrets and direct quick-host access, and checks real SSH/SFTP
 in each mode. Cloudflare's settings API must confirm the encrypted bindings disappear when protection is disabled:
 
 ```sh
-uv run tools/live_relay.py --token-file ./scratch/token.txt --auth
+uv run tools/live_relay.py --token-file PATH_TO_TOKEN_FILE --auth
 ```
 
 It sends no email. Signature, claim, cookie, browser-binding, replay and expiry tests run automatically in the

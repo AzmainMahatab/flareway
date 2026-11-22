@@ -7,7 +7,7 @@ flareway is a single Rust binary:
 - On the machine you want to reach, it **is** the tunnel connector. It speaks Cloudflare's edge protocol natively.
 - On the machine you connect from, it is the SSH `ProxyCommand` that carries SSH over HTTPS WebSockets.
 
-> Status: pre-release, built in phases (see [ROADMAP.md](ROADMAP.md)).
+> Status: pre-release (see [ROADMAP.md](ROADMAP.md)).
 
 ## Install
 

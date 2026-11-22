@@ -1,7 +1,6 @@
 # Build and integration automation
 
-The phase-8 workflow files are implemented locally. They have not been linted, executed on GitHub or used to
-build release artifacts yet. The completed phase-7 checks remain the latest executed verification of the application.
+The workflow files pass local linting ([R2](roadmap/R2.md#r2-lint-and-dry-run-the-workflows-locally)); hosted execution and release verification remain open under [R3](roadmap/R3.md#r3-execute-hosted-ci-drift-live-edge-and-release-matrices) and [R5](roadmap/R5.md#r5-publish-v010) in [ROADMAP.md](../ROADMAP.md).
 
 ## Workflows
 
