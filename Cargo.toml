@@ -10,7 +10,7 @@ publish = false
 repository = "https://github.com/AzmainMahatab/flareway"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

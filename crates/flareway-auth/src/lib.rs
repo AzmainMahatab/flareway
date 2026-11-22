@@ -1,5 +1,7 @@
 //! Authentication decisions independent of the edge transport and browser runtime.
 
+#![forbid(unsafe_code)]
+
 pub mod broker;
 pub mod cookies;
 pub mod flow;

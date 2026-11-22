@@ -15,7 +15,7 @@ affect (for example the live edge tests after touching `flareway-edge`) and say 
 
 ## Conventions
 
-- Workspace lints forbid `unsafe` and deny `unwrap`; `expect` states the invariant it relies on.
+- Workspace lints deny `unsafe` (`#![forbid(unsafe_code)]` on `flareway-auth`, `flareway-edge` and `flareway-relay`, with `#[allow(unsafe_code)]` isolated to Windows ACL FFI in `crates/flareway/src/platform/windows_acl.rs`) and deny `unwrap`; `expect` states the invariant it relies on.
 - Errors are typed in libraries (`thiserror`) and carry context in the binary (`anyhow`).
 - Diagnostics go through `tracing`; stdout carries only data output (URL announcements, the proxy's SSH stream,
   generated completions and manual page).

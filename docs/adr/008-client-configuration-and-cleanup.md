@@ -24,8 +24,8 @@ silently producing a missing Include. Identity and executable paths retain liter
 Hold an OS lock on a separate persistent file. Write a private, synced temporary file in the target directory and
 atomically replace each config file. Add writes the Include target first; final removal removes its reference first.
 There is no atomic two-file transaction, so repeats recover an interrupted operation. Unix files use mode `0600`;
-Windows uses `whoami` CSV to resolve the current SID and `icacls` to remove inherited grants on newly created files,
-then grants the user, SYSTEM and Administrators full access. Platform queries stay outside profile rendering.
+Windows removes inherited grants on newly created files and grants the current user, SYSTEM and Administrators full
+access (via native Win32 security APIs as of R12, replacing the initial `whoami`/`icacls` subprocesses). Platform queries stay outside profile rendering.
 
 Cleanup requires an exact validated Worker name and the same local lock as `serve`. Inspect Cloudflare's script
 list and require the `flareway` tag for that exact name. Absence is a valid terminal result. Delete without `force`,
@@ -49,6 +49,6 @@ secret-file path and render it into the proxy command with the same argument and
 ## References
 
 - [OpenSSH configuration, Include, ProxyCommand and tokens](https://man.openbsd.org/ssh_config)
-- [Windows icacls](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls)
+- [Win32 SetNamedSecurityInfoW and SDDL](https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-setnamedsecurityinfow)
 - [Cloudflare list scripts](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/list/)
 - [Cloudflare delete Worker](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/delete/)

@@ -36,7 +36,12 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = "1.26.1"
 
 [target.'cfg(windows)'.dependencies]
-csv = "1.4.0"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tokio = { version = "1.53.1", features = ["test-util", "process", "net"] }

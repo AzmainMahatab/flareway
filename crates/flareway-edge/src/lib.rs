@@ -4,6 +4,8 @@
 //! roots, QUIC with custom metadata or HTTP/2 in which the connector plays the server role, Cap'n Proto registration
 //! RPC on the control stream, and proxying of edge streams to local origin services.
 
+#![forbid(unsafe_code)]
+
 pub mod carrier;
 mod connection;
 pub mod credentials;

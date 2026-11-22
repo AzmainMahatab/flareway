@@ -1,5 +1,8 @@
 //! Platform paths and file permissions for local state.
 
+#[cfg(windows)]
+mod windows_acl;
+
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -80,7 +83,7 @@ pub fn command_syntax() -> crate::ssh_config::CommandSyntax {
 /// Owner-only permissions for newly created tunnel state and SSH config files, applied before they hold data.
 pub struct PrivateFiles {
     #[cfg(windows)]
-    sid: String,
+    acl: windows_acl::WindowsAcl,
 }
 
 impl PrivateFiles {
@@ -91,17 +94,7 @@ impl PrivateFiles {
     pub fn resolve() -> anyhow::Result<Self> {
         #[cfg(windows)]
         {
-            let output = std::process::Command::new("whoami.exe").args(["/user", "/fo", "csv", "/nh"]).output()?;
-            anyhow::ensure!(output.status.success(), "whoami failed: {}", String::from_utf8_lossy(&output.stderr));
-            let mut reader = csv::ReaderBuilder::new().has_headers(false).from_reader(output.stdout.as_slice());
-            let rows = reader.byte_records().collect::<Result<Vec<_>, _>>()?;
-            anyhow::ensure!(rows.len() == 1 && rows[0].len() == 2, "whoami returned an unexpected user record");
-            let sid = std::str::from_utf8(&rows[0][1])?.to_owned();
-            anyhow::ensure!(
-                sid.starts_with("S-1-") && sid.bytes().all(|b| b.is_ascii_digit() || b == b'S' || b == b'-'),
-                "whoami returned an invalid SID"
-            );
-            Ok(Self { sid })
+            Ok(Self { acl: windows_acl::WindowsAcl::resolve()? })
         }
         #[cfg(not(windows))]
         {
@@ -109,24 +102,11 @@ impl PrivateFiles {
         }
     }
 
-    #[cfg_attr(not(windows), expect(clippy::unused_self, reason = "Windows reads the cached owner SID from self"))]
+    #[cfg_attr(not(windows), expect(clippy::unused_self, reason = "Windows reads the cached DACL from self"))]
     pub fn protect(&self, path: &std::path::Path) -> anyhow::Result<()> {
         #[cfg(windows)]
         {
-            // Why: new tempfile ACLs only inherit grants; remove inheritance and grant the owner and trusted system accounts.
-            let output = std::process::Command::new("icacls.exe")
-                .arg(path)
-                .arg("/inheritance:r")
-                .arg("/grant:r")
-                .arg(format!("*{}:F", self.sid))
-                .args(["*S-1-5-18:F", "*S-1-5-32-544:F"])
-                .output()?;
-            anyhow::ensure!(
-                output.status.success(),
-                "setting private file permissions failed: {} {}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            self.acl.protect(path)?;
         }
         #[cfg(unix)]
         {

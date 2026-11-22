@@ -18,7 +18,7 @@ Each item is one line saying what done means; decisions, notes and verification 
 
 - [x] R13 Security document — `SECURITY.md` states the threat model (relay proof, quick-host bypass, token scope, OTP limits) and how to report issues [details](docs/roadmap/R13.md#r13-security-document)
 - [x] R14 Git for Windows OpenSSH — `ssh add` produces Include paths that MSYS OpenSSH (Git Bash's `ssh`) also reads, or refuses with a clear message [details](docs/roadmap/R14.md#r14-git-for-windows-openssh)
-- [ ] R12 Native Windows ACLs — replace the `whoami.exe`/`icacls.exe` subprocesses (resolved through `PATH`, run on every state save) with the Win32 security API through a maintained crate, with an identical resulting ACL [details](docs/roadmap/R12.md#r12-native-windows-acls)
+- [x] R12 Native Windows ACLs — replace the `whoami.exe`/`icacls.exe` subprocesses (resolved through `PATH`, run on every state save) with the Win32 security API through a maintained crate, with an identical resulting ACL [details](docs/roadmap/R12.md#r12-native-windows-acls)
 
 ## Features
 
