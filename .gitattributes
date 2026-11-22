@@ -1,1 +1,7 @@
+# Every file Git detects as text is stored and checked out with LF, whatever
+# core.autocrlf says. Binary detection is Git's own (a NUL byte in the first 8000).
 * text=auto eol=lf
+
+# Why: cmd.exe mis-parses an LF-only batch file.
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
