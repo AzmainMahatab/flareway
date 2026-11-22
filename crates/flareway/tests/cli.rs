@@ -59,6 +59,14 @@ async fn ssh_options(config: &std::path::Path, host: &str) -> String {
     format!("{}\n", String::from_utf8(output.stdout).expect("SSH options").lines().collect::<Vec<_>>().join("\n"))
 }
 
+fn ssh_option_values<'a>(options: &'a str, key: &str) -> Vec<&'a str> {
+    options
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter_map(|(name, value)| (name == key).then_some(value))
+        .collect()
+}
+
 #[tokio::test]
 async fn managed_profiles_work_with_real_openssh_and_restore_personal_config() {
     use std::ffi::OsStr;
@@ -91,13 +99,18 @@ async fn managed_profiles_work_with_real_openssh_and_restore_personal_config() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains("Error reading the log directory"));
     }
     let options = ssh_options(&config, "box").await;
-    assert!(options.contains("hostname box.example.workers.dev\n"), "{options}");
-    assert!(options.contains("user dev-user\n"), "{options}");
-    assert!(options.contains("proxycommand ") && options.contains("custom%%2Fssh?q=%%20"), "{options}");
-    assert!(options.contains("key with spaces"), "{options}");
+    assert_eq!(ssh_option_values(&options, "hostname"), vec!["box.example.workers.dev"], "{options}");
+    assert_eq!(ssh_option_values(&options, "user"), vec!["dev-user"], "{options}");
+    let proxy = ssh_option_values(&options, "proxycommand");
+    assert!(proxy.len() == 1 && proxy[0].contains("custom%%2Fssh?q=%%20"), "{options}");
+    assert!(
+        ssh_option_values(&options, "identityfile").iter().any(|path| path.contains("key with spaces")),
+        "{options}"
+    );
     let personal = ssh_options(&config, "personal").await;
-    assert!(personal.contains("hostname personal.example\n") && personal.contains("user global-user\n"), "{personal}");
-    assert!(!personal.contains("proxycommand "), "{personal}");
+    assert_eq!(ssh_option_values(&personal, "hostname"), vec!["personal.example"], "{personal}");
+    assert_eq!(ssh_option_values(&personal, "user"), vec!["global-user"], "{personal}");
+    assert!(ssh_option_values(&personal, "proxycommand").is_empty(), "{personal}");
     for _ in 0..2 {
         let output = run_cli(
             directory.path(),
