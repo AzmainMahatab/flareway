@@ -10,7 +10,7 @@ Each item is one line saying what done means; decisions, notes and verification 
 - [x] R3 Execute hosted CI, drift, live-edge and release matrices — CI is green on Linux/Windows/macOS, release archives build (static musl, verified checksums) and drift fails on a deliberate source difference [details](docs/roadmap/R3.md#r3-execute-hosted-ci-drift-live-edge-and-release-matrices)
 - [x] R26 Review cloudflared upstream drift and advance baseline — inspect the upstream `cloudflared` changes since `059f86a`, adapt code or tests if needed, and update `CLOUDFLARED_BASELINE` so the weekly drift job passes [details](docs/roadmap/R26.md#r26-review-cloudflared-upstream-drift-and-advance-baseline)
 - [x] R1 Choose a project license — a `LICENSE` file exists, README states it, and release archives include it [details](docs/roadmap/R1.md#r1-choose-a-project-license)
-- [~] R28 Adopt trusted-repo baseline — MPL-2.0, LF line endings, cargo-deny with clean lockfile, Dependabot, release.yml with provenance/smoke scripts, and green hosted CI [details](docs/roadmap/R28.md#r28-adopt-trusted-repo-baseline)
+- [x] R28 Adopt trusted-repo baseline — MPL-2.0, LF line endings, cargo-deny with clean lockfile, Dependabot, release.yml with provenance/smoke scripts, and green hosted CI [details](docs/roadmap/R28.md#r28-adopt-trusted-repo-baseline)
 - [ ] R5 Publish v0.1.0 — remote configured, tag pushed, GitHub Release carries the archives and checksums produced by R3 [details](docs/roadmap/R5.md#r5-publish-v010)
 - [~] R4 Install documentation — README has an Install section (release archive, `cargo install --git`) and upgrade/uninstall notes [details](docs/roadmap/R4.md#r4-install-documentation)
 
