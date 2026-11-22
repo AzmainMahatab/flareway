@@ -1,6 +1,6 @@
 # Build and integration automation
 
-The workflow files pass local linting ([R2](roadmap/R2.md#r2-lint-and-dry-run-the-workflows-locally)); hosted execution and release verification remain open under [R3](roadmap/R3.md#r3-execute-hosted-ci-drift-live-edge-and-release-matrices) and [R5](roadmap/R5.md#r5-publish-v010) in [ROADMAP.md](../ROADMAP.md).
+The workflow files pass local linting ([R2](roadmap/R2.md#r2-lint-and-dry-run-the-workflows-locally)) and hosted CI, live-edge, drift detection, and release-archive verification passed on `review/status-roadmap` ([R3](roadmap/R3.md#r3-execute-hosted-ci-drift-live-edge-and-release-matrices), run `45063538097`); license selection ([R1](roadmap/R1.md#r1-choose-a-project-license)) and tagged release publication ([R5](roadmap/R5.md#r5-publish-v010)) remain open in [ROADMAP.md](../ROADMAP.md).
 
 ## Workflows
 
@@ -65,7 +65,4 @@ No Git remote or secrets were configured while writing these workflows.
 
 ## Remaining verification
 
-Run actionlint and the local gates, then execute the CI and release matrices on hosted runners. Inspect native
-musl linkage, archive contents/checksums and the binary smoke-test results. Exercise the drift workflow with both
-an unchanged reviewed revision and a deliberate source difference, and confirm live test failures propagate to
-the job result. These checks were deferred, so no cross-platform build or workflow success is claimed yet.
+Hosted `release-builds.yml` run `45063538097` on `review/status-roadmap` (`5853f53`) passed all 5 CI jobs and built all 4 release target archives with verified SHA-256 checksums, required docs/completions/man page contents, static Linux musl ELF binaries (`pt_interp=False`, `dt_needed=0`), and a passing `flareway.exe --version` smoke check ([R3](roadmap/R3.md#r3-execute-hosted-ci-drift-live-edge-and-release-matrices)). Earlier `review/status-roadmap` and `main` runs verified `Live Cloudflare edge` (`39714637828`, `43873069305`) and `Cloudflared drift` pass/fail behavior (`39714634349`/`40305952099` passing; `41445976626`/`42621602663`/`43870621972` failing on upstream drift). Tagged GitHub Release publication remains open under [R5](roadmap/R5.md#r5-publish-v010) after [R1](roadmap/R1.md#r1-choose-a-project-license).
