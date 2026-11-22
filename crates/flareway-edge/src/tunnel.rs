@@ -7,12 +7,12 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::EdgeError;
 use crate::connection::{Connector, Dial};
 use crate::credentials::TunnelCredentials;
-use crate::discovery::{EdgeAddresses, IpVersion, discover};
+use crate::discovery::{EdgeAddresses, IpFamily, IpVersion, discover};
 use crate::ingress::Ingress;
 use crate::registration::ClientIdentity;
 use crate::tls::edge_client_config;
@@ -72,7 +72,7 @@ impl TunnelConfig {
             credentials,
             ingress,
             ha_connections: DEFAULT_HA_CONNECTIONS,
-            ip_version: IpVersion::V4,
+            ip_version: IpVersion::Auto,
             protocol: ProtocolMode::Auto,
         }
     }
@@ -111,7 +111,7 @@ pub async fn run(
         let keeper = Keeper {
             connector: Arc::clone(&connector),
             fallback: fallback.clone(),
-            addresses: AddressCycle::undiscovered(conn_index),
+            policy: DialPolicy::undiscovered(conn_index, config.protocol),
             ip_version: config.ip_version,
             conn_index,
             events: events.clone(),
@@ -140,7 +140,7 @@ pub async fn run(
 struct Keeper {
     connector: Arc<Connector>,
     fallback: Option<Arc<Connector>>,
-    addresses: AddressCycle,
+    policy: DialPolicy,
     ip_version: IpVersion,
     conn_index: u8,
     events: mpsc::UnboundedSender<TunnelEvent>,
@@ -149,27 +149,29 @@ struct Keeper {
 
 impl Keeper {
     async fn run(mut self) -> Result<(), EdgeError> {
-        let mut failures: u32 = 0;
         loop {
             if self.stop.is_cancelled() {
                 return Ok(());
             }
-            if self.addresses.exhausted() {
-                let refreshed = tokio::select! {
+            if self.policy.exhausted() {
+                let discovered = tokio::select! {
                     biased;
                     () = self.stop.cancelled() => return Ok(()),
-                    result = self.addresses.refresh(discover(self.ip_version)) => result,
+                    result = discover(self.ip_version) => result,
                 };
-                if let Err(err) = refreshed {
-                    failures = failures.saturating_add(1);
-                    self.wait_to_retry(&err, failures).await;
-                    continue;
+                match discovered {
+                    Ok(edges) => self.policy.apply_discovery(edges),
+                    Err(err) => {
+                        let failures = self.policy.record_discovery_failure();
+                        self.wait_to_retry(&err, failures).await;
+                        continue;
+                    }
                 }
             }
             let dial = Dial {
                 conn_index: self.conn_index,
-                edge: self.addresses.current(),
-                previous_attempts: u8::try_from(failures).unwrap_or(u8::MAX),
+                edge: self.policy.current(),
+                previous_attempts: self.policy.previous_attempts(),
             };
             let end = self.connector.run(&dial, &self.events, &self.stop).await;
             if self.stop.is_cancelled() {
@@ -180,20 +182,24 @@ impl Keeper {
                 Err(err) if !err.is_retryable() => return Err(err),
                 Err(err) => err,
             };
-            if should_fallback(&err)
-                && let Some(fallback) = self.fallback.take()
-            {
-                warn!(conn_index = self.conn_index, %err, "QUIC unavailable; switching this connection to HTTP/2");
-                self.connector = fallback;
-                // Why: retry the same edge over TCP before changing addresses; the UDP path may be blocked.
-                continue;
+            match self.policy.on_connection_end(end.registered, &err) {
+                NextAction::SwitchFamily { from, to } => {
+                    info!(
+                        conn_index = self.conn_index,
+                        ?from,
+                        ?to,
+                        %err,
+                        "edge IP family unavailable; trying alternate family"
+                    );
+                }
+                NextAction::SwitchToHttp2 => {
+                    warn!(conn_index = self.conn_index, %err, "QUIC unavailable; switching this connection to HTTP/2");
+                    self.connector =
+                        self.fallback.take().expect("invariant: SwitchToHttp2 only fires when fallback exists");
+                    // Why: retry the same edge over TCP before changing addresses; the UDP path may be blocked.
+                }
+                NextAction::WaitRetry { failures } => self.wait_to_retry(&err, failures).await,
             }
-            if end.registered {
-                failures = 0;
-            }
-            failures = failures.saturating_add(1);
-            self.addresses.failed(end.registered);
-            self.wait_to_retry(&err, failures).await;
         }
     }
 
@@ -223,52 +229,222 @@ fn should_fallback(error: &EdgeError) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackStage {
+    TryAlternateFamily,
+    AlternateFamilyTried,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextAction {
+    SwitchFamily { from: IpFamily, to: IpFamily },
+    SwitchToHttp2,
+    WaitRetry { failures: u32 },
+}
+
+/// Coordinates per-connection IP family fallback, QUIC-to-HTTP/2 fallback, backoff count and rediscovery.
+struct DialPolicy {
+    addresses: AddressCycle,
+    has_protocol_fallback: bool,
+    stage: FallbackStage,
+    failures: u32,
+}
+
+impl DialPolicy {
+    fn undiscovered(conn_index: u8, protocol_mode: ProtocolMode) -> Self {
+        Self {
+            addresses: AddressCycle::undiscovered(conn_index),
+            has_protocol_fallback: protocol_mode == ProtocolMode::Auto,
+            stage: FallbackStage::TryAlternateFamily,
+            failures: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_edges(edges: EdgeAddresses, conn_index: u8, protocol_mode: ProtocolMode) -> Self {
+        let mut policy = Self::undiscovered(conn_index, protocol_mode);
+        policy.apply_discovery(edges);
+        policy
+    }
+
+    fn current(&self) -> SocketAddr {
+        self.addresses.current()
+    }
+
+    fn exhausted(&self) -> bool {
+        self.addresses.exhausted()
+    }
+
+    fn previous_attempts(&self) -> u8 {
+        u8::try_from(self.failures).unwrap_or(u8::MAX)
+    }
+
+    fn apply_discovery(&mut self, edges: EdgeAddresses) {
+        self.addresses.apply(edges);
+        self.stage = FallbackStage::TryAlternateFamily;
+    }
+
+    fn record_discovery_failure(&mut self) -> u32 {
+        self.failures = self.failures.saturating_add(1);
+        self.failures
+    }
+
+    fn on_connection_end(&mut self, registered: bool, err: &EdgeError) -> NextAction {
+        if registered {
+            // Why: once a connection has registered, keep its working family on reconnect until a fresh dial fails.
+            self.failures = 1;
+            self.stage = FallbackStage::TryAlternateFamily;
+            self.addresses.failed_same_family(true);
+            return NextAction::WaitRetry { failures: self.failures };
+        }
+        if should_fallback(err) {
+            if self.stage == FallbackStage::TryAlternateFamily
+                && let Some((from, to)) = self.addresses.switch_family()
+            {
+                self.stage = FallbackStage::AlternateFamilyTried;
+                return NextAction::SwitchFamily { from, to };
+            }
+            if self.has_protocol_fallback {
+                self.has_protocol_fallback = false;
+                self.addresses.reset_for_protocol_fallback();
+                self.stage = FallbackStage::TryAlternateFamily;
+                return NextAction::SwitchToHttp2;
+            }
+            self.failures = self.failures.saturating_add(1);
+            self.addresses.failed_transport();
+            return NextAction::WaitRetry { failures: self.failures };
+        }
+        self.failures = self.failures.saturating_add(1);
+        self.addresses.failed_same_family(false);
+        NextAction::WaitRetry { failures: self.failures }
+    }
+}
+
 /// Each keeper owns its address snapshot; healthy connections never block or restart for another keeper's DNS.
 struct AddressCycle {
     // Why: a keeper starts without a snapshot so startup discovery failures take the same backoff-and-retry path as
     // later rediscovery, instead of ending the tunnel because the network was not up yet.
     edges: Option<EdgeAddresses>,
     conn_index: u8,
-    attempt: u32,
+    active_family: IpFamily,
+    v6_attempt: u32,
+    v4_attempt: u32,
     failed_addresses: usize,
+    failed_in_family: usize,
 }
 
 impl AddressCycle {
     fn undiscovered(conn_index: u8) -> Self {
-        Self { edges: None, conn_index, attempt: 0, failed_addresses: 0 }
+        Self {
+            edges: None,
+            conn_index,
+            active_family: IpFamily::V6,
+            v6_attempt: 0,
+            v4_attempt: 0,
+            failed_addresses: 0,
+            failed_in_family: 0,
+        }
     }
 
     #[cfg(test)]
     fn new(edges: EdgeAddresses, conn_index: u8) -> Self {
-        Self { edges: Some(edges), ..Self::undiscovered(conn_index) }
+        let mut cycle = Self::undiscovered(conn_index);
+        cycle.apply(edges);
+        cycle
+    }
+
+    fn attempt(&self, family: IpFamily) -> u32 {
+        match family {
+            IpFamily::V6 => self.v6_attempt,
+            IpFamily::V4 => self.v4_attempt,
+        }
+    }
+
+    fn advance_attempt(&mut self, family: IpFamily) {
+        match family {
+            IpFamily::V6 => self.v6_attempt = self.v6_attempt.wrapping_add(1),
+            IpFamily::V4 => self.v4_attempt = self.v4_attempt.wrapping_add(1),
+        }
     }
 
     /// # Panics
-    /// If called before a successful [`Self::refresh`]; the keeper refreshes whenever [`Self::exhausted`] holds.
+    /// If called before a successful [`Self::apply`]; the keeper refreshes whenever [`Self::exhausted`] holds.
     fn current(&self) -> SocketAddr {
-        self.edges
-            .as_ref()
-            .expect("invariant: exhausted cycles are refreshed before dialing")
-            .pick(self.conn_index, self.attempt)
+        let edges = self.edges.as_ref().expect("invariant: exhausted cycles are refreshed before dialing");
+        edges
+            .pick_family(self.conn_index, self.active_family, self.attempt(self.active_family))
+            .expect("invariant: active family always has at least one address in the current snapshot")
     }
 
     fn exhausted(&self) -> bool {
         self.edges.as_ref().is_none_or(|edges| self.failed_addresses >= edges.address_count(self.conn_index))
     }
 
-    fn failed(&mut self, registered: bool) {
-        // Why: a registered connection proves this address cycle works; only consecutive failed registrations exhaust it.
-        self.failed_addresses = if registered { 0 } else { self.failed_addresses.saturating_add(1) };
-        self.attempt = self.attempt.wrapping_add(1);
+    fn has_alternate_family(&self) -> bool {
+        self.edges.as_ref().is_some_and(|edges| edges.has_family(self.conn_index, self.active_family.other()))
     }
 
+    fn apply(&mut self, edges: EdgeAddresses) {
+        self.active_family = edges.preferred_family(self.conn_index);
+        self.edges = Some(edges);
+        self.v6_attempt = 0;
+        self.v4_attempt = 0;
+        self.failed_addresses = 0;
+        self.failed_in_family = 0;
+    }
+
+    fn switch_family(&mut self) -> Option<(IpFamily, IpFamily)> {
+        if !self.has_alternate_family() {
+            return None;
+        }
+        let old = self.active_family;
+        let new = old.other();
+        self.advance_attempt(old);
+        self.failed_addresses = self.failed_addresses.saturating_add(1);
+        self.failed_in_family = 0;
+        self.active_family = new;
+        Some((old, new))
+    }
+
+    fn reset_for_protocol_fallback(&mut self) {
+        // Why: TCP retries the active family's current edge address first, without triggering premature rediscovery.
+        self.failed_addresses = 0;
+        self.failed_in_family = 0;
+    }
+
+    fn failed_transport(&mut self) {
+        self.advance_attempt(self.active_family);
+        self.failed_addresses = self.failed_addresses.saturating_add(1);
+        self.failed_in_family = 0;
+        if self.has_alternate_family() {
+            self.active_family = self.active_family.other();
+        }
+    }
+
+    fn failed_same_family(&mut self, registered: bool) {
+        self.advance_attempt(self.active_family);
+        if registered {
+            // Why: a registered connection proves this address cycle works; only consecutive failed registrations exhaust it.
+            self.failed_addresses = 0;
+            self.failed_in_family = 0;
+            return;
+        }
+        self.failed_addresses = self.failed_addresses.saturating_add(1);
+        self.failed_in_family = self.failed_in_family.saturating_add(1);
+        let family_len =
+            self.edges.as_ref().map_or(0, |edges| edges.family_address_count(self.conn_index, self.active_family));
+        if self.failed_in_family >= family_len && self.has_alternate_family() {
+            self.active_family = self.active_family.other();
+            self.failed_in_family = 0;
+        }
+    }
+
+    #[cfg(test)]
     async fn refresh(
         &mut self,
         discovery: impl Future<Output = Result<EdgeAddresses, EdgeError>>,
     ) -> Result<(), EdgeError> {
-        self.edges = Some(discovery.await?);
-        self.attempt = 0;
-        self.failed_addresses = 0;
+        self.apply(discovery.await?);
         Ok(())
     }
 }
@@ -342,7 +518,7 @@ mod tests {
         let keeper = Keeper {
             connector,
             fallback: Some(fallback),
-            addresses: AddressCycle::new(edges, 0),
+            policy: DialPolicy::with_edges(edges, 0, ProtocolMode::Auto),
             ip_version: IpVersion::V4,
             conn_index: 0,
             events: tx,
@@ -407,13 +583,31 @@ mod tests {
         .expect("addresses")
     }
 
+    fn dual_edges(v6_tails: &[u16], v4_octets: &[u8]) -> EdgeAddresses {
+        let mut addrs: Vec<SocketAddr> = v6_tails
+            .iter()
+            .map(|tail| {
+                SocketAddr::new(
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, *tail)),
+                    7844,
+                )
+            })
+            .collect();
+        addrs.extend(v4_octets.iter().map(|octet| SocketAddr::from(([198, 41, 192, *octet], 7844))));
+        EdgeAddresses::new(vec![crate::discovery::Region { name: "test".into(), addrs }]).expect("dual-stack")
+    }
+
+    fn unreachable() -> EdgeError {
+        EdgeError::Io(std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, "no route"))
+    }
+
     #[tokio::test]
     async fn rediscovers_after_every_assigned_address_failed_and_uses_the_new_addresses() {
         let mut cycle = AddressCycle::new(edges(&[1, 2]), 0);
-        cycle.failed(false);
+        cycle.failed_same_family(false);
         assert!(!cycle.exhausted());
         assert_eq!(cycle.current(), "127.0.0.2:7844".parse().expect("address"));
-        cycle.failed(false);
+        cycle.failed_same_family(false);
         assert!(cycle.exhausted());
         cycle.refresh(async { Ok(edges(&[3, 4])) }).await.expect("rediscovered");
         assert_eq!(cycle.current(), "127.0.0.3:7844".parse().expect("address"));
@@ -434,7 +628,7 @@ mod tests {
     #[tokio::test]
     async fn failed_rediscovery_remains_exhausted_and_surfaces_the_error() {
         let mut cycle = AddressCycle::new(edges(&[1]), 0);
-        cycle.failed(false);
+        cycle.failed_same_family(false);
         let outcome = cycle.refresh(async { Err(EdgeError::NoEdgeAddresses) }).await;
         assert!(matches!(outcome, Err(EdgeError::NoEdgeAddresses)));
         assert!(cycle.exhausted());
@@ -444,12 +638,122 @@ mod tests {
     #[test]
     fn successful_registration_restarts_the_address_failure_cycle() {
         let mut cycle = AddressCycle::new(edges(&[1, 2]), 0);
-        cycle.failed(false);
-        cycle.failed(true);
-        cycle.failed(false);
+        cycle.failed_same_family(false);
+        cycle.failed_same_family(true);
+        cycle.failed_same_family(false);
         assert!(!cycle.exhausted());
-        cycle.failed(false);
+        cycle.failed_same_family(false);
         assert!(cycle.exhausted());
+    }
+
+    #[test]
+    fn dual_stack_ipv4_only_host_switches_to_ipv4_without_losing_quic_or_bouncing_back() {
+        let mut policy = DialPolicy::with_edges(dual_edges(&[1, 2], &[10, 20]), 0, ProtocolMode::Auto);
+        assert_eq!(policy.current(), "[2606:4700::1]:7844".parse().expect("v6_0"));
+
+        assert_eq!(
+            policy.on_connection_end(false, &unreachable()),
+            NextAction::SwitchFamily { from: IpFamily::V6, to: IpFamily::V4 }
+        );
+        assert_eq!(policy.current(), "198.41.192.10:7844".parse().expect("v4_0"));
+        assert!(!policy.exhausted());
+
+        // After IPv4 registers, a later disconnect reconnects on IPv4 rather than retrying unreachable IPv6.
+        assert_eq!(policy.on_connection_end(true, &EdgeError::Timeout("idle")), NextAction::WaitRetry { failures: 1 });
+        assert_eq!(policy.current(), "198.41.192.20:7844".parse().expect("v4_1"));
+    }
+
+    #[test]
+    fn dual_stack_ipv4_host_with_blocked_udp_switches_family_then_falls_back_to_http2_on_ipv4() {
+        let mut policy = DialPolicy::with_edges(dual_edges(&[1], &[10]), 0, ProtocolMode::Auto);
+        assert_eq!(
+            policy.on_connection_end(false, &unreachable()),
+            NextAction::SwitchFamily { from: IpFamily::V6, to: IpFamily::V4 }
+        );
+        assert_eq!(policy.current(), "198.41.192.10:7844".parse().expect("v4_0"));
+
+        assert_eq!(policy.on_connection_end(false, &EdgeError::Timeout("QUIC blocked")), NextAction::SwitchToHttp2);
+        assert_eq!(policy.current(), "198.41.192.10:7844".parse().expect("same v4 edge over TCP"));
+    }
+
+    #[test]
+    fn dual_stack_ipv6_only_host_with_blocked_udp_reaches_ipv6_http2_without_premature_rediscovery() {
+        let mut policy = DialPolicy::with_edges(dual_edges(&[1], &[10]), 0, ProtocolMode::Auto);
+        assert_eq!(policy.current(), "[2606:4700::1]:7844".parse().expect("v6_0"));
+
+        assert_eq!(
+            policy.on_connection_end(false, &EdgeError::Timeout("QUIC blocked")),
+            NextAction::SwitchFamily { from: IpFamily::V6, to: IpFamily::V4 }
+        );
+        assert_eq!(policy.current(), "198.41.192.10:7844".parse().expect("v4_0"));
+        assert!(!policy.exhausted());
+
+        assert_eq!(policy.on_connection_end(false, &unreachable()), NextAction::SwitchToHttp2);
+        assert_eq!(policy.current(), "198.41.192.10:7844".parse().expect("v4_0"));
+        assert!(!policy.exhausted());
+
+        assert_eq!(
+            policy.on_connection_end(false, &unreachable()),
+            NextAction::SwitchFamily { from: IpFamily::V4, to: IpFamily::V6 }
+        );
+        assert_eq!(policy.current(), "[2606:4700::1]:7844".parse().expect("v6_0 over HTTP/2"));
+        assert!(!policy.exhausted());
+    }
+
+    #[test]
+    fn single_family_auto_switches_directly_to_http2_on_first_transport_error() {
+        let mut policy = DialPolicy::with_edges(edges(&[1, 2]), 0, ProtocolMode::Auto);
+        assert_eq!(policy.on_connection_end(false, &EdgeError::Timeout("QUIC blocked")), NextAction::SwitchToHttp2);
+        assert_eq!(policy.current(), "127.0.0.1:7844".parse().expect("same address"));
+    }
+
+    #[test]
+    fn network_roam_after_registration_switches_to_alternate_family_on_pre_registration_failure() {
+        let mut policy = DialPolicy::with_edges(dual_edges(&[1, 2], &[10, 20]), 0, ProtocolMode::Quic);
+        assert_eq!(
+            policy.on_connection_end(false, &unreachable()),
+            NextAction::SwitchFamily { from: IpFamily::V6, to: IpFamily::V4 }
+        );
+        assert_eq!(
+            policy.on_connection_end(true, &EdgeError::Timeout("dropped")),
+            NextAction::WaitRetry { failures: 1 }
+        );
+        assert_eq!(policy.current(), "198.41.192.20:7844".parse().expect("v4_1"));
+
+        // Host roamed off IPv4: pre-registration dial fails and switches straight back to IPv6.
+        assert_eq!(
+            policy.on_connection_end(false, &unreachable()),
+            NextAction::SwitchFamily { from: IpFamily::V4, to: IpFamily::V6 }
+        );
+        assert_eq!(policy.current(), "[2606:4700::2]:7844".parse().expect("v6_1"));
+    }
+
+    #[test]
+    fn non_transport_errors_never_switch_protocol_and_rotate_across_families_after_exhausting_one() {
+        let mut policy = DialPolicy::with_edges(dual_edges(&[1, 2], &[10]), 0, ProtocolMode::Auto);
+        assert_eq!(
+            policy.on_connection_end(false, &EdgeError::DuplicateConnection),
+            NextAction::WaitRetry { failures: 1 }
+        );
+        assert_eq!(policy.current(), "[2606:4700::2]:7844".parse().expect("v6_1"));
+        let refusal = EdgeError::Registration { cause: "busy".into(), retry_after: None, should_retry: true };
+        assert_eq!(policy.on_connection_end(false, &refusal), NextAction::WaitRetry { failures: 2 });
+        assert_eq!(policy.current(), "198.41.192.10:7844".parse().expect("v4_0 after v6 exhausted"));
+        assert!(!policy.exhausted());
+        assert_eq!(policy.on_connection_end(false, &refusal), NextAction::WaitRetry { failures: 3 });
+        assert!(policy.exhausted());
+    }
+
+    #[test]
+    fn all_addresses_failing_advances_backoff_alternates_families_and_exhausts_without_spinning() {
+        let mut policy = DialPolicy::with_edges(dual_edges(&[1], &[10]), 0, ProtocolMode::Quic);
+        assert_eq!(
+            policy.on_connection_end(false, &unreachable()),
+            NextAction::SwitchFamily { from: IpFamily::V6, to: IpFamily::V4 }
+        );
+        assert!(!policy.exhausted());
+        assert_eq!(policy.on_connection_end(false, &unreachable()), NextAction::WaitRetry { failures: 1 });
+        assert!(policy.exhausted());
     }
 
     #[tokio::test]

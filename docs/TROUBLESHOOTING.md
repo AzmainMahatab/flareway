@@ -38,7 +38,7 @@ before the network is up.
 **`QUIC unavailable; switching this connection to HTTP/2`**: UDP 7844 is blocked or QUIC failed. This is
 expected on such networks and needs no action; `--protocol http2` skips the QUIC attempt.
 
-On IPv6-only networks, add `--edge-ip-version 6`.
+`--edge-ip-version auto` (default) tries IPv6 first and falls back to IPv4 automatically on dual-stack, IPv4-only and IPv6-only networks; pass `--edge-ip-version 4` or `--edge-ip-version 6` to skip a broken or blackholed family immediately.
 
 ## The fixed URL shows "Tunnel offline"
 

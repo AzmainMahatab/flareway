@@ -25,7 +25,7 @@
 | Module | Responsibility | cloudflared counterpart |
 |---|---|---|
 | `quick` | `POST api.trycloudflare.com/tunnel` returns a hostname and credentials | `cmd/cloudflared/tunnel/quick_tunnel.go` |
-| `discovery` | SRV `_v2-origintunneld._tcp.argotunnel.com`, then the region addresses; picks one address per HA connection and rotates it on retry | `edgediscovery/` |
+| `discovery` | SRV `_v2-origintunneld._tcp.argotunnel.com`, then region addresses (IPv6 first, then IPv4 per RFC 6724/8305); picks one address per HA connection and family and rotates on retry | `edgediscovery/` |
 | `tls` | Cloudflare Origin CA plus Mozilla roots; HTTP/2 SNI `h2.cftunnel.com`; QUIC TLS 1.3, SNI `quic.cftunnel.com`, ALPN `argotunnel` | `tlsconfig/`, `connection/protocol.go` |
 | `connection` | One edge connection: dial, TLS, HTTP/2 **server** handshake, stream dispatch, registration and graceful drain | `connection/http2.go`, `connection/control.go` |
 | `rpc` | Sequential registration RPC and a bounded-lifetime QUIC configuration RPC server exporting capability 0; unsupported interfaces are refused. Frame decoding is cancel-safe. | go-capnp `rpc`, `tunnelrpc/quic/cloudflared_server.go` |
@@ -66,8 +66,9 @@ bridge), see [docs/research/feasibility.md](docs/research/feasibility.md).
 ## Concurrency model
 
 - Each HA connection owns its HTTP/2 connection driver or QUIC endpoint/connection. QUIC's Tokio driver handles
-  packet IO while the application accepts bidirectional streams. An auto-mode keeper can switch once to HTTP/2
-  after a QUIC transport error; it preserves credentials, ingress and client identity.
+  packet IO while the application accepts bidirectional streams. An auto-mode keeper tries the alternate IP family on a
+  pre-registration transport failure before switching to HTTP/2, preserves credentials, ingress and client identity, and
+  keeps its working family on reconnect until a fresh dial fails.
 - Stream handlers run in a `JoinSet` owned by that task, so dropping the connection aborts them.
 - The control stream runs as its own handler. It reports the registration result over a `oneshot` channel, then
   waits for the shared `CancellationToken` and unregisters.

@@ -25,11 +25,13 @@ impl From<ProtocolArg> for ProtocolMode {
 
 #[derive(Debug, Clone, Copy, ValueEnum, Default)]
 pub enum IpVersionArg {
-    /// Dial the edge's IPv4 addresses.
+    /// Discover both IPv6 and IPv4 edge addresses, preferring IPv6 with automatic fallback.
     #[default]
+    Auto,
+    /// Dial only the edge's IPv4 addresses.
     #[value(name = "4")]
     V4,
-    /// Dial the edge's IPv6 addresses, for IPv6-only networks.
+    /// Dial only the edge's IPv6 addresses.
     #[value(name = "6")]
     V6,
 }
@@ -37,6 +39,7 @@ pub enum IpVersionArg {
 impl From<IpVersionArg> for IpVersion {
     fn from(value: IpVersionArg) -> Self {
         match value {
+            IpVersionArg::Auto => Self::Auto,
             IpVersionArg::V4 => Self::V4,
             IpVersionArg::V6 => Self::V6,
         }
@@ -49,7 +52,7 @@ pub struct TransportArgs {
     #[arg(long, value_enum, default_value_t = ProtocolArg::Auto)]
     pub protocol: ProtocolArg,
     /// IP family used to reach Cloudflare's tunnel edge.
-    #[arg(long, value_enum, default_value_t = IpVersionArg::V4)]
+    #[arg(long, value_enum, default_value_t = IpVersionArg::Auto)]
     pub edge_ip_version: IpVersionArg,
 }
 
@@ -78,17 +81,19 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_auto_over_ipv4_and_accepts_only_supported_overrides() {
+    fn defaults_to_auto_and_accepts_only_supported_overrides() {
         let options = Options::try_parse_from(["test"]).expect("default");
-        let default = EdgeTransport { protocol: ProtocolMode::Auto, ip_version: IpVersion::V4 };
+        let default = EdgeTransport { protocol: ProtocolMode::Auto, ip_version: IpVersion::Auto };
         assert_eq!(EdgeTransport::from(&options.transport), default);
         for (name, protocol) in [("quic", ProtocolMode::Quic), ("http2", ProtocolMode::Http2)] {
             let options = Options::try_parse_from(["test", "--protocol", name]).expect("override");
             assert_eq!(EdgeTransport::from(&options.transport).protocol, protocol);
         }
-        let options = Options::try_parse_from(["test", "--edge-ip-version", "6"]).expect("IPv6");
-        assert_eq!(EdgeTransport::from(&options.transport).ip_version, IpVersion::V6);
-        for invalid in [["--protocol", "http3"], ["--edge-ip-version", "auto"]] {
+        for (value, ip_version) in [("auto", IpVersion::Auto), ("4", IpVersion::V4), ("6", IpVersion::V6)] {
+            let options = Options::try_parse_from(["test", "--edge-ip-version", value]).expect("ip version");
+            assert_eq!(EdgeTransport::from(&options.transport).ip_version, ip_version);
+        }
+        for invalid in [["--protocol", "http3"], ["--edge-ip-version", "5"]] {
             assert!(Options::try_parse_from(["test", invalid[0], invalid[1]]).is_err());
         }
     }

@@ -4,7 +4,7 @@
 
 - **Native Cloudflare Tunnel connector.** There is no `cloudflared` binary, subprocess or log scraping.
 - **QUIC first:** `--protocol auto` defaults to native QUIC with independent HTTP/2 fallback per HA connection.
-  `--protocol quic` and `--protocol http2` force a transport; `--edge-ip-version 6` dials the edge over IPv6. Registration refusals never switch protocols.
+  `--protocol quic` and `--protocol http2` force a transport; `--edge-ip-version auto|4|6` (default `auto`) tries IPv6 first per region and falls back across IP families before switching QUIC to HTTP/2 or backing off. Registration refusals never switch protocols.
 - **Fixed free URL:** `flareway serve --name N` gives `https://N.<account>.workers.dev`:
   - A relay Worker is deployed through the REST API. Saved quick-tunnel credentials are reused on restart;
     permanent registration refusal provisions a replacement and re-points the same Worker. An unchanged,
@@ -59,4 +59,4 @@
 
 See [ROADMAP.md](ROADMAP.md) for the full list. Highlights:
 - Execute the workflows, verify platform release builds and publish a first release.
-- Run as a background service, generic TCP forwarding, multiple HTTP routes, a configuration file, automatic edge IP family selection and health reporting.
+- Run as a background service, generic TCP forwarding, multiple HTTP routes, a configuration file and health reporting.

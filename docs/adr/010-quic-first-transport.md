@@ -2,6 +2,8 @@
 
 **Status:** accepted (2026-10-05); supersedes ADR 005's HTTP/2-only shipping state.
 
+Amended 2026-11-23 (R25): `--edge-ip-version auto` resolves both AAAA and A records with IPv6 first per region and switches to the alternate IP family on a pre-registration transport failure before downgrading a connection from QUIC to HTTP/2; once registered, reconnections keep the working family until a fresh dial fails.
+
 ## Decision
 
 `serve`, `quick` and `TunnelConfig::new` default to auto: native QUIC through quinn 0.11.12, with HTTP/2 fallback.

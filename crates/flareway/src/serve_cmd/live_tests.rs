@@ -328,7 +328,7 @@ async fn run_lifetime(
                 Ok("http2") => flareway_edge::tunnel::ProtocolMode::Http2,
                 _ => anyhow::bail!("FLAREWAY_LIVE_PROTOCOL must be auto, quic or http2"),
             },
-            ip_version: flareway_edge::discovery::IpVersion::V4,
+            ip_version: flareway_edge::discovery::IpVersion::Auto,
         },
     };
     let shutdown = CancellationToken::new();

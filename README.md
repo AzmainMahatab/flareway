@@ -94,7 +94,8 @@ flareway quick --http 8080 --protocol http2                    # require HTTP/2
 QUIC lets streams recover from packet loss independently. Performance still depends on the network; no throughput
 advantage is claimed. Cloudflare's QUIC protocol does not carry HTTP trailers; select `http2` when they are required.
 The client-to-Worker connection remains HTTPS/WebSocket regardless of this edge transport choice.
-On an IPv6-only network, add `--edge-ip-version 6`; the default dials the edge over IPv4.
+`--edge-ip-version` defaults to `auto`, discovering IPv6 (first) and IPv4 edge addresses and falling back between
+families automatically on dual-stack, IPv4-only and IPv6-only hosts; pass `--edge-ip-version 4` or `6` to force one family.
 
 ## Connecting over SSH
 

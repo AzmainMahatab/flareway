@@ -25,7 +25,7 @@ Each item is one line saying what done means; decisions, notes and verification 
 - [x] R16 Status command — `flareway status` lists saved tunnels per account and name, the deployed host and whether a connector holds the lock, without network access [details](docs/roadmap/R16.md#r16-status-command)
 - [x] R20 Shell completions and man page — generated from the clap definitions [details](docs/roadmap/R20.md#r20-shell-completions-and-man-page)
 - [x] R21 IPv6 edge option — `--edge-ip-version 4|6` selects the edge IP family (`auto` split out as R25) [details](docs/roadmap/R21.md#r21-ipv6-edge-option)
-- [ ] R25 Automatic edge IP family — `--edge-ip-version auto` uses both families with a defined order and fallback, so dual-stack and IPv6-only hosts need no flag [details](docs/roadmap/R25.md#r25-automatic-edge-ip-family)
+- [x] R25 Automatic edge IP family — `--edge-ip-version auto` uses both families with a defined order and fallback, so dual-stack and IPv6-only hosts need no flag [details](docs/roadmap/R25.md#r25-automatic-edge-ip-family)
 - [ ] R17 Generic TCP forwarding — `serve --tcp NAME=ADDR` routes `/.flareway/tcp/NAME`, and a client `flareway forward` binds a local port to it (databases, RDP, VNC) [details](docs/roadmap/R17.md#r17-generic-tcp-forwarding)
 - [ ] R18 Multiple HTTP routes — path-prefix routes to several local HTTP origins on one tunnel [details](docs/roadmap/R18.md#r18-multiple-http-routes)
 - [ ] R19 Configuration file — an optional profile file reproduces `serve` options for services and long command lines [details](docs/roadmap/R19.md#r19-configuration-file)
