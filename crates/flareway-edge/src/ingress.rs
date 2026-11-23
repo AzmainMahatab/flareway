@@ -1,20 +1,33 @@
-//! Path-based routing of eyeball requests to services, so one public hostname can carry SSH and HTTP.
+//! Path-based routing of eyeball requests to services, so one public hostname can carry SSH, TCP and multiple HTTP origins.
+
+use std::fmt;
+use std::str::FromStr;
 
 use http::StatusCode;
+use http::uri::PathAndQuery;
 
 use crate::service::Service;
 
 /// A path prefix matched on whole segments: `/a/b` matches `/a/b` and `/a/b/c`, never `/a/bc`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PathPrefix(String);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("path prefix {0:?} must start with '/' and must not end with '/' (except the root \"/\")")]
+#[error(
+    "path prefix {0:?} must be \"/\" or a normalized '/'-prefixed ASCII path without trailing '/', empty/dot segments, query, fragment or '%'"
+)]
 pub struct InvalidPathPrefix(String);
 
 impl PathPrefix {
     pub fn new(prefix: &str) -> Result<Self, InvalidPathPrefix> {
-        let valid = prefix.starts_with('/') && (prefix == "/" || !prefix.ends_with('/'));
+        if prefix == "/" {
+            return Ok(Self("/".to_owned()));
+        }
+        let valid = prefix.starts_with('/')
+            && !prefix.ends_with('/')
+            && prefix.bytes().all(|b| b > 0x20 && b < 0x7f && !matches!(b, b'?' | b'#' | b'\\' | b'%'))
+            && PathAndQuery::try_from(prefix).is_ok_and(|pq| pq.query().is_none())
+            && prefix[1..].split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..");
         if !valid {
             return Err(InvalidPathPrefix(prefix.to_owned()));
         }
@@ -26,11 +39,31 @@ impl PathPrefix {
         &self.0
     }
 
-    fn matches(&self, path: &str) -> bool {
+    #[must_use]
+    pub fn is_root(&self) -> bool {
+        self.0 == "/"
+    }
+
+    #[must_use]
+    pub fn matches(&self, path: &str) -> bool {
         if self.0 == "/" {
             return true;
         }
         path.strip_prefix(self.0.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+}
+
+impl fmt::Display for PathPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for PathPrefix {
+    type Err = InvalidPathPrefix;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        Self::new(input)
     }
 }
 
@@ -54,8 +87,11 @@ impl Default for Ingress {
 
 impl Ingress {
     /// Adds a rule; the most specific (longest) prefix wins regardless of insertion order.
+    ///
+    /// Re-registering an existing prefix replaces the previous rule.
     #[must_use]
     pub fn route(mut self, prefix: PathPrefix, service: Service) -> Self {
+        self.rules.retain(|r| r.prefix != prefix);
         self.rules.push(Rule { prefix, service });
         self.rules.sort_by(|a, b| b.prefix.0.len().cmp(&a.prefix.0.len()).then_with(|| a.prefix.0.cmp(&b.prefix.0)));
         self
@@ -109,10 +145,27 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_prefixes() {
-        assert!(PathPrefix::new("ssh").is_err());
-        assert!(PathPrefix::new("/ssh/").is_err());
-        assert!(PathPrefix::new("").is_err());
-        assert!(PathPrefix::new("/").is_ok());
+    fn rejects_malformed_prefixes_and_accepts_normalized_ones() {
+        for bad in [
+            "", "ssh", "/ssh/", "//", "/a//b", "/.", "/..", "/a/../b", "/a/./b", "/a?q=1", "/a#frag", "/a\\b",
+            "/a%2fb", "/a b", "/café",
+        ] {
+            assert!(PathPrefix::new(bad).is_err(), "{bad:?}");
+        }
+        for good in ["/", "/api", "/api/v2", "/.flareway/ready", "/my-app_1.0"] {
+            let parsed: PathPrefix = good.parse().expect("valid prefix");
+            assert_eq!(parsed.as_str(), good);
+            assert_eq!(parsed.to_string(), good);
+            assert_eq!(parsed.is_root(), good == "/");
+        }
+    }
+
+    #[test]
+    fn replacing_existing_prefix_updates_rule_cleanly() {
+        let ingress = Ingress::default()
+            .route(PathPrefix::new("/api").expect("valid"), status(200))
+            .route(PathPrefix::new("/api").expect("valid"), status(201));
+        assert_eq!(code_of(ingress.resolve("/api/v1")), 201);
+        assert_eq!(code_of(ingress.resolve("/other")), 404);
     }
 }

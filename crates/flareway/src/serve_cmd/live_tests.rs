@@ -311,7 +311,7 @@ async fn run_lifetime(
     previous_hostname: Option<&str>,
 ) -> anyhow::Result<ServeState> {
     let expose = ExposeArgs {
-        http: Some(std::env::var("FLAREWAY_LIVE_HTTP")?.parse()?),
+        http: vec![std::env::var("FLAREWAY_LIVE_HTTP")?.parse()?],
         ssh: Some(std::env::var("FLAREWAY_LIVE_SSH")?.parse()?),
         ..ExposeArgs::default()
     };

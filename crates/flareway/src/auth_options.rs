@@ -128,7 +128,7 @@ impl AuthConfig {
         if args.access_policy.is_some() {
             anyhow::ensure!(expose.has_carrier(), "--access-policy requires --ssh or --tcp");
         }
-        if !args.allow_email.is_empty() && !args.allow_tcp_email.is_empty() && expose.http.is_none() {
+        if !args.allow_email.is_empty() && !args.allow_tcp_email.is_empty() && !expose.has_http() {
             tracing::warn!("--allow-tcp-email overrides --allow-email for all exposed routes when --http is absent");
         }
         if args.ssh_secret_file.is_some() && !expose.tcp.is_empty() && args.tcp_secret_file.is_none() {
@@ -137,7 +137,7 @@ impl AuthConfig {
             );
         }
 
-        let http_rules = if expose.http.is_some() { args.allow_email.clone() } else { Vec::new() };
+        let http_rules = if expose.has_http() { args.allow_email.clone() } else { Vec::new() };
         let tcp_rules = if !expose.has_carrier() {
             Vec::new()
         } else if !args.allow_tcp_email.is_empty() {
@@ -373,7 +373,7 @@ mod tests {
         let policy_file = tempfile::NamedTempFile::new().expect("policy file");
         serde_json::to_writer_pretty(&policy_file, &AccessPolicy::empty()).expect("write policy");
 
-        let http_only = ExposeArgs { http: Some("8080".parse().expect("origin")), ..ExposeArgs::default() };
+        let http_only = ExposeArgs { http: vec!["8080".parse().expect("origin")], ..ExposeArgs::default() };
         assert!(
             AuthConfig::load(
                 AuthArgs { tcp_secret_file: Some(tcp_file.path().to_path_buf()), ..AuthArgs::default() },
@@ -459,7 +459,7 @@ mod tests {
         assert_eq!(cfg.announcement_secrets().ssh, CarrierHint::EmailOtp);
 
         let http_and_ssh = ExposeArgs {
-            http: Some("8080".parse().expect("http")),
+            http: vec!["8080".parse().expect("http")],
             ssh: Some("22".parse().expect("ssh")),
             ..ExposeArgs::default()
         };
@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(split.tcp_rules.len(), 1);
         assert!(split.cli_issuer_pubkey().is_some());
 
-        let http_only = ExposeArgs { http: Some("8080".parse().expect("http")), ..ExposeArgs::default() };
+        let http_only = ExposeArgs { http: vec!["8080".parse().expect("http")], ..ExposeArgs::default() };
         let web_only = AuthConfig::load(
             AuthArgs { allow_email: vec!["alice@example.com".parse().expect("rule")], ..AuthArgs::default() },
             &http_only,
@@ -486,6 +486,17 @@ mod tests {
         assert!(web_only.cli_issuer_pubkey().is_none());
         assert!(web_only.initial_policy().is_none());
         assert_eq!(web_only.announcement_secrets().ssh, CarrierHint::Public);
+
+        let strip_only =
+            ExposeArgs { http_strip: vec!["/docs=4000".parse().expect("strip route")], ..ExposeArgs::default() };
+        let strip_web = AuthConfig::load(
+            AuthArgs { allow_email: vec!["alice@example.com".parse().expect("rule")], ..AuthArgs::default() },
+            &strip_only,
+        )
+        .expect("stripped http-only otp");
+        assert_eq!(strip_web.mode(), AuthMode::Otp);
+        assert_eq!(strip_web.http_rules.len(), 1);
+        assert_eq!(strip_web.tcp_rules, Vec::<MailRule>::new());
     }
 
     #[test]

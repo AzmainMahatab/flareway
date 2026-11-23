@@ -7,7 +7,7 @@
 │ flareway proxy   │               │ <name>.<sub>.workers   │  fetch(TARGET)         │  flareway-edge           │
 │ flareway forward │               │ .dev ─────────────────►│ quick tunnel ────────► │  /.flareway/ssh ─► sshd  │
 │  (local port)    │               └────────────────────────┘ <x>.trycloudflare.com  │  /.flareway/tcp/* ─► TCP │
-└──────────────────┘                                                                 │  /*  ─► localhost:HTTP   │
+└──────────────────┘                                                                 │  /*, /prefix* ─► HTTP    │
                                                                                      └──────────────────────────┘
 ```
 
@@ -37,9 +37,9 @@
 | `request` | Classifies each edge stream (control, configuration push, WebSocket, TCP, HTTP) from its internal headers | `determineHTTP2Type` |
 | `headers` | Serialized response headers (`cf-cloudflared-response-headers`) and the response meta header | `connection/header.go` |
 | `h2io` | `AsyncRead`/`AsyncWrite` and `http_body` adapters over h2 streams, with flow control at the boundary | `http2RespWriter` |
-| `ingress` | Routes by path prefix on whole segments; the longest prefix wins; with a fallback service | `ingress/` |
+| `ingress` | Validates normalized ASCII path prefixes and routes on whole segments; the longest prefix wins; with a fallback service | `ingress/` |
 | `carrier` | TCP-over-WebSocket, shared by TCP/SSH origins, `flareway proxy` and `flareway forward`: independent inbound and outbound halves, optional `flareway-e2e-noise-nk-v1` Noise NK handshake and encrypted binary frame codec, reusable TLS client config, a flush after every message, close replies, pings every 54 s, and an explicit transport shutdown so the final frames aren't lost to an HTTP/2 reset | `carrier/`, `websocket/` |
-| `service` | Origin services: the HTTP reverse proxy (with WebSocket upgrade), cancellable audited TCP-over-WebSocket (`TcpOrigin` + `SessionRegistry` + optional E2E key), fixed status, and `GuardedIngress` | `proxy/`, `ingress/origin_service.go` |
+| `service` | Origin services: the HTTP reverse proxy (multi-origin routing, optional `--http-strip` prefix rewriting with `X-Forwarded-Prefix` and dot-segment rejection, plus WebSocket upgrade), cancellable audited TCP-over-WebSocket (`TcpOrigin` + `SessionRegistry` + optional E2E key), fixed status, and `GuardedIngress` | `proxy/`, `ingress/origin_service.go` |
 | `tunnel` | The supervisor: N HA connections (default 4) with backoff, per-keeper address-cycle rediscovery, a typed `TunnelEvent` stream, and graceful drain on cancellation or fatal refusal | `supervisor/` |
 
 ## Key protocol facts (verified live)

@@ -35,6 +35,9 @@ You need a free Cloudflare account and an account API token with the **Workers S
 export CLOUDFLARE_ACCOUNT_ID=...   # dashboard → Workers & Pages → Account ID
 export CLOUDFLARE_API_TOKEN=...
 flareway serve --name mybox --http 8080 --ssh 22 --tcp pg=5432
+
+# Or expose several HTTP origins on one hostname (`--http-strip` removes PREFIX and sets X-Forwarded-Prefix)
+flareway serve --name app --http 3000 --http /api=8080 --http-strip /docs=4000
 ```
 
 - The first run deploys a tiny relay Worker at `https://mybox.<your-subdomain>.workers.dev`.
@@ -127,6 +130,7 @@ flareway policy revoke ./access.json --sub alice
 flareway quick --http 8080 --ssh 22    # random https://<words>.trycloudflare.com
 ```
 
+`quick` accepts the same repeatable `--http [PREFIX=]ADDR`, `--http-strip PREFIX=ADDR`, `--ssh`, and `--tcp` flags as `serve`.
 Stop either command with Ctrl-C, which unregisters the tunnel from the edge.
 
 ## Edge transport

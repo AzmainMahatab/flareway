@@ -16,8 +16,9 @@
   - The URL is announced only after 15 s of uninterrupted successful probes of `/.flareway/ready`.
 - **Quick tunnels:** `flareway quick --http <addr> --ssh <addr>` gives a random `*.trycloudflare.com` URL. Its
   readiness probes resolve through Cloudflare DNS, so Windows' negative DNS cache can't poison the new name.
-- **One hostname for SSH, TCP and HTTP.** `/.flareway/ssh` carries SSH, `/.flareway/tcp/NAME` carries named TCP
-  services as TCP-over-WebSocket, and every other path goes to the HTTP origin.
+- **One hostname for SSH, TCP and multiple HTTP origins.** `/.flareway/ssh` carries SSH, `/.flareway/tcp/NAME` carries named TCP
+  services as TCP-over-WebSocket, and repeatable `--http [PREFIX=]ADDR` / `--http-strip PREFIX=ADDR` flags route
+  whole-segment path prefixes (longest prefix wins) to distinct local HTTP servers.
 - **SSH client:** `flareway proxy <host>` is an SSH `ProxyCommand` that bridges stdin/stdout to the carrier
   WebSocket. It flushes every message, answers pings and closes, and pings every 54 s so idle sessions stay open.
 - **Generic TCP forwarding and Noise E2E encryption:** `serve` and `quick` accept repeatable `--tcp NAME=ADDR` routes (`/.flareway/tcp/NAME`,
@@ -31,6 +32,8 @@
   the auth mode, quick hostname and whether the relay points at it, from local state alone.
 - **Token files:** `serve` and `cleanup` accept `--api-token-file` as an alternative to argv/environment tokens.
 - **HTTP reverse proxy:**
+  - multiple path-prefix origins via `--http [PREFIX=]ADDR` (preserving request paths) and `--http-strip PREFIX=ADDR`
+    (stripping prefixes, setting `X-Forwarded-Prefix`, and rejecting dot-segments with `400`);
   - streaming bodies both ways; HTTP trailers with `--protocol http2`;
   - WebSocket upgrades passed through to the origin;
   - the origin sees the public `Host`.
@@ -71,4 +74,4 @@
 
 See [ROADMAP.md](ROADMAP.md) for the full list. Highlights:
 - Execute the workflows, verify platform release builds and publish a first release.
-- Multiple HTTP routes, a configuration file, health reporting and running as a background service.
+- A configuration file, health reporting and running as a background service.

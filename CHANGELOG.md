@@ -10,6 +10,9 @@ First release candidate (0.1.0).
 ### Added
 
 - Native Cloudflare Tunnel connector (QUIC first with HTTP/2 fallback) without `cloudflared`.
+- Repeatable HTTP path-prefix routing on `serve` and `quick`: `--http [PREFIX=]ADDR` (preserving request paths) and
+  `--http-strip PREFIX=ADDR` (stripping `PREFIX`, setting `X-Forwarded-Prefix` and rejecting dot-segments with `400`),
+  with longest-prefix matching, reserved `/.flareway`/`/.cloudflared` isolation, and `404` when no `/` route is configured.
 - `flareway serve`: a fixed `https://NAME.<account>.workers.dev` URL through a relay Worker, with saved-credential
   reuse, automatic replacement of expired tunnels and an offline page.
 - `flareway quick`: an account-free temporary `trycloudflare.com` URL.

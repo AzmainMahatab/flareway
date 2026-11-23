@@ -11,21 +11,27 @@ use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
 use super::{CONNECT_TIMEOUT, EdgeRequest, Exchange, respond_with_status};
+use crate::ingress::PathPrefix;
 use crate::request::INTERNAL_UPGRADE;
 use crate::transport::{EdgeBody, EdgeResponder, duplex};
 
 type OriginBody = Either<EdgeBody, Empty<Bytes>>;
+const FORWARDED_PREFIX_HEADER: header::HeaderName = header::HeaderName::from_static("x-forwarded-prefix");
 
 /// A local HTTP server, reached over HTTP/1.1.
 #[derive(Clone)]
 pub struct HttpOrigin {
     authority: Authority,
+    strip_prefix: Option<PathPrefix>,
     client: Client<HttpConnector, OriginBody>,
 }
 
 impl std::fmt::Debug for HttpOrigin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HttpOrigin").field("authority", &self.authority).finish_non_exhaustive()
+        f.debug_struct("HttpOrigin")
+            .field("authority", &self.authority)
+            .field("strip_prefix", &self.strip_prefix)
+            .finish_non_exhaustive()
     }
 }
 
@@ -36,7 +42,18 @@ impl HttpOrigin {
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
         let client = Client::builder(TokioExecutor::new()).build(connector);
-        Self { authority, client }
+        Self { authority, strip_prefix: None, client }
+    }
+
+    #[must_use]
+    pub fn with_strip_prefix(mut self, prefix: PathPrefix) -> Self {
+        self.strip_prefix = (!prefix.is_root()).then_some(prefix);
+        self
+    }
+
+    #[must_use]
+    pub fn strip_prefix(&self) -> Option<&PathPrefix> {
+        self.strip_prefix.as_ref()
     }
 
     #[must_use]
@@ -107,13 +124,13 @@ impl HttpOrigin {
         body: OriginBody,
         exchange: Exchange,
     ) -> Result<Request<OriginBody>, AuthError> {
-        let path = parts.uri.path_and_query().cloned().unwrap_or_else(|| PathAndQuery::from_static("/"));
+        let path = rewrite_path_and_query(parts.uri.path_and_query(), self.strip_prefix.as_ref())?;
         let uri = Uri::builder()
             .scheme("http")
             .authority(self.authority.clone())
             .path_and_query(path)
             .build()
-            .expect("invariant: scheme, authority and path come from already-parsed URI parts");
+            .map_err(|_| AuthError::Invalid("invalid origin request URI"))?;
         let mut request = Request::new(body);
         *request.method_mut() = parts.method.clone();
         *request.uri_mut() = uri;
@@ -125,6 +142,12 @@ impl HttpOrigin {
             headers.remove(*name);
         }
         cookies::strip_authentication(headers)?;
+        if let Some(prefix) = &self.strip_prefix {
+            headers.insert(
+                FORWARDED_PREFIX_HEADER,
+                HeaderValue::from_str(prefix.as_str()).expect("invariant: PathPrefix contains only visible ASCII"),
+            );
+        }
         // Why: like cloudflared, the origin sees the public hostname the eyeball asked for, not our dial address.
         if let Some(host) = parts.uri.authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok()) {
             headers.entry(header::HOST).or_insert(host);
@@ -136,6 +159,53 @@ impl HttpOrigin {
         }
         Ok(request)
     }
+}
+
+fn is_dot_segment(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    let mut dots = 0u8;
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 2 < bytes.len() && bytes[i] == b'%' && bytes[i + 1] == b'2' && bytes[i + 2].eq_ignore_ascii_case(&b'e') {
+            i += 3;
+        } else if bytes[i] == b'.' {
+            i += 1;
+        } else {
+            return false;
+        }
+        dots += 1;
+        if dots > 2 {
+            return false;
+        }
+    }
+    matches!(dots, 1 | 2)
+}
+
+fn has_dot_segment(path: &str) -> bool {
+    path.split('/').any(is_dot_segment)
+}
+
+fn rewrite_path_and_query(
+    path_and_query: Option<&PathAndQuery>,
+    strip_prefix: Option<&PathPrefix>,
+) -> Result<PathAndQuery, AuthError> {
+    let Some(prefix) = strip_prefix else {
+        return Ok(path_and_query.cloned().unwrap_or_else(|| PathAndQuery::from_static("/")));
+    };
+    let raw_path = path_and_query.map_or("/", PathAndQuery::path);
+    if has_dot_segment(raw_path) {
+        return Err(AuthError::Invalid("request path cannot contain dot segments on a stripped HTTP route"));
+    }
+    let rest = raw_path
+        .strip_prefix(prefix.as_str())
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .ok_or(AuthError::Invalid("request path does not match stripped HTTP prefix"))?;
+    let rewritten_path = if rest.is_empty() { "/" } else { rest };
+    let target = match path_and_query.and_then(PathAndQuery::query) {
+        Some(query) => format!("{rewritten_path}?{query}"),
+        None => rewritten_path.to_owned(),
+    };
+    PathAndQuery::try_from(target).map_err(|_| AuthError::Invalid("invalid rewritten HTTP path"))
 }
 
 async fn refuse_invalid_request(respond: EdgeResponder, error: &AuthError) {
@@ -181,6 +251,86 @@ fn log_send(result: std::io::Result<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ingress::Ingress;
+    use crate::service::Service;
+    use http::Method;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio::task::JoinSet;
+
+    fn req_parts(uri: &str) -> request::Parts {
+        Request::builder().uri(uri).body(()).expect("request").into_parts().0
+    }
+
+    async fn call_service(service: &Service, request: Request<Bytes>, exchange: Exchange) -> Response<Bytes> {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let service = service.clone();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let mut connection = h2::server::handshake(server).await.expect("server");
+            if let Some(Ok((request, respond))) = connection.accept().await {
+                let request = request.map(EdgeBody::http2);
+                let respond = EdgeResponder::Http2(respond);
+                service.serve(EdgeRequest { exchange, request, respond }).await;
+            }
+            while let Some(next) = connection.accept().await {
+                next.expect("stream");
+            }
+        });
+        let (mut sender, connection) = h2::client::handshake(client).await.expect("client");
+        tasks.spawn(async move {
+            connection.await.expect("connection");
+        });
+        let (parts, data) = request.into_parts();
+        let (response, mut send) = sender.send_request(Request::from_parts(parts, ()), data.is_empty()).expect("send");
+        if !data.is_empty() {
+            send.send_data(data, true).expect("body");
+        }
+        let (parts, mut body) = response.await.expect("response").into_parts();
+        let mut out = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.expect("body chunk");
+            body.flow_control().release_capacity(chunk.len()).expect("capacity");
+            out.extend_from_slice(&chunk);
+        }
+        Response::from_parts(parts, Bytes::from(out))
+    }
+
+    async fn spawn_echo_http_origin(label: &'static str, tasks: &mut JoinSet<()>) -> Authority {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tasks.spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let mut filled = 0usize;
+                let head_end = loop {
+                    let n = stream.read(&mut buf[filled..]).await.expect("read");
+                    if n == 0 {
+                        break filled;
+                    }
+                    filled += n;
+                    if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]);
+                let mut lines = head.split("\r\n");
+                let target = lines.next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                let forwarded_prefix = lines
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("x-forwarded-prefix").then(|| val.trim().to_owned())
+                    })
+                    .unwrap_or_else(|| "-".to_owned());
+                let body = format!("{label} {target} prefix={forwarded_prefix}");
+                let response =
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        format!("127.0.0.1:{}", addr.port()).parse().expect("authority")
+    }
 
     #[test]
     fn http_and_websocket_origins_receive_no_authentication_data_in_public_mode() {
@@ -189,7 +339,7 @@ mod tests {
             CLIENT_KID_HEADER, CLIENT_SUB_HEADER, RELAY_HOST_HEADER, RELAY_SECRET_HEADER, TCP_SECRET_HEADER,
         };
         let origin = HttpOrigin::new("127.0.0.1:8080".parse().expect("authority"));
-        let (parts, ()) = Request::builder()
+        let (mut parts, ()) = Request::builder()
             .uri("https://relay.example/project?q=1")
             .header(RELAY_SECRET_HEADER, "old-relay-proof")
             .header(RELAY_HOST_HEADER, "relay.example")
@@ -208,12 +358,96 @@ mod tests {
             .body(())
             .expect("request")
             .into_parts();
+        parts.headers.insert(FORWARDED_PREFIX_HEADER, HeaderValue::from_static("/existing"));
         for exchange in [Exchange::Http, Exchange::WebSocket] {
             let request = origin.origin_request(&parts, Either::Right(Empty::new()), exchange).expect("origin request");
             for name in STRIPPED_ORIGIN_HEADERS {
                 assert!(!request.headers().contains_key(*name), "{name}");
             }
             assert_eq!(request.headers()[header::COOKIE], "theme=dark");
+            assert_eq!(request.uri().path_and_query().expect("pq").as_str(), "/project?q=1");
+            // Preserved routes do not inject x-forwarded-prefix (and keep caller headers untouched).
+            assert_eq!(request.headers()[FORWARDED_PREFIX_HEADER], "/existing");
         }
+        let plain = req_parts("https://relay.example/project?q=1");
+        let built = origin.origin_request(&plain, Either::Right(Empty::new()), Exchange::Http).expect("plain");
+        assert!(!built.headers().contains_key(FORWARDED_PREFIX_HEADER));
+    }
+
+    #[test]
+    fn stripped_http_origin_rewrites_paths_sets_forwarded_prefix_and_blocks_dot_segments() {
+        let origin = HttpOrigin::new("127.0.0.1:8080".parse().expect("authority"))
+            .with_strip_prefix(PathPrefix::new("/api").expect("prefix"));
+        for (input, expected) in [
+            ("https://relay.example/api", "/"),
+            ("https://relay.example/api?a=1", "/?a=1"),
+            ("https://relay.example/api/v1/items?a=1", "/v1/items?a=1"),
+            ("https://relay.example/api/items/group%2Fproj", "/items/group%2Fproj"),
+        ] {
+            for exchange in [Exchange::Http, Exchange::WebSocket] {
+                let mut parts = req_parts(input);
+                parts.headers.insert(FORWARDED_PREFIX_HEADER, HeaderValue::from_static("/spoofed"));
+                parts.headers.insert(header::COOKIE, HeaderValue::from_static("__Host-flareway-session=s; keep=1"));
+                let request = origin.origin_request(&parts, Either::Right(Empty::new()), exchange).expect("rewrite");
+                assert_eq!(request.uri().path_and_query().expect("pq").as_str(), expected, "{input}");
+                assert_eq!(request.headers()[FORWARDED_PREFIX_HEADER], "/api");
+                assert_eq!(request.headers()[header::COOKIE], "keep=1");
+            }
+        }
+        for rejected in [
+            "https://relay.example/api/../secret",
+            "https://relay.example/api/./x",
+            "https://relay.example/api/%2e%2e/secret",
+            "https://relay.example/api/%2E/x",
+            "https://relay.example/api/.%2E/x",
+            "https://relay.example/other/x",
+        ] {
+            let parts = req_parts(rejected);
+            assert!(origin.origin_request(&parts, Either::Right(Empty::new()), Exchange::Http).is_err(), "{rejected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ingress_routes_multiple_http_origins_with_longest_prefix_and_optional_stripping() {
+        let mut tasks = JoinSet::new();
+        let root_addr = spawn_echo_http_origin("root", &mut tasks).await;
+        let api_addr = spawn_echo_http_origin("api", &mut tasks).await;
+        let docs_addr = spawn_echo_http_origin("docs", &mut tasks).await;
+
+        let with_root = Ingress::default()
+            .fallback(Service::Http(HttpOrigin::new(root_addr)))
+            .route(PathPrefix::new("/api").expect("api"), Service::Http(HttpOrigin::new(api_addr.clone())))
+            .route(
+                PathPrefix::new("/docs").expect("docs"),
+                Service::Http(
+                    HttpOrigin::new(docs_addr.clone()).with_strip_prefix(PathPrefix::new("/docs").expect("p")),
+                ),
+            );
+
+        for (path, expected_status, expected_body) in [
+            ("/", StatusCode::OK, "root / prefix=-"),
+            ("/api2/check", StatusCode::OK, "root /api2/check prefix=-"),
+            ("/api/items?k=v", StatusCode::OK, "api /api/items?k=v prefix=-"),
+            ("/docs/guide?p=2", StatusCode::OK, "docs /guide?p=2 prefix=/docs"),
+            ("/docs", StatusCode::OK, "docs / prefix=/docs"),
+            ("/docs/%2e%2e/secret", StatusCode::BAD_REQUEST, ""),
+        ] {
+            let req = Request::builder()
+                .uri(format!("https://relay.example{path}"))
+                .method(Method::GET)
+                .body(Bytes::new())
+                .expect("req");
+            let resp = call_service(with_root.resolve(path), req, Exchange::Http).await;
+            assert_eq!(resp.status(), expected_status, "{path}");
+            assert_eq!(resp.body().as_ref(), expected_body.as_bytes(), "{path}");
+        }
+
+        // Without a root `/` route, unmatched paths fall through to 404.
+        let prefix_only =
+            Ingress::default().route(PathPrefix::new("/api").expect("api"), Service::Http(HttpOrigin::new(api_addr)));
+        let root_req =
+            Request::builder().uri("https://relay.example/").method(Method::GET).body(Bytes::new()).expect("req");
+        let root_resp = call_service(prefix_only.resolve("/"), root_req, Exchange::Http).await;
+        assert_eq!(root_resp.status(), StatusCode::NOT_FOUND);
     }
 }

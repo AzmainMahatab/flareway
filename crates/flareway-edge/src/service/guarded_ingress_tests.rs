@@ -429,3 +429,125 @@ async fn cli_exchange_rejects_replay_wrong_verifier_revoked_sub_split_rules_and_
         StatusCode::NOT_FOUND
     );
 }
+
+async fn spawn_echo_prefix_origin() -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let mut filled = 0usize;
+            while !buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf[filled..]).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            let head = String::from_utf8_lossy(&buf[..filled]);
+            let target = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+            let body = format!("docs:{target}");
+            let response =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (port, task)
+}
+
+#[tokio::test]
+async fn email_otp_protects_prefixed_http_routes_and_returns_to_original_prefix_and_query() {
+    use crate::service::HttpOrigin;
+
+    let (port, origin_task) = spawn_echo_prefix_origin().await;
+
+    let docs_prefix = PathPrefix::new("/docs").expect("docs");
+    let docs_origin =
+        HttpOrigin::new(format!("127.0.0.1:{port}").parse().expect("authority")).with_strip_prefix(docs_prefix.clone());
+    let inner = Ingress::default()
+        .route(PathPrefix::new(READY_PATH).expect("path"), Service::Status(StatusCode::NO_CONTENT))
+        .route(PathPrefix::new(TCP_PATH_PREFIX).expect("path"), Service::Status(StatusCode::NOT_FOUND))
+        .route(docs_prefix, Service::Http(docs_origin));
+    let email_otp = EmailOtp::new(
+        vec!["dev@example.com".parse().expect("rule")],
+        Vec::new(),
+        None,
+        Arc::new(Broker::new().expect("broker")),
+    )
+    .expect("email otp");
+    let guard = GuardedIngress::new(
+        inner,
+        "test-proof-secret-at-least-32-bytes".parse().expect("proof"),
+        "test.trycloudflare.com".into(),
+        &"https://relay.example/".parse().expect("relay"),
+        Some(email_otp),
+        CarrierGuardConfig::default(),
+    )
+    .expect("guard");
+
+    // 1. Unauthenticated GET /docs/guide?p=2 redirects to broker with a pending cookie.
+    let unauth = call(guard.clone(), request("/docs/guide?p=2", Method::GET, true), Exchange::Http).await;
+    assert_eq!(unauth.status(), StatusCode::FOUND);
+    let headers = crate::headers::decode_user_headers(unauth.headers());
+    let location =
+        headers.iter().find_map(|(name, val)| (name == "location").then_some(val.as_str())).expect("location");
+    let broker_state = Url::parse(location)
+        .expect("url")
+        .query_pairs()
+        .find_map(|(k, v)| (k == "state").then(|| v.into_owned()))
+        .expect("state");
+    let pending_cookie = headers
+        .iter()
+        .find_map(|(name, val)| (name == "set-cookie").then_some(val.as_str()))
+        .expect("pending cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
+
+    // 2. Accept callback, finish login -> 302 Location: /docs/guide?p=2 + session cookie.
+    let ticket = Secret::random().expect("ticket");
+    {
+        let email = guard.email.as_ref().expect("email");
+        let mut flow = email.flow.lock().expect("lock");
+        let parsed_state = Secret::nonce(&broker_state).expect("nonce");
+        assert_eq!(flow.awaiting_callback(&parsed_state, Instant::now()).expect("awaiting"), LoginKind::Http);
+        flow.accept_callback(
+            &parsed_state,
+            &ticket,
+            Identity { email: "dev@example.com".into(), expires_at: unix_seconds().expect("now") + 600 },
+            Instant::now(),
+        )
+        .expect("accept");
+    }
+    let mut finish_req = request(&format!("{FINISH_PATH}?ticket={}", ticket.expose()), Method::GET, true);
+    finish_req.headers_mut().insert(header::COOKIE, HeaderValue::from_str(&pending_cookie).expect("cookie"));
+    let finish_resp = call(guard.clone(), finish_req, Exchange::Http).await;
+    assert_eq!(finish_resp.status(), StatusCode::FOUND);
+    let finish_headers = crate::headers::decode_user_headers(finish_resp.headers());
+    let return_to = finish_headers
+        .iter()
+        .find_map(|(name, val)| (name == "location").then_some(val.as_str()))
+        .expect("return location");
+    assert_eq!(return_to, "/docs/guide?p=2");
+    let session_cookie = finish_headers
+        .iter()
+        .find_map(|(name, val)| (name == "set-cookie" && val.starts_with(SESSION_COOKIE)).then_some(val.as_str()))
+        .expect("session cookie")
+        .split(';')
+        .next()
+        .expect("session pair")
+        .to_owned();
+
+    // 3. Replay /docs/guide?p=2 with session cookie -> stripped /guide?p=2 hits the docs origin.
+    let mut authed_req = request("/docs/guide?p=2", Method::GET, true);
+    authed_req.headers_mut().insert(header::COOKIE, HeaderValue::from_str(&session_cookie).expect("cookie"));
+    let authed_resp = call(guard, authed_req, Exchange::Http).await;
+    assert_eq!(authed_resp.status(), StatusCode::OK);
+    assert_eq!(authed_resp.body().as_ref(), b"docs:/guide?p=2");
+    origin_task.await.expect("origin task");
+}

@@ -8,13 +8,15 @@ not in a public issue. flareway is pre-release; only the latest `main` is suppor
 
 ## What flareway exposes
 
-A tunnel publishes the local services you name with `--http`, `--ssh` and `--tcp` on two public hostnames: the fixed
+A tunnel publishes the local services you name with `--http`, `--http-strip`, `--ssh` and `--tcp` on two public hostnames: the fixed
 `NAME.<subdomain>.workers.dev` relay and a random `*.trycloudflare.com` quick hostname behind it.
 
 - **By default HTTP and unconfigured TCP routes are public if exposed.** Anyone who learns either hostname can reach
-  the HTTP origin or any exposed `/.flareway/tcp/NAME` endpoint. Quick hostnames are random but are not secrets: they
-  appear in DNS and in the relay's configuration. Unknown names under `/.flareway/tcp/*` return `404` and do not fall
-  through to HTTP.
+  any exposed HTTP origin or `/.flareway/tcp/NAME` endpoint. Quick hostnames are random but are not secrets: they
+  appear in DNS and in the relay's configuration. User HTTP routes reject reserved `/.flareway` and `/.cloudflared`
+  namespaces so they cannot shadow readiness, OTP auth or carrier routes; unknown names under `/.flareway/tcp/*`
+  return `404` and do not fall through to HTTP. Routes using `--http-strip` reject dot-segments (`.` / `..` / `%2e`
+  variants) with `400 Bad Request` before prefix stripping to prevent path traversal across upstream mounts.
 - **SSH is always protected by SSH itself.** The carrier forwards the encrypted SSH stream unchanged; host keys and
   user authentication work exactly as without flareway. Exposing sshd still exposes it to password guessing and
   sshd vulnerabilities, so prefer key-only authentication.

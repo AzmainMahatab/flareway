@@ -24,8 +24,7 @@ Explicit `4` or `6` restricts discovery to one family.
 
 ### `flareway serve`
 
-`flareway serve --name NAME [--http ADDR] [--ssh ADDR] [--tcp NAME=ADDR]... [--e2e | --e2e-key-file PATH]` needs at least one of `--http`, `--ssh`
-or `--tcp`. Each `--tcp` route names a 1–63 lowercase alphanumeric/inner-hyphen route with no duplicates. With `--tcp`, optional `--e2e` generates and persists an X25519 keypair in `ServeState` (reused across restarts), or `--e2e-key-file PATH` loads an RFC 8410 PKCS#8 X25519 PEM file without modifying saved state; neither affects `--ssh`.
+`flareway serve --name NAME [--http [PREFIX=]ADDR]... [--http-strip PREFIX=ADDR]... [--ssh ADDR] [--tcp NAME=ADDR]... [--e2e | --e2e-key-file PATH]` needs at least one of `--http`, `--http-strip`, `--ssh` or `--tcp`. `--http` maps `[PREFIX=]ADDR` (bare `ADDR` mounts `/` while preserving paths; `PREFIX=ADDR` mounts a normalized ASCII path prefix with no trailing `/`, empty/dot segments, `?`, `#`, `\`, `%` or control characters). `--http-strip PREFIX=ADDR` requires a non-root prefix, strips `PREFIX` on whole-segment boundaries before forwarding, sets `X-Forwarded-Prefix: PREFIX`, and rejects dot-segments (`.` / `..` / `%2e` variants) with `400 Bad Request`. Both reject `/.flareway`, `/.cloudflared`, and duplicate prefixes across `--http` and `--http-strip`. Longest matching prefix wins; unmatched paths return `404` when no `/` route is configured. Each `--tcp` route names a 1–63 lowercase alphanumeric/inner-hyphen route with no duplicates. With `--tcp`, optional `--e2e` generates and persists an X25519 keypair in `ServeState` (reused across restarts), or `--e2e-key-file PATH` loads an RFC 8410 PKCS#8 X25519 PEM file without modifying saved state; neither affects `--ssh`.
 
 - **`NAME`** is 1–63 characters: lowercase letters, digits and inner hyphens.
 - **Credentials:** `--account-id` / `CLOUDFLARE_ACCOUNT_ID`, plus exactly one of `--api-token` /
@@ -41,7 +40,7 @@ or `--tcp`. Each `--tcp` route names a 1–63 lowercase alphanumeric/inner-hyphe
      Worker; updates upload and deploy a complete version without inherited bindings. Set `TARGET`, tag it
      `flareway`, enable `workers.dev`, then save the checkpoint.
   4. Wait until `/.flareway/ready` on the fixed URL has answered `204` for 15 s with no failure (deadline 120 s).
-  5. Print `HTTP: https://NAME.SUB.workers.dev`, `SSH: ...` and/or `TCP (ROUTE): ...` lines.
+  5. Print `HTTP: https://NAME.SUB.workers.dev/` (for a single unstripped `/` route) or `HTTP (<prefix>): https://NAME.SUB.workers.dev<prefix> -> <origin>[ (strip prefix)]` per HTTP route, plus `SSH: ...` and/or `TCP (ROUTE): ...` lines.
 - **Recovery:** a permanent registration refusal of saved credentials or a tunnel that already registered
   provisions and saves a replacement, then repeats registration, deployment and readiness on the same fixed URL.
   A freshly provisioned tunnel refused before any registration exits non-zero, preventing a provisioning loop.
@@ -146,14 +145,15 @@ them. Authentication responses use `no-store` and `no-referrer`.
 
 ### `flareway quick`
 
-`flareway quick [--http ADDR] [--ssh ADDR] [--tcp NAME=ADDR]... [--e2e | --e2e-key-file PATH]` needs at least one exposed origin.
+`flareway quick [--http [PREFIX=]ADDR]... [--http-strip PREFIX=ADDR]... [--ssh ADDR] [--tcp NAME=ADDR]... [--e2e | --e2e-key-file PATH]` needs at least one exposed origin.
 
 - **`ADDR`** is either a bare port, meaning `127.0.0.1:PORT`, or `host:port`. A `user@` prefix is dropped. A missing
-  port is an error.
+  port is an error. HTTP `--http [PREFIX=]ADDR` and `--http-strip PREFIX=ADDR` follow the same normalization,
+  reserved-namespace isolation, and prefix-stripping contract as `serve`.
 - **Provisioning:** it provisions a quick tunnel, retrying transient API failures as `serve` does, and runs 4 HA
   connections. With `--e2e`, it generates a fresh ephemeral X25519 keypair per run (`--e2e-key-file PATH` loads a persistent PEM file).
 - **Output:** once `/.flareway/ready` has answered `204` for 15 s with no failure, it prints to stdout:
-  - `HTTP: https://<host>` when `--http` is given;
+  - `HTTP: https://<host>/` when a single unstripped `/` HTTP route is given, or `HTTP (<prefix>): https://<host><prefix> -> <origin>[ (strip prefix)]` sorted `/` first when prefix or multiple HTTP routes are given;
   - the `ssh` command line when `--ssh` is given;
   - `TCP (NAME): flareway forward <host>/NAME --listen PORT` (appending `--e2e-pubkey x25519:...` when E2E is active) for each `--tcp` route.
 
@@ -161,11 +161,12 @@ them. Authentication responses use `no-store` and `no-referrer`.
 - **Routing:**
   - `/.flareway/ready` always answers `204` from the connector itself.
   - `/.flareway/tcp` answers `404` when no more specific `--tcp` route matches, so unknown TCP names never reach
-    `--http` or bypass HTTP authentication.
+    HTTP routes or bypass HTTP authentication.
   - WebSocket requests on `/.flareway/ssh` (and paths below it) and `/.flareway/tcp/NAME` go to their configured TCP
     origin as TCP-over-WebSocket.
   - Plain HTTP requests on configured TCP/SSH paths get `426`.
-  - All other paths go to the HTTP origin, or get `404` when there's no `--http`.
+  - All other paths match configured HTTP path-prefix routes (longest whole-segment prefix wins), or get `404` when
+    no `/` route matches or no HTTP routes are configured.
 - **Exit:**
   - On Ctrl-C: status 0 after a graceful unregister.
   - When the edge permanently refuses the credentials: a non-zero status with the edge's cause.

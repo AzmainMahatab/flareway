@@ -48,6 +48,7 @@ mod tests {
             bash.contains("--edge-ip-version")
                 && bash.contains("cleanup")
                 && bash.contains("forward")
+                && bash.contains("--http-strip")
                 && bash.contains("--tcp")
                 && bash.contains("keygen")
                 && bash.contains("token")
