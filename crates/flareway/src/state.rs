@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use flareway_auth::Secret;
+use flareway_auth::noise::NoisePrivateKey;
 use flareway_edge::quick::QuickTunnel;
 use flareway_relay::worker::WorkerName;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,8 @@ pub struct ServeState {
     pub relay_secret: Option<Secret>,
     #[serde(default)]
     pub deployed_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2e_key: Option<NoisePrivateKey>,
 }
 
 impl ServeState {
@@ -174,6 +177,7 @@ mod tests {
             deployed_hostname: None,
             relay_secret: None,
             deployed_fingerprint: None,
+            e2e_key: None,
         }
     }
 
@@ -296,8 +300,20 @@ mod tests {
         let mut state: ServeState = serde_json::from_value(json).expect("old state");
         assert_eq!(state.quick.auth_mode, flareway_edge::quick::AuthMode::Public);
         assert!(state.needs_deploy("new-script"));
+        assert!(state.e2e_key.is_none());
         let proof = Secret::random().expect("proof");
         state.relay_secret = Some(proof.clone());
         assert!(!format!("{state:?}").contains(proof.expose()));
+
+        let e2e = NoisePrivateKey::generate().expect("e2e");
+        let directory = tempfile::tempdir().expect("dir");
+        let store = StateStore::open(directory.path(), Uuid::from_u128(9), &"e2e".parse().expect("name")).expect("st");
+        state.e2e_key = Some(e2e.clone());
+        let encoded_key = serde_json::to_string(&e2e).expect("json");
+        assert!(!format!("{state:?}").contains(encoded_key.trim_matches('"')));
+        assert!(format!("{state:?}").contains("NoisePrivateKey([redacted])"));
+        store.save(&state).expect("save e2e");
+        let reloaded = store.load().expect("reload").expect("state");
+        assert_eq!(reloaded.e2e_key.as_ref().map(NoisePrivateKey::public_key), Some(e2e.public_key()));
     }
 }

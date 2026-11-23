@@ -18,10 +18,9 @@ A tunnel publishes the local services you name with `--http`, `--ssh` and `--tcp
 - **SSH is always protected by SSH itself.** The carrier forwards the encrypted SSH stream unchanged; host keys and
   user authentication work exactly as without flareway. Exposing sshd still exposes it to password guessing and
   sshd vulnerabilities, so prefer key-only authentication.
-- **Raw `--tcp` services depend on `--tcp-secret-file` and origin auth.** Unlike SSH, unauthenticated local ports
+- **Raw `--tcp` services depend on carrier auth, origin auth and optional `--e2e`.** Unlike SSH, unauthenticated local ports
   (databases without passwords, VNC, dev services) have no built-in login barrier, and plaintext TCP traffic inside
-  the WebSocket is visible at Cloudflare TLS termination unless the underlying protocol uses TLS. Protect `--tcp`
-  routes with `--tcp-secret-file`.
+  the WebSocket is visible at Cloudflare TLS termination unless the underlying protocol uses TLS or `--e2e` / `--e2e-key-file` is enabled on `serve`/`quick` with matching `--e2e-pubkey` / `--e2e-pubkey-file` on `forward` (`Noise_NK_25519_ChaChaPoly_SHA256`). Protect `--tcp` routes with `--tcp-secret-file`, `--allow-tcp-email` or `--access-policy`, and enable `--e2e` for unencrypted protocols.
 - `/.flareway/ready` always answers `204` from the connector. It reveals that a connector is running, nothing else.
 
 ## Optional protection
@@ -65,8 +64,7 @@ Origins never receive flareway's authentication headers (`x-flareway-relay-*`, `
 
 ## Trust boundaries and limits
 
-- Cloudflare terminates TLS for both hostnames and can see the HTTP traffic (not the SSH stream, which SSH
-  encrypts end to end). The relay runs as a Worker in your account.
+- Cloudflare terminates TLS for both hostnames and can see HTTP traffic (as well as non-E2E `--tcp` payloads if the application protocol itself is unencrypted; SSH and `--e2e` Noise NK `--tcp` streams are encrypted end to end). The relay runs as a Worker in your account.
 - Anyone who can edit Workers in the account can change the relay. Cleanup and deployment refuse Workers without
   flareway's tag, but the local lock does not serialize changes made outside flareway.
 - A local process running as the same user can read the state files and any local TCP/SSH secret files.

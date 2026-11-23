@@ -59,6 +59,11 @@ mod tests {
                 && bash.contains("--login")
                 && bash.contains("--no-auth")
                 && bash.contains("--no-browser")
+                && bash.contains("--e2e")
+                && bash.contains("--e2e-key-file")
+                && bash.contains("--e2e-pubkey")
+                && bash.contains("--e2e-pubkey-file")
+                && bash.contains("--type")
                 && bash.contains("login")
                 && bash.contains("logout"),
             "{bash}"

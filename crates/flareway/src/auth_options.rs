@@ -9,6 +9,7 @@ use flareway_auth::broker::Broker;
 use flareway_auth::carrier::{
     AccessPolicy, CarrierPublicKey, CarrierSigningKey, CarrierToken, MAX_TOKEN_BYTES, effective_policy,
 };
+use flareway_auth::noise::{NoisePrivateKey, NoisePublicKey, ParsedPrivateKey, parse_private_key_pem};
 use flareway_auth::{MailRule, Secret};
 use flareway_edge::carrier::CarrierAuth;
 use flareway_edge::ingress::Ingress;
@@ -287,11 +288,37 @@ pub fn read_carrier_token(path: &Path) -> anyhow::Result<CarrierToken> {
 }
 
 pub fn read_signing_key(path: &Path) -> anyhow::Result<CarrierSigningKey> {
+    let text = read_pem_text(path)?;
+    CarrierSigningKey::from_pem(&text).with_context(|| format!("validating Ed25519 key file {}", path.display()))
+}
+
+pub fn read_noise_private_key(path: &Path) -> anyhow::Result<NoisePrivateKey> {
+    let text = read_pem_text(path)?;
+    NoisePrivateKey::from_pem(&text).with_context(|| format!("validating X25519 key file {}", path.display()))
+}
+
+pub fn read_private_key_auto(path: &Path) -> anyhow::Result<ParsedPrivateKey> {
+    let text = read_pem_text(path)?;
+    parse_private_key_pem(&text).with_context(|| format!("validating private key file {}", path.display()))
+}
+
+pub fn read_noise_public_key(path: &Path) -> anyhow::Result<NoisePublicKey> {
+    const MAX_PUBKEY_READ_BYTES: usize = 256;
+    let limit = u64::try_from(MAX_PUBKEY_READ_BYTES + 1).unwrap_or(u64::MAX);
+    let bytes = read_bounded(path, limit, "opening the E2E public key file", "E2E public key file")?;
+    anyhow::ensure!(bytes.len() <= MAX_PUBKEY_READ_BYTES, "E2E public key file exceeds maximum size");
+    let text = std::str::from_utf8(&bytes).context("E2E public key file must contain ASCII text")?;
+    strip_trailing_eol(text)
+        .trim()
+        .parse()
+        .with_context(|| format!("validating E2E public key file {}", path.display()))
+}
+
+fn read_pem_text(path: &Path) -> anyhow::Result<String> {
     let limit = u64::try_from(MAX_PEM_READ_BYTES + 1).unwrap_or(u64::MAX);
     let bytes = read_bounded(path, limit, "opening the key file", "key file")?;
     anyhow::ensure!(bytes.len() <= MAX_PEM_READ_BYTES, "key file exceeds maximum PEM size");
-    let text = std::str::from_utf8(&bytes).context("key file must be UTF-8 PEM text")?;
-    CarrierSigningKey::from_pem(text).with_context(|| format!("validating Ed25519 key file {}", path.display()))
+    String::from_utf8(bytes).context("key file must be UTF-8 PEM text")
 }
 
 pub fn read_access_policy(path: &Path) -> anyhow::Result<AccessPolicy> {
@@ -346,7 +373,7 @@ mod tests {
         let policy_file = tempfile::NamedTempFile::new().expect("policy file");
         serde_json::to_writer_pretty(&policy_file, &AccessPolicy::empty()).expect("write policy");
 
-        let http_only = ExposeArgs { http: Some("8080".parse().expect("origin")), ssh: None, tcp: Vec::new() };
+        let http_only = ExposeArgs { http: Some("8080".parse().expect("origin")), ..ExposeArgs::default() };
         assert!(
             AuthConfig::load(
                 AuthArgs { tcp_secret_file: Some(tcp_file.path().to_path_buf()), ..AuthArgs::default() },
@@ -369,7 +396,7 @@ mod tests {
             .is_err()
         );
 
-        let tcp_only = ExposeArgs { http: None, ssh: None, tcp: vec!["pg=5432".parse().expect("route")] };
+        let tcp_only = ExposeArgs { tcp: vec!["pg=5432".parse().expect("route")], ..ExposeArgs::default() };
         let cfg = AuthConfig::load(
             AuthArgs { tcp_secret_file: Some(tcp_file.path().to_path_buf()), ..AuthArgs::default() },
             &tcp_only,
@@ -379,9 +406,9 @@ mod tests {
         assert_eq!(cfg.announcement_secrets().ssh, CarrierHint::SharedSecret);
 
         let ssh_and_tcp = ExposeArgs {
-            http: None,
             ssh: Some("22".parse().expect("origin")),
             tcp: vec!["pg=5432".parse().expect("route")],
+            ..ExposeArgs::default()
         };
         let both_auth = AuthArgs {
             allow_email: vec![],
@@ -404,6 +431,7 @@ mod tests {
             deployed_hostname: None,
             relay_secret: None,
             deployed_fingerprint: None,
+            e2e_key: None,
         };
         assert!(cfg.prepare(&mut state).expect("prepare"));
         let settings = cfg.relay_settings(&state).expect("settings");
@@ -417,7 +445,7 @@ mod tests {
 
     #[test]
     fn allow_email_and_allow_tcp_email_configure_broker_and_ephemeral_issuer() {
-        let ssh_only = ExposeArgs { http: None, ssh: Some("22".parse().expect("ssh")), tcp: Vec::new() };
+        let ssh_only = ExposeArgs { ssh: Some("22".parse().expect("ssh")), ..ExposeArgs::default() };
         let cfg = AuthConfig::load(
             AuthArgs { allow_email: vec!["alice@example.com".parse().expect("rule")], ..AuthArgs::default() },
             &ssh_only,
@@ -433,7 +461,7 @@ mod tests {
         let http_and_ssh = ExposeArgs {
             http: Some("8080".parse().expect("http")),
             ssh: Some("22".parse().expect("ssh")),
-            tcp: Vec::new(),
+            ..ExposeArgs::default()
         };
         let split = AuthConfig::load(
             AuthArgs {
@@ -448,7 +476,7 @@ mod tests {
         assert_eq!(split.tcp_rules.len(), 1);
         assert!(split.cli_issuer_pubkey().is_some());
 
-        let http_only = ExposeArgs { http: Some("8080".parse().expect("http")), ssh: None, tcp: Vec::new() };
+        let http_only = ExposeArgs { http: Some("8080".parse().expect("http")), ..ExposeArgs::default() };
         let web_only = AuthConfig::load(
             AuthArgs { allow_email: vec!["alice@example.com".parse().expect("rule")], ..AuthArgs::default() },
             &http_only,
@@ -490,5 +518,10 @@ mod tests {
             CarrierAuthArgs { login: true, no_auth: true, ..CarrierAuthArgs::default() }.resolve().is_err(),
             "login and no_auth must conflict"
         );
+
+        let noise_pub = flareway_auth::noise::NoisePrivateKey::generate().expect("noise").public_key();
+        let mut pub_file = tempfile::NamedTempFile::new().expect("pub file");
+        writeln!(pub_file, "  {noise_pub}  ").expect("write pub");
+        assert_eq!(read_noise_public_key(pub_file.path()).expect("read pub"), noise_pub);
     }
 }

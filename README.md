@@ -170,7 +170,8 @@ flareway forward mybox.<your-subdomain>.workers.dev/pg --listen 5432
 
 - `--listen` (`-l`) accepts a bare port (bound to `127.0.0.1`) or `host:port`.
 - `HOST/NAME` expands to `https://HOST/.flareway/tcp/NAME`; full `https://` URLs are also accepted.
-- Add `--tcp-secret-file PATH` on server and client when exposing unauthenticated internal services.
+- Add `--tcp-secret-file PATH`, `--allow-tcp-email RULE` or `--access-policy PATH` on server and client when exposing internal services.
+- For unencrypted TCP protocols (Redis, VNC, plaintext dev databases), add `--e2e` (or `--e2e-key-file PATH` generated with `flareway keygen --type x25519 --out PATH`) on `serve`/`quick` and pass the announced `--e2e-pubkey x25519:...` (or `--e2e-pubkey-file PATH`) on `forward` to encrypt payloads end to end with Noise NK inside the WebSocket.
 
 To save an alias in your SSH config:
 

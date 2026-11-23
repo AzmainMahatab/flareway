@@ -1,11 +1,14 @@
 //! What a tunnel exposes, shared by `quick` and `serve`.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Args;
 use flareway_auth::carrier::{CarrierRoute, validate_tcp_name};
+use flareway_auth::noise::{NoisePrivateKey, NoisePublicKey};
 use flareway_edge::ingress::{Ingress, PathPrefix};
 use flareway_edge::service::{HttpOrigin, READY_PATH, SSH_PATH, Service, SessionRegistry, TCP_PATH_PREFIX, TcpOrigin};
 use http::uri::Scheme;
@@ -89,7 +92,7 @@ pub struct AnnouncementSecrets {
     pub tcp: CarrierHint,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(required = true, multiple = true)]
 pub struct ExposeArgs {
     /// Local HTTP server to expose, as a port or host:port.
@@ -101,6 +104,12 @@ pub struct ExposeArgs {
     /// Local TCP server to expose as NAME=ADDR (port or host:port); repeat for multiple routes.
     #[arg(long, value_name = "NAME=ADDR")]
     pub tcp: Vec<TcpRoute>,
+    /// Encrypt `--tcp` carrier payloads end to end with Noise NK (X25519), hiding plaintext from Cloudflare TLS termination.
+    #[arg(long, requires = "tcp", conflicts_with = "e2e_key_file")]
+    pub e2e: bool,
+    /// PKCS#8 X25519 private key PEM file for `--tcp` Noise E2E encryption.
+    #[arg(long = "e2e-key-file", value_name = "PATH", requires = "tcp", conflicts_with = "e2e")]
+    pub e2e_key_file: Option<PathBuf>,
 }
 
 impl ExposeArgs {
@@ -110,6 +119,10 @@ impl ExposeArgs {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.e2e || self.e2e_key_file.is_some() {
+            anyhow::ensure!(!self.tcp.is_empty(), "--e2e and --e2e-key-file require at least one --tcp route");
+            anyhow::ensure!(!(self.e2e && self.e2e_key_file.is_some()), "--e2e and --e2e-key-file cannot be combined");
+        }
         let mut seen = HashSet::with_capacity(self.tcp.len());
         for route in &self.tcp {
             anyhow::ensure!(seen.insert(route.name.as_str()), "duplicate --tcp route name {:?}", route.name.as_str());
@@ -117,25 +130,27 @@ impl ExposeArgs {
         Ok(())
     }
 
-    pub fn ingress(&self) -> anyhow::Result<Ingress> {
-        self.ingress_with_sessions(None)
-    }
-
-    pub fn ingress_with_sessions(&self, sessions: Option<&SessionRegistry>) -> anyhow::Result<Ingress> {
+    pub fn ingress_with_options(
+        &self,
+        sessions: Option<&SessionRegistry>,
+        e2e_key: Option<&Arc<NoisePrivateKey>>,
+    ) -> anyhow::Result<Ingress> {
         self.validate()?;
         let mut ingress = Ingress::default()
             .route(prefix(READY_PATH), Service::Status(StatusCode::NO_CONTENT))
             // Why: keep unconfigured /.flareway/tcp/* names on 404 instead of falling through to --http.
             .route(prefix(TCP_PATH_PREFIX), Service::Status(StatusCode::NOT_FOUND));
         if let Some(ssh) = &self.ssh {
-            ingress = ingress.route(prefix(SSH_PATH), tcp_service(ssh.socket_address(), CarrierRoute::Ssh, sessions));
+            ingress =
+                ingress.route(prefix(SSH_PATH), tcp_service(ssh.socket_address(), CarrierRoute::Ssh, sessions, None));
         }
         for route in &self.tcp {
             let route_path = format!("{TCP_PATH_PREFIX}/{}", route.name);
             let path = PathPrefix::new(&route_path)
                 .expect("invariant: TCP route names are single path segments without slashes");
             let tcp_route = CarrierRoute::Tcp(route.name.as_str().to_owned());
-            ingress = ingress.route(path, tcp_service(route.origin.socket_address(), tcp_route, sessions));
+            ingress =
+                ingress.route(path, tcp_service(route.origin.socket_address(), tcp_route, sessions, e2e_key.cloned()));
         }
         if let Some(http) = &self.http {
             ingress = ingress.fallback(Service::Http(HttpOrigin::new(http.authority().clone())));
@@ -144,7 +159,12 @@ impl ExposeArgs {
     }
 
     /// The lines to print once `base_url` serves this tunnel.
-    pub fn announcement(&self, base_url: &Uri, secrets: AnnouncementSecrets) -> anyhow::Result<Vec<String>> {
+    pub fn announcement(
+        &self,
+        base_url: &Uri,
+        secrets: AnnouncementSecrets,
+        e2e_pubkey: Option<&NoisePublicKey>,
+    ) -> anyhow::Result<Vec<String>> {
         anyhow::ensure!(base_url.scheme() == Some(&Scheme::HTTPS), "public URL must use HTTPS");
         let host = base_url.host().context("public URL has no hostname")?;
         let mut lines = Vec::new();
@@ -154,9 +174,10 @@ impl ExposeArgs {
         if self.ssh.is_some() {
             lines.push(format!("SSH:  ssh -o ProxyCommand=\"flareway proxy %h{}\" <user>@{host}", secrets.ssh.flag()));
         }
+        let e2e_flag = e2e_pubkey.map_or_else(String::new, |pubkey| format!(" --e2e-pubkey {pubkey}"));
         for route in &self.tcp {
             lines.push(format!(
-                "TCP ({}): flareway forward {host}/{} --listen {}{}",
+                "TCP ({}): flareway forward {host}/{} --listen {}{}{e2e_flag}",
                 route.name,
                 route.name,
                 route.origin.port(),
@@ -167,10 +188,18 @@ impl ExposeArgs {
     }
 }
 
-fn tcp_service(addr: String, route: CarrierRoute, sessions: Option<&SessionRegistry>) -> Service {
+fn tcp_service(
+    addr: String,
+    route: CarrierRoute,
+    sessions: Option<&SessionRegistry>,
+    e2e_key: Option<Arc<NoisePrivateKey>>,
+) -> Service {
     let mut origin = TcpOrigin::new(addr, route);
     if let Some(sessions) = sessions {
         origin = origin.with_sessions(sessions.clone());
+    }
+    if let Some(key) = e2e_key {
+        origin = origin.with_e2e(key);
     }
     Service::TcpOverWebSocket(origin)
 }
@@ -209,13 +238,13 @@ mod tests {
     #[test]
     fn rejects_duplicate_tcp_route_names() {
         let duplicate = Options::try_parse_from(["test", "--tcp", "pg=5432", "--tcp", "pg=5433"]).expect("syntax ok");
-        assert!(duplicate.expose.ingress().is_err());
+        assert!(duplicate.expose.ingress_with_options(None, None).is_err());
     }
 
     #[test]
     fn ingress_routes_tcp_segments_and_isolates_unknown_names_from_http() {
         let options = Options::try_parse_from(["test", "--http", "8080", "--tcp", "pg=5432"]).expect("valid");
-        let ingress = options.expose.ingress().expect("ingress");
+        let ingress = options.expose.ingress_with_options(None, None).expect("ingress");
         assert!(
             matches!(ingress.resolve("/.flareway/tcp/pg"), Service::TcpOverWebSocket(o) if o.address() == "127.0.0.1:5432")
         );
@@ -230,42 +259,69 @@ mod tests {
             http: None,
             ssh: Some("22".parse().expect("origin")),
             tcp: vec!["pg=5432".parse().expect("route")],
+            ..ExposeArgs::default()
         };
         let url = "https://mybox.example.workers.dev/".parse().expect("URL");
         assert_eq!(
-            expose.announcement(&url, AnnouncementSecrets::default()).expect("public"),
+            expose.announcement(&url, AnnouncementSecrets::default(), None).expect("public"),
             [
                 "SSH:  ssh -o ProxyCommand=\"flareway proxy %h\" <user>@mybox.example.workers.dev",
                 "TCP (pg): flareway forward mybox.example.workers.dev/pg --listen 5432",
             ]
         );
         let protected = expose
-            .announcement(&url, AnnouncementSecrets { ssh: CarrierHint::SharedSecret, tcp: CarrierHint::Public })
+            .announcement(&url, AnnouncementSecrets { ssh: CarrierHint::SharedSecret, tcp: CarrierHint::Public }, None)
             .expect("ssh only");
         assert!(protected[0].contains("--tcp-secret-file PATH"));
         assert!(!protected[1].contains("--tcp-secret-file"));
         let policy_only = expose
-            .announcement(&url, AnnouncementSecrets { ssh: CarrierHint::AccessPolicy, tcp: CarrierHint::AccessPolicy })
+            .announcement(
+                &url,
+                AnnouncementSecrets { ssh: CarrierHint::AccessPolicy, tcp: CarrierHint::AccessPolicy },
+                None,
+            )
             .expect("policy");
         assert!(policy_only[0].contains("--key-file PATH"));
         assert!(policy_only[1].contains("--key-file PATH"));
         let otp_only = expose
-            .announcement(&url, AnnouncementSecrets { ssh: CarrierHint::EmailOtp, tcp: CarrierHint::EmailOtp })
+            .announcement(&url, AnnouncementSecrets { ssh: CarrierHint::EmailOtp, tcp: CarrierHint::EmailOtp }, None)
             .expect("otp");
         assert!(otp_only[0].contains(" --login"));
         assert!(otp_only[1].contains(" --login"));
         let both = expose
-            .announcement(&url, AnnouncementSecrets { ssh: CarrierHint::SharedSecret, tcp: CarrierHint::SharedSecret })
+            .announcement(
+                &url,
+                AnnouncementSecrets { ssh: CarrierHint::SharedSecret, tcp: CarrierHint::SharedSecret },
+                None,
+            )
             .expect("both");
         assert!(both[0].contains("--tcp-secret-file PATH"));
         assert!(both[1].contains("--tcp-secret-file PATH"));
+
+        let e2e_pub = NoisePrivateKey::generate().expect("e2e").public_key();
+        let e2e_lines = expose
+            .announcement(
+                &url,
+                AnnouncementSecrets { ssh: CarrierHint::EmailOtp, tcp: CarrierHint::EmailOtp },
+                Some(&e2e_pub),
+            )
+            .expect("e2e announcement");
+        assert!(!e2e_lines[0].contains("--e2e-pubkey"), "SSH never enables Noise E2E");
+        assert!(e2e_lines[1].contains(&format!("--login --e2e-pubkey {e2e_pub}")));
+
+        let ingress =
+            expose.ingress_with_options(None, Some(&Arc::new(NoisePrivateKey::generate().expect("k")))).expect("ing");
+        assert!(matches!(ingress.resolve("/.flareway/ssh"), Service::TcpOverWebSocket(o) if !o.is_e2e()));
+        assert!(matches!(ingress.resolve("/.flareway/tcp/pg"), Service::TcpOverWebSocket(o) if o.is_e2e()));
     }
 
     #[test]
     fn announcements_require_an_absolute_https_url() {
-        let expose = ExposeArgs { http: Some("8080".parse().expect("origin")), ssh: None, tcp: Vec::new() };
+        let expose = ExposeArgs { http: Some("8080".parse().expect("origin")), ..ExposeArgs::default() };
         for input in ["/relative", "http://mybox.example.workers.dev/"] {
-            assert!(expose.announcement(&input.parse().expect("URI"), AnnouncementSecrets::default()).is_err());
+            assert!(expose.announcement(&input.parse().expect("URI"), AnnouncementSecrets::default(), None).is_err());
         }
+        let no_tcp_e2e = ExposeArgs { http: Some("8080".parse().expect("origin")), e2e: true, ..ExposeArgs::default() };
+        assert!(no_tcp_e2e.validate().is_err());
     }
 }

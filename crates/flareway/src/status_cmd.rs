@@ -77,6 +77,7 @@ mod tests {
                 deployed_hostname: deployed.map(str::to_owned),
                 relay_secret: None,
                 deployed_fingerprint: None,
+                e2e_key: None,
             }),
         }
     }

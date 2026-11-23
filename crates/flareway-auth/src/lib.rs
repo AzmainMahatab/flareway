@@ -6,6 +6,7 @@ pub mod broker;
 pub mod carrier;
 pub mod cookies;
 pub mod flow;
+pub mod noise;
 pub mod pkce;
 pub mod recipient;
 pub mod secret;

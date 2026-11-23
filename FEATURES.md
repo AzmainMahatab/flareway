@@ -20,9 +20,8 @@
   services as TCP-over-WebSocket, and every other path goes to the HTTP origin.
 - **SSH client:** `flareway proxy <host>` is an SSH `ProxyCommand` that bridges stdin/stdout to the carrier
   WebSocket. It flushes every message, answers pings and closes, and pings every 54 s so idle sessions stay open.
-- **Generic TCP forwarding:** `serve` and `quick` accept repeatable `--tcp NAME=ADDR` routes (`/.flareway/tcp/NAME`,
-  with unconfigured names isolated on `404`), and `flareway forward TARGET --listen ADDR` (`HOST/NAME` or URL) binds a
-  local TCP listener bridging concurrent connections over shared-TLS carrier WebSockets.
+- **Generic TCP forwarding and Noise E2E encryption:** `serve` and `quick` accept repeatable `--tcp NAME=ADDR` routes (`/.flareway/tcp/NAME`,
+  with unconfigured names isolated on `404`) plus optional `--e2e` (persisted `ServeState` X25519 key on `serve`, ephemeral on `quick`) or `--e2e-key-file PATH` (PKCS#8 X25519 PEM generated via `flareway keygen --type x25519`), and `flareway forward TARGET --listen ADDR [--e2e-pubkey PUBKEY | --e2e-pubkey-file PATH]` binds a local TCP listener bridging concurrent connections over shared-TLS or Noise NK (`Noise_NK_25519_ChaChaPoly_SHA256`) end-to-end encrypted WebSockets.
 - **SSH aliases:** `flareway ssh add ALIAS TARGET` upserts a profile in a separate managed Include file;
   `ssh remove ALIAS` removes it. Optional user, identity, config and proxy executable paths are supported.
   Original config text is preserved, concurrent edits are locked, and new files have private permissions.
@@ -72,5 +71,4 @@
 
 See [ROADMAP.md](ROADMAP.md) for the full list. Highlights:
 - Execute the workflows, verify platform release builds and publish a first release.
-- Optional Noise end-to-end encryption for generic TCP streams.
 - Multiple HTTP routes, a configuration file, health reporting and running as a background service.

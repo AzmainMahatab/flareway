@@ -64,6 +64,10 @@ curl -sI https://NAME.SUBDOMAIN.workers.dev/ | grep -i x-flareway-offline-reason
   key and subject are not revoked in `access.json`, and ensure client and connector clocks agree within 30 s.
   Check `audit.log.<UTC-date>` on the connector host for `carrier_denied` events and reasons.
 
+**`flareway forward` fails with `400 Bad Request` or `E2E encryption failed`:**
+- When `serve` / `quick` is started with `--e2e` or `--e2e-key-file`, all `--tcp` routes require `flareway forward` to pass matching `--e2e-pubkey x25519:...` (or `--e2e-pubkey-file PATH`). Plain clients fail before dialing the local origin (`e2e_required` in `audit.log.*`).
+- If `forward --e2e-pubkey` fails after `101`, confirm the public key matches the running connector (`flareway keygen --public-key PATH` for `--e2e-key-file`) and that the target URL uses the matching `/.flareway/tcp/<name>` route.
+
 **`ssh add` refuses a path on Windows or a pre-existing alias does not work in Git Bash:** Windows OpenSSH and Git
 Bash's MSYS OpenSSH share the same `Include` file (`Include "X:/..." "/x/..."`); if an alias was created by an older
 build, remove and re-add it so both path forms are written. Windows proxy arguments reject `$`, `` ` ``, `\` and `"`, and

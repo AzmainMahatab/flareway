@@ -1,7 +1,10 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Args;
+use flareway_auth::carrier::CarrierRoute;
+use flareway_auth::noise::{E2E_SUBPROTOCOL, NoisePublicKey};
 use flareway_edge::carrier::{self, CarrierAuth, CarrierClient};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinError, JoinSet};
@@ -26,6 +29,12 @@ pub struct ForwardArgs {
     /// Print the login URL instead of automatically opening a browser (`--login` only).
     #[arg(long, requires = "login")]
     no_browser: bool,
+    /// Require Noise E2E encryption matching this server `x25519:...` public key.
+    #[arg(long = "e2e-pubkey", value_name = "PUBKEY", conflicts_with = "e2e_pubkey_file")]
+    e2e_pubkey: Option<NoisePublicKey>,
+    /// File containing the server's `x25519:...` public key for Noise E2E encryption.
+    #[arg(long = "e2e-pubkey-file", value_name = "PATH", conflicts_with = "e2e_pubkey")]
+    e2e_pubkey_file: Option<PathBuf>,
 }
 
 /// Binds a local TCP listener and forwards each accepted connection over a flareway carrier WebSocket.
@@ -35,6 +44,7 @@ pub async fn run(args: ForwardArgs) -> anyhow::Result<()> {
 
 async fn run_command(args: ForwardArgs, shutdown: CancellationToken) -> anyhow::Result<()> {
     let url = args.target.0;
+    let e2e = resolve_e2e_target(&url, args.e2e_pubkey, args.e2e_pubkey_file.as_deref())?;
     let mode = args.auth.resolve()?;
     let provider = CarrierAuthProvider::from_state_dir(&url, mode, !args.no_browser)?;
     // Why: complete any interactive browser Email OTP sign-in before binding/announcing so TCP clients do not time out.
@@ -45,34 +55,68 @@ async fn run_command(args: ForwardArgs, shutdown: CancellationToken) -> anyhow::
         .await
         .with_context(|| format!("binding local TCP listener on {}", args.listen.socket_address()))?;
     let local_addr = listener.local_addr().context("reading bound TCP listener address")?;
-    info!(listen = %local_addr, target = %url, "forwarding TCP connections");
+    info!(listen = %local_addr, target = %url, e2e = e2e.is_some(), "forwarding TCP connections");
     // Why: the bound address line is the command's stdout data output, separate from diagnostics.
     println!("Listening on {local_addr} -> {url}");
     serve_listener(listener, shutdown, move |tcp, stop| {
         let client = client.clone();
         let provider = provider.clone();
         let url = url.clone();
+        let e2e = e2e.clone();
         async move {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => Ok(()),
-                result = forward_one(&client, &provider, &url, tcp, stop.clone()) => result,
+                result = forward_one(&client, &provider, &url, e2e.as_ref(), tcp, stop.clone()) => result,
             }
         }
     })
     .await
 }
 
+fn resolve_e2e_target(
+    url: &http::Uri,
+    pubkey: Option<NoisePublicKey>,
+    pubkey_file: Option<&Path>,
+) -> anyhow::Result<Option<(NoisePublicKey, CarrierRoute)>> {
+    let resolved = match (pubkey, pubkey_file) {
+        (Some(_), Some(_)) => anyhow::bail!("provide at most one of --e2e-pubkey or --e2e-pubkey-file"),
+        (Some(key), None) => Some(key),
+        (None, Some(path)) => Some(crate::auth_options::read_noise_public_key(path)?),
+        (None, None) => None,
+    };
+    let Some(key) = resolved else { return Ok(None) };
+    let route = CarrierRoute::from_path(url.path()).with_context(|| {
+        format!("--e2e-pubkey requires a standard /.flareway/tcp/<name> route URL, got {}", url.path())
+    })?;
+    anyhow::ensure!(
+        matches!(route, CarrierRoute::Tcp(_)),
+        "--e2e-pubkey only supports --tcp routes, not {}",
+        route.label()
+    );
+    Ok(Some((key, route)))
+}
+
 async fn forward_one(
     client: &CarrierClient,
     provider: &CarrierAuthProvider,
     url: &http::Uri,
+    e2e: Option<&(NoisePublicKey, CarrierRoute)>,
     tcp: TcpStream,
     stop: CancellationToken,
 ) -> anyhow::Result<()> {
-    let socket = provider.connect_carrier(client, url, stop).await?;
+    let subprotocol = e2e.map(|_| E2E_SUBPROTOCOL);
+    let mut socket = provider.connect_carrier_with_subprotocol(client, url, subprotocol, stop.clone()).await?;
+    if let Some((pubkey, route)) = e2e {
+        let transport = carrier::handshake_e2e_client(&mut socket, pubkey, route, stop.clone()).await?;
+        let (read, write) = tcp.into_split();
+        return carrier::pipe_cancellable_encrypted(socket, transport, read, write, stop)
+            .await
+            .map(|_| ())
+            .context("carrier session");
+    }
     let (read, write) = tcp.into_split();
-    carrier::pipe(socket, read, write).await.context("carrier session")
+    carrier::pipe_cancellable(socket, read, write, stop).await.map(|_| ()).context("carrier session")
 }
 
 async fn serve_listener<F, Fut>(listener: TcpListener, shutdown: CancellationToken, handle: F) -> anyhow::Result<()>
@@ -182,10 +226,50 @@ mod tests {
             ],
             &["flareway", "forward", "mybox.example.workers.dev/pg", "-l", "5432", "--login", "--no-auth"],
             &["flareway", "forward", "mybox.example.workers.dev/pg", "-l", "5432", "--no-browser"],
+            &["flareway", "forward", "mybox.example.workers.dev/pg", "-l", "5432", "--e2e-pubkey", "x25519:not-valid"],
+            &[
+                "flareway",
+                "forward",
+                "mybox.example.workers.dev/pg",
+                "-l",
+                "5432",
+                "--e2e-pubkey",
+                "x25519:KLUv_QAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAE",
+                "--e2e-pubkey-file",
+                "e2e.pub",
+            ],
         ];
         for argv in invalid {
             assert!(Options::try_parse_from(argv.iter().copied()).is_err(), "{argv:?}");
         }
+
+        let key = flareway_auth::noise::NoisePrivateKey::generate().expect("noise key");
+        let pubkey = key.public_key();
+        let pubkey_text = pubkey.to_string();
+        let Options { command: Sub::Forward(e2e_args) } = Options::try_parse_from([
+            "flareway",
+            "forward",
+            "mybox.example.workers.dev/pg",
+            "-l",
+            "5432",
+            "--e2e-pubkey",
+            &pubkey_text,
+        ])
+        .expect("e2e pubkey arg");
+        let resolved =
+            resolve_e2e_target(&e2e_args.target.0, e2e_args.e2e_pubkey, None).expect("resolve").expect("some");
+        assert_eq!(resolved, (pubkey.clone(), CarrierRoute::Tcp("pg".into())));
+
+        let mut file = tempfile::NamedTempFile::new().expect("pub file");
+        std::io::Write::write_all(&mut file, pubkey_text.as_bytes()).expect("write");
+        let from_file =
+            resolve_e2e_target(&e2e_args.target.0, None, Some(file.path())).expect("file resolve").expect("some");
+        assert_eq!(from_file, resolved);
+
+        let custom_url: http::Uri = "https://mybox.example.workers.dev/custom/path".parse().expect("custom");
+        assert!(resolve_e2e_target(&custom_url, Some(pubkey.clone()), None).is_err());
+        let ssh_url: http::Uri = "https://mybox.example.workers.dev/.flareway/ssh".parse().expect("ssh");
+        assert!(resolve_e2e_target(&ssh_url, Some(pubkey), None).is_err());
     }
 
     #[tokio::test]

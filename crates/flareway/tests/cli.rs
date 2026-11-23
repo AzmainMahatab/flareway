@@ -557,3 +557,55 @@ async fn login_logout_ssh_profiles_and_forward_login_flags() {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
 }
+
+#[tokio::test]
+async fn x25519_keygen_public_key_and_forward_e2e_pubkey_file_cli() {
+    use std::ffi::OsStr;
+    let directory = tempfile::tempdir().expect("directory");
+    let e2e_key = directory.path().join("e2e.key");
+    let out = run_cli_ok(
+        directory.path(),
+        &[OsStr::new("keygen"), OsStr::new("--type"), OsStr::new("x25519"), OsStr::new("--out"), e2e_key.as_os_str()],
+    )
+    .await;
+    let pubkey = out.trim().to_owned();
+    assert!(pubkey.starts_with("x25519:"), "{pubkey}");
+
+    let shown =
+        run_cli_ok(directory.path(), &[OsStr::new("keygen"), OsStr::new("--public-key"), e2e_key.as_os_str()]).await;
+    assert_eq!(shown.trim(), pubkey);
+
+    let pub_file = directory.path().join("e2e.pub");
+    std::fs::write(&pub_file, format!("{pubkey}\n")).expect("write pub");
+
+    let conflict = run_cli(
+        directory.path(),
+        &[
+            OsStr::new("forward"),
+            OsStr::new("box.example.workers.dev/pg"),
+            OsStr::new("--listen"),
+            OsStr::new("0"),
+            OsStr::new("--e2e-pubkey"),
+            OsStr::new(&pubkey),
+            OsStr::new("--e2e-pubkey-file"),
+            pub_file.as_os_str(),
+        ],
+    )
+    .await;
+    assert!(!conflict.status.success());
+
+    let missing_file = directory.path().join("missing.pub");
+    let missing = run_cli(
+        directory.path(),
+        &[
+            OsStr::new("forward"),
+            OsStr::new("box.example.workers.dev/pg"),
+            OsStr::new("--listen"),
+            OsStr::new("0"),
+            OsStr::new("--e2e-pubkey-file"),
+            missing_file.as_os_str(),
+        ],
+    )
+    .await;
+    assert!(!missing.status.success());
+}

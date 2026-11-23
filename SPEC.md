@@ -24,8 +24,8 @@ Explicit `4` or `6` restricts discovery to one family.
 
 ### `flareway serve`
 
-`flareway serve --name NAME [--http ADDR] [--ssh ADDR] [--tcp NAME=ADDR]...` needs at least one of `--http`, `--ssh`
-or `--tcp`. Each `--tcp` route names a 1–63 lowercase alphanumeric/inner-hyphen route with no duplicates.
+`flareway serve --name NAME [--http ADDR] [--ssh ADDR] [--tcp NAME=ADDR]... [--e2e | --e2e-key-file PATH]` needs at least one of `--http`, `--ssh`
+or `--tcp`. Each `--tcp` route names a 1–63 lowercase alphanumeric/inner-hyphen route with no duplicates. With `--tcp`, optional `--e2e` generates and persists an X25519 keypair in `ServeState` (reused across restarts), or `--e2e-key-file PATH` loads an RFC 8410 PKCS#8 X25519 PEM file without modifying saved state; neither affects `--ssh`.
 
 - **`NAME`** is 1–63 characters: lowercase letters, digits and inner hyphens.
 - **Credentials:** `--account-id` / `CLOUDFLARE_ACCOUNT_ID`, plus exactly one of `--api-token` /
@@ -146,16 +146,16 @@ them. Authentication responses use `no-store` and `no-referrer`.
 
 ### `flareway quick`
 
-`flareway quick [--http ADDR] [--ssh ADDR] [--tcp NAME=ADDR]...` needs at least one exposed origin.
+`flareway quick [--http ADDR] [--ssh ADDR] [--tcp NAME=ADDR]... [--e2e | --e2e-key-file PATH]` needs at least one exposed origin.
 
 - **`ADDR`** is either a bare port, meaning `127.0.0.1:PORT`, or `host:port`. A `user@` prefix is dropped. A missing
   port is an error.
 - **Provisioning:** it provisions a quick tunnel, retrying transient API failures as `serve` does, and runs 4 HA
-  connections.
+  connections. With `--e2e`, it generates a fresh ephemeral X25519 keypair per run (`--e2e-key-file PATH` loads a persistent PEM file).
 - **Output:** once `/.flareway/ready` has answered `204` for 15 s with no failure, it prints to stdout:
   - `HTTP: https://<host>` when `--http` is given;
   - the `ssh` command line when `--ssh` is given;
-  - `TCP (NAME): flareway forward <host>/NAME --listen PORT` for each `--tcp` route.
+  - `TCP (NAME): flareway forward <host>/NAME --listen PORT` (appending `--e2e-pubkey x25519:...` when E2E is active) for each `--tcp` route.
 
   The readiness probes resolve the hostname through Cloudflare's resolvers.
 - **Routing:**
@@ -187,12 +187,14 @@ them. Authentication responses use `no-store` and `no-referrer`.
 
 ### `flareway forward`
 
-`flareway forward TARGET --listen ADDR [-l ADDR] [--tcp-secret-file PATH | --token-file PATH | --key-file PATH | --login | --no-auth] [--no-browser]` binds a local TCP listener and bridges each
+`flareway forward TARGET --listen ADDR [-l ADDR] [--tcp-secret-file PATH | --token-file PATH | --key-file PATH | --login | --no-auth] [--no-browser] [--e2e-pubkey PUBKEY | --e2e-pubkey-file PATH]` binds a local TCP listener and bridges each
 accepted TCP connection over its own carrier WebSocket. With `--login`, interactive browser login completes eagerly before binding `--listen`.
 
 - **`TARGET`** is either `HOST/NAME` (expanding to `https://HOST/.flareway/tcp/NAME`, where `NAME` follows `--tcp` route
   naming) or an explicit `https://` URL with a non-root route path.
 - **`--listen` / `-l`** parses an origin address (`PORT` binds `127.0.0.1:PORT`, or `host:port`).
+- **Noise E2E encryption (`--e2e-pubkey` / `--e2e-pubkey-file`):** requires a standard `/.flareway/tcp/<name>` target route (validated before binding), requests and requires `Sec-WebSocket-Protocol: flareway-e2e-noise-nk-v1`, completes a 1-RTT `Noise_NK_25519_ChaChaPoly_SHA256` handshake with prologue `flareway-e2e-v1\0tcp:<name>` (rejecting low-order X25519 points), and encrypts each TCP read chunk (up to `32 KiB`, within `65,519`-byte Noise frame limits) inside binary WebSocket messages. Plain clients hitting an E2E-enabled `TcpOrigin` fail before origin dial with `400 Bad Request` (`e2e_required`).
+- **Key generation:** `flareway keygen [--type ed25519|x25519] --out PATH` writes Ed25519 or RFC 8410 X25519 PKCS#8 PEM private keys; `flareway keygen --public-key PATH` auto-detects both key types and prints `ed25519:...` or `x25519:...`.
 - **Concurrency and lifecycle:** multiple local TCP clients run concurrently over independent WebSocket sessions sharing
   TLS configuration; a failed upstream dial closes only that client socket without stopping the listener.
 - **Output and exit:** prints `Listening on LOCAL_ADDR -> URL` on stdout once bound; Ctrl-C drains/cancels active

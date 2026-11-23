@@ -386,15 +386,26 @@ impl CarrierAuthProvider {
         url: &Uri,
         shutdown: CancellationToken,
     ) -> anyhow::Result<CarrierSocket> {
+        self.connect_carrier_with_subprotocol(client, url, None, shutdown).await
+    }
+
+    /// Connects a carrier socket with an optional WebSocket subprotocol and single-flight `--login` retry.
+    pub async fn connect_carrier_with_subprotocol(
+        &self,
+        client: &CarrierClient,
+        url: &Uri,
+        subprotocol: Option<&str>,
+        shutdown: CancellationToken,
+    ) -> anyhow::Result<CarrierSocket> {
         let auth = self.initial_auth(shutdown.clone()).await?;
-        match client.connect_with_auth(url, &auth).await {
+        match client.connect_with_auth_and_subprotocol(url, &auth, subprotocol).await {
             Ok(socket) => Ok(socket),
             Err(err) if err.is_auth_rejected() => {
                 if let CarrierAuth::Token(failed) = &auth
                     && let Some(refreshed) = self.refresh_after_rejection(failed, shutdown).await?
                 {
                     return client
-                        .connect_with_auth(url, &refreshed)
+                        .connect_with_auth_and_subprotocol(url, &refreshed, subprotocol)
                         .await
                         .with_context(|| format!("connecting to {url}"));
                 }

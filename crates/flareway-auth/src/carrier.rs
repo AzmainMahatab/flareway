@@ -198,58 +198,16 @@ impl CarrierSigningKey {
     /// Never in practice: base64 encoding produces pure ASCII bytes.
     pub fn to_pem(&self) -> Result<String, AuthError> {
         let der = self.pkcs8_der()?;
-        let b64 = STANDARD.encode(der);
-        let mut pem = String::from(PEM_BEGIN);
-        pem.push('\n');
-        for chunk in b64.as_bytes().chunks(PEM_LINE_LEN) {
-            let line = std::str::from_utf8(chunk).expect("invariant: base64 bytes are ASCII");
-            pem.push_str(line);
-            pem.push('\n');
-        }
-        pem.push_str(PEM_END);
-        pem.push('\n');
-        Ok(pem)
+        Ok(encode_pkcs8_pem(&der))
     }
 
     pub fn from_pem(text: &str) -> Result<Self, AuthError> {
-        if text.len() > MAX_PEM_BYTES {
-            return Err(AuthError::Invalid("PEM signing key exceeds maximum size"));
-        }
-        let mut state = PemParseState::Before;
-        let mut body = String::new();
-        for raw_line in text.lines() {
-            let line = raw_line.trim();
-            match state {
-                PemParseState::Before => {
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if line != PEM_BEGIN {
-                        return Err(AuthError::Invalid("signing key must be a PKCS#8 BEGIN PRIVATE KEY PEM block"));
-                    }
-                    state = PemParseState::Inside;
-                }
-                PemParseState::Inside => {
-                    if line == PEM_END {
-                        state = PemParseState::After;
-                    } else if line.is_empty() {
-                        return Err(AuthError::Invalid("signing key PEM contains blank interior lines"));
-                    } else {
-                        body.push_str(line);
-                    }
-                }
-                PemParseState::After => {
-                    if !line.is_empty() {
-                        return Err(AuthError::Invalid("unexpected trailing data after PEM END PRIVATE KEY block"));
-                    }
-                }
-            }
-        }
-        if state != PemParseState::After || body.is_empty() {
-            return Err(AuthError::Invalid("incomplete PKCS#8 PEM private key"));
-        }
-        let der = STANDARD.decode(body).map_err(|_| AuthError::Invalid("invalid base64 inside signing key PEM"))?;
-        let pair = Ed25519KeyPair::from_pkcs8(&der)
+        let der = decode_pkcs8_pem(text)?;
+        Self::from_pkcs8_der(&der)
+    }
+
+    pub(crate) fn from_pkcs8_der(der: &[u8]) -> Result<Self, AuthError> {
+        let pair = Ed25519KeyPair::from_pkcs8(der)
             .map_err(|_| AuthError::Invalid("PKCS#8 private key is not a valid Ed25519 key"))?;
         Ok(Self(pair))
     }
@@ -275,6 +233,60 @@ enum PemParseState {
     Before,
     Inside,
     After,
+}
+
+pub(crate) fn encode_pkcs8_pem(der: &[u8]) -> String {
+    let b64 = STANDARD.encode(der);
+    let mut pem = String::from(PEM_BEGIN);
+    pem.push('\n');
+    for chunk in b64.as_bytes().chunks(PEM_LINE_LEN) {
+        let line = std::str::from_utf8(chunk).expect("invariant: base64 bytes are ASCII");
+        pem.push_str(line);
+        pem.push('\n');
+    }
+    pem.push_str(PEM_END);
+    pem.push('\n');
+    pem
+}
+
+pub(crate) fn decode_pkcs8_pem(text: &str) -> Result<Vec<u8>, AuthError> {
+    if text.len() > MAX_PEM_BYTES {
+        return Err(AuthError::Invalid("PEM signing key exceeds maximum size"));
+    }
+    let mut state = PemParseState::Before;
+    let mut body = String::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        match state {
+            PemParseState::Before => {
+                if line.is_empty() {
+                    continue;
+                }
+                if line != PEM_BEGIN {
+                    return Err(AuthError::Invalid("signing key must be a PKCS#8 BEGIN PRIVATE KEY PEM block"));
+                }
+                state = PemParseState::Inside;
+            }
+            PemParseState::Inside => {
+                if line == PEM_END {
+                    state = PemParseState::After;
+                } else if line.is_empty() {
+                    return Err(AuthError::Invalid("signing key PEM contains blank interior lines"));
+                } else {
+                    body.push_str(line);
+                }
+            }
+            PemParseState::After => {
+                if !line.is_empty() {
+                    return Err(AuthError::Invalid("unexpected trailing data after PEM END PRIVATE KEY block"));
+                }
+            }
+        }
+    }
+    if state != PemParseState::After || body.is_empty() {
+        return Err(AuthError::Invalid("incomplete PKCS#8 PEM private key"));
+    }
+    STANDARD.decode(body).map_err(|_| AuthError::Invalid("invalid base64 inside signing key PEM"))
 }
 
 /// Validated identity subject label (`1..=128` printable ASCII non-whitespace characters).

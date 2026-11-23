@@ -313,7 +313,7 @@ async fn run_lifetime(
     let expose = ExposeArgs {
         http: Some(std::env::var("FLAREWAY_LIVE_HTTP")?.parse()?),
         ssh: Some(std::env::var("FLAREWAY_LIVE_SSH")?.parse()?),
-        tcp: Vec::new(),
+        ..ExposeArgs::default()
     };
     let auth = AuthConfig::load(auth_args(phase)?, &expose)?;
     let runtime = Runtime {
@@ -324,6 +324,7 @@ async fn run_lifetime(
         expose,
         public_url: url.clone(),
         auth,
+        explicit_e2e_key: None,
         transport: crate::transport::EdgeTransport {
             protocol: match std::env::var("FLAREWAY_LIVE_PROTOCOL").as_deref() {
                 Ok("auto") | Err(std::env::VarError::NotPresent) => flareway_edge::tunnel::ProtocolMode::Auto,

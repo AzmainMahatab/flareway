@@ -6,11 +6,15 @@
 
 use std::fmt;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use flareway_auth::carrier::{CarrierSigningKey, CarrierToken, normalize_host_port, sign_pop_header};
+use flareway_auth::carrier::{CarrierRoute, CarrierSigningKey, CarrierToken, normalize_host_port, sign_pop_header};
+use flareway_auth::noise::{
+    HANDSHAKE_MESSAGE_BYTES, MAX_NOISE_PLAINTEXT_BYTES, NoiseInitiator, NoisePrivateKey, NoisePublicKey,
+    NoiseResponder, NoiseTransport,
+};
 use flareway_auth::{AuthError, CARRIER_POP_HEADER, CARRIER_TOKEN_HEADER, Secret, TCP_SECRET_HEADER};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -30,11 +34,13 @@ use tokio_util::sync::CancellationToken;
 // Why: cloudflared pings every 9/10 of its 60 s pong wait (`websocket/connection.go`); idle SSH sessions through
 // the edge and the relay Worker stay open with this cadence (verified for 6+ minutes idle).
 const PING_PERIOD: Duration = Duration::from_secs(54);
-// Why: one read per burst; 32 KiB matches cloudflared's io.Copy buffer size.
+// Why: one read per burst; 32 KiB matches cloudflared's io.Copy buffer size and stays under Noise's 65519 B limit.
 const READ_CHUNK: usize = 32 * 1024;
+const _: () = assert!(READ_CHUNK <= MAX_NOISE_PLAINTEXT_BYTES);
 const HTTPS_PORT: u16 = 443;
 // Why: a revoked session must close promptly even if the remote peer stalls WebSocket frame drainage.
 const CANCEL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const E2E_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum CarrierError {
@@ -46,6 +52,8 @@ pub enum CarrierError {
     InvalidUrl(String),
     #[error("carrier authentication failed: {0}")]
     Auth(#[from] AuthError),
+    #[error("E2E encryption failed: {0}")]
+    E2e(&'static str),
 }
 
 impl CarrierError {
@@ -117,7 +125,16 @@ impl CarrierClient {
         url: &Uri,
         auth: &CarrierAuth,
     ) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
-        connect_with_tls(url, auth, Arc::clone(&self.tls)).await
+        self.connect_with_auth_and_subprotocol(url, auth, None).await
+    }
+
+    pub async fn connect_with_auth_and_subprotocol(
+        &self,
+        url: &Uri,
+        auth: &CarrierAuth,
+        subprotocol: Option<&str>,
+    ) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
+        connect_with_tls(url, auth, subprotocol, Arc::clone(&self.tls)).await
     }
 
     pub async fn forward(&self, url: &Uri, tcp: TcpStream) -> Result<(), CarrierError> {
@@ -133,12 +150,13 @@ impl CarrierClient {
 
 /// Opens a carrier WebSocket to an `https://` URL.
 pub async fn connect(url: &Uri, auth: &CarrierAuth) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
-    connect_with_tls(url, auth, public_tls_config()).await
+    connect_with_tls(url, auth, None, public_tls_config()).await
 }
 
 async fn connect_with_tls(
     url: &Uri,
     auth: &CarrierAuth,
+    subprotocol: Option<&str>,
     tls: Arc<ClientConfig>,
 ) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
     let invalid = || CarrierError::InvalidUrl(url.to_string());
@@ -162,14 +180,25 @@ async fn connect_with_tls(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| io::Error::other("system clock predates the Unix epoch"))?
         .as_secs();
-    let request = handshake_request(ws_url, auth, unix_secs)?;
-    let (socket, _response) = tokio_tungstenite::client_async(request, tls).await?;
+    let request = handshake_request(ws_url, auth, subprotocol, unix_secs)?;
+    let (socket, response) = tokio_tungstenite::client_async(request, tls).await?;
+    if let Some(expected) = subprotocol {
+        let matched = response
+            .headers()
+            .get(http::header::SEC_WEBSOCKET_PROTOCOL)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim() == expected);
+        if !matched {
+            return Err(CarrierError::E2e("server did not negotiate E2E encryption on this route"));
+        }
+    }
     Ok(socket)
 }
 
 fn handshake_request(
     url: Uri,
     auth: &CarrierAuth,
+    subprotocol: Option<&str>,
     unix_secs: u64,
 ) -> Result<tungstenite::handshake::client::Request, CarrierError> {
     let header_pair = match auth {
@@ -191,12 +220,123 @@ fn handshake_request(
         value.set_sensitive(true);
         request.headers_mut().insert(header_name, value);
     }
+    if let Some(proto) = subprotocol {
+        let value = HeaderValue::from_str(proto).map_err(|_| CarrierError::E2e("invalid WebSocket subprotocol"))?;
+        request.headers_mut().insert(http::header::SEC_WEBSOCKET_PROTOCOL, value);
+    }
     Ok(request)
 }
 
 fn public_tls_config() -> Arc<ClientConfig> {
     let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth())
+}
+
+#[derive(Clone)]
+enum FrameCodec {
+    Plain,
+    Noise(Arc<Mutex<NoiseTransport>>),
+}
+
+impl FrameCodec {
+    fn is_encrypted(&self) -> bool {
+        matches!(self, Self::Noise(_))
+    }
+
+    fn encode(&self, plaintext: &[u8]) -> Result<Bytes, CarrierError> {
+        match self {
+            Self::Plain => Ok(Bytes::copy_from_slice(plaintext)),
+            Self::Noise(transport) => {
+                let mut guard = transport.lock().expect("invariant: Noise transport mutex is not poisoned");
+                Ok(Bytes::from(guard.encrypt(plaintext)?))
+            }
+        }
+    }
+
+    fn decode(&self, payload: Bytes) -> Result<Bytes, CarrierError> {
+        match self {
+            Self::Plain => Ok(payload),
+            Self::Noise(transport) => {
+                let mut guard = transport.lock().expect("invariant: Noise transport mutex is not poisoned");
+                Ok(Bytes::from(guard.decrypt(&payload)?))
+            }
+        }
+    }
+}
+
+async fn recv_handshake_msg<S>(
+    socket: &mut WebSocketStream<S>,
+    cancel: &CancellationToken,
+) -> Result<[u8; HANDSHAKE_MESSAGE_BYTES], CarrierError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(CarrierError::E2e("cancelled during E2E handshake")),
+            message = socket.next() => message,
+        };
+        let Some(message) = next else {
+            return Err(CarrierError::E2e("peer closed carrier before E2E handshake completed"));
+        };
+        match message? {
+            Message::Binary(data) => {
+                let frame: [u8; HANDSHAKE_MESSAGE_BYTES] = data
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| CarrierError::E2e("unexpected Noise handshake frame length"))?;
+                return Ok(frame);
+            }
+            Message::Ping(payload) => socket.send(Message::Pong(payload)).await?,
+            Message::Pong(_) => {}
+            Message::Text(_) | Message::Close(_) | Message::Frame(_) => {
+                return Err(CarrierError::E2e("unexpected WebSocket message during E2E handshake"));
+            }
+        }
+    }
+}
+
+/// Runs the client side of the 1-RTT `Noise_NK_25519_ChaChaPoly_SHA256` handshake over `socket`.
+pub async fn handshake_e2e_client<S>(
+    socket: &mut WebSocketStream<S>,
+    server_pubkey: &NoisePublicKey,
+    route: &CarrierRoute,
+    cancel: CancellationToken,
+) -> Result<NoiseTransport, CarrierError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::time::timeout(E2E_HANDSHAKE_TIMEOUT, async {
+        let mut initiator = NoiseInitiator::new(server_pubkey, route)?;
+        let msg1 = initiator.write_handshake_message()?;
+        socket.send(Message::Binary(Bytes::copy_from_slice(&msg1))).await?;
+        let msg2 = recv_handshake_msg(socket, &cancel).await?;
+        Ok(initiator.read_handshake_response(&msg2)?)
+    })
+    .await
+    .map_err(|_| CarrierError::E2e("E2E handshake timed out"))?
+}
+
+/// Runs the server side of the 1-RTT `Noise_NK_25519_ChaChaPoly_SHA256` handshake over `socket`.
+pub async fn handshake_e2e_server<S>(
+    socket: &mut WebSocketStream<S>,
+    server_key: &NoisePrivateKey,
+    route: &CarrierRoute,
+    cancel: CancellationToken,
+) -> Result<NoiseTransport, CarrierError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::time::timeout(E2E_HANDSHAKE_TIMEOUT, async {
+        let msg1 = recv_handshake_msg(socket, &cancel).await?;
+        let responder = NoiseResponder::new(server_key, route)?;
+        let (msg2, transport) = responder.respond(&msg1)?;
+        socket.send(Message::Binary(Bytes::copy_from_slice(&msg2))).await?;
+        Ok(transport)
+    })
+    .await
+    .map_err(|_| CarrierError::E2e("E2E handshake timed out"))?
 }
 
 /// Carries bytes between `socket` and a byte stream until both directions have closed.
@@ -228,14 +368,48 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    pipe_with_codec(socket, read, write, FrameCodec::Plain, cancel).await
+}
+
+/// Carries Noise-encrypted binary messages between `socket` and a plaintext byte stream until EOF or `cancel`.
+///
+/// # Panics
+/// Never in practice: the only `expect` rejoins the two halves of the socket this function split itself.
+pub async fn pipe_cancellable_encrypted<S, R, W>(
+    socket: WebSocketStream<S>,
+    transport: NoiseTransport,
+    read: R,
+    write: W,
+    cancel: CancellationToken,
+) -> Result<PipeStats, CarrierError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    pipe_with_codec(socket, read, write, FrameCodec::Noise(Arc::new(Mutex::new(transport))), cancel).await
+}
+
+async fn pipe_with_codec<S, R, W>(
+    socket: WebSocketStream<S>,
+    read: R,
+    write: W,
+    codec: FrameCodec,
+    cancel: CancellationToken,
+) -> Result<PipeStats, CarrierError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let (mut sink, mut stream) = socket.split();
     // Why: tungstenite queues pong and close replies inside the sink; the inbound side asks the outbound side to
     // flush them, and tells it once the peer has finished so it stops reading a byte stream nobody will receive.
     let (pong_due, pong_requests) = mpsc::channel(1);
     let peer_done = CancellationToken::new();
     let (bytes_in, bytes_out) = tokio::try_join!(
-        inbound(&mut stream, write, pong_due, peer_done.clone(), cancel.clone()),
-        outbound(read, &mut sink, pong_requests, peer_done, cancel.clone())
+        inbound(&mut stream, write, codec.clone(), pong_due, peer_done.clone(), cancel.clone()),
+        outbound(read, &mut sink, codec, pong_requests, peer_done, cancel.clone())
     )?;
     // Why: end the transport explicitly (HTTP/2 END_STREAM, TLS close_notify). Dropping an h2 stream resets it, and
     // a reset discards frames still queued for sending, which lost the final WebSocket close frame.
@@ -250,6 +424,7 @@ where
 async fn inbound<S, W>(
     stream: &mut SplitStream<WebSocketStream<S>>,
     mut write: W,
+    codec: FrameCodec,
     pong_due: mpsc::Sender<()>,
     peer_done: CancellationToken,
     cancel: CancellationToken,
@@ -269,10 +444,14 @@ where
         let Some(message) = next else { break };
         match message {
             Ok(Message::Binary(data)) => {
-                deliver(&mut write, &data).await?;
-                total = total.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+                let plaintext = codec.decode(data)?;
+                deliver(&mut write, &plaintext).await?;
+                total = total.saturating_add(u64::try_from(plaintext.len()).unwrap_or(u64::MAX));
             }
             Ok(Message::Text(text)) => {
+                if codec.is_encrypted() {
+                    return Err(CarrierError::E2e("unexpected text WebSocket message on E2E stream"));
+                }
                 let bytes = text.as_bytes();
                 deliver(&mut write, bytes).await?;
                 total = total.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
@@ -303,6 +482,7 @@ async fn deliver<W: AsyncWrite + Unpin>(write: &mut W, data: &[u8]) -> io::Resul
 async fn outbound<S, R>(
     mut read: R,
     sink: &mut SplitSink<WebSocketStream<S>, Message>,
+    codec: FrameCodec,
     mut pong_requests: mpsc::Receiver<()>,
     peer_done: CancellationToken,
     cancel: CancellationToken,
@@ -332,7 +512,8 @@ where
                 }
                 n => {
                     total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-                    sink.send(Message::Binary(Bytes::copy_from_slice(&buf[..n]))).await
+                    let payload = codec.encode(&buf[..n])?;
+                    sink.send(Message::Binary(payload)).await
                 }
             },
             _ = ping.tick() => sink.send(Message::Ping(Bytes::new())).await,
@@ -383,23 +564,26 @@ mod tests {
         let url: Uri = "wss://relay.example/.flareway/ssh".parse().expect("URL");
 
         let secret = Secret::random().expect("secret");
-        let req_secret =
-            handshake_request(url.clone(), &CarrierAuth::SharedSecret(secret.clone()), 100).expect("secret handshake");
+        let req_secret = handshake_request(url.clone(), &CarrierAuth::SharedSecret(secret.clone()), None, 100)
+            .expect("secret handshake");
         assert_eq!(req_secret.headers()[TCP_SECRET_HEADER].to_str().expect("header"), secret.expose());
         assert!(req_secret.headers()[TCP_SECRET_HEADER].is_sensitive());
+        assert!(!req_secret.headers().contains_key(http::header::SEC_WEBSOCKET_PROTOCOL));
         assert!(!format!("{req_secret:?}").contains(secret.expose()));
 
         let token: CarrierToken = "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhbGljZSJ9.c2ln".parse().expect("token");
         let req_token =
-            handshake_request(url.clone(), &CarrierAuth::Token(token.clone()), 100).expect("token handshake");
+            handshake_request(url.clone(), &CarrierAuth::Token(token.clone()), Some("flareway-e2e-noise-nk-v1"), 100)
+                .expect("token handshake");
         assert_eq!(req_token.headers()[CARRIER_TOKEN_HEADER].to_str().expect("header"), token.expose());
         assert!(req_token.headers()[CARRIER_TOKEN_HEADER].is_sensitive());
+        assert_eq!(req_token.headers()[http::header::SEC_WEBSOCKET_PROTOCOL], "flareway-e2e-noise-nk-v1");
         assert!(!format!("{req_token:?}").contains(token.expose()));
 
         let key = Arc::new(CarrierSigningKey::generate().expect("key"));
         let auth_key = CarrierAuth::SigningKey(Arc::clone(&key));
-        let pop1 = handshake_request(url.clone(), &auth_key, 500).expect("pop 1");
-        let pop2 = handshake_request(url, &auth_key, 500).expect("pop 2");
+        let pop1 = handshake_request(url.clone(), &auth_key, None, 500).expect("pop 1");
+        let pop2 = handshake_request(url, &auth_key, None, 500).expect("pop 2");
         let h1 = pop1.headers()[CARRIER_POP_HEADER].to_str().expect("pop1");
         let h2 = pop2.headers()[CARRIER_POP_HEADER].to_str().expect("pop2");
         assert!(pop1.headers()[CARRIER_POP_HEADER].is_sensitive());
@@ -606,5 +790,147 @@ mod tests {
         assert!(!CarrierError::WebSocket(tungstenite::Error::Http(Box::new(bad_gateway))).is_auth_rejected());
         assert!(!CarrierError::InvalidUrl("bad".into()).is_auth_rejected());
         assert!(!CarrierError::Io(io::Error::other("io")).is_auth_rejected());
+    }
+
+    #[tokio::test]
+    async fn e2e_noise_pipe_hides_wire_plaintext_and_preserves_stats() {
+        let server_key = NoisePrivateKey::generate().expect("server key");
+        let server_pub = server_key.public_key();
+        let route = CarrierRoute::Tcp("pg".into());
+
+        // Tap wire bytes through a proxy duplex stream to verify ciphertext never contains plaintext sentinels.
+        let (client_io, tap_client) = duplex(256 * 1024);
+        let (tap_server, server_io) = duplex(256 * 1024);
+        let tap = tokio::spawn(async move {
+            let (mut rc, mut wc) = tokio::io::split(tap_client);
+            let (mut rs, mut ws) = tokio::io::split(tap_server);
+            let captured_c2s = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let captured_s2c = Arc::clone(&captured_c2s);
+            let c2s = async {
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = rc.read(&mut buf).await.expect("read c");
+                    if n == 0 {
+                        let _ = ws.shutdown().await;
+                        break;
+                    }
+                    captured_c2s.lock().expect("lock").extend_from_slice(&buf[..n]);
+                    ws.write_all(&buf[..n]).await.expect("write s");
+                }
+            };
+            let s2c = async {
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = rs.read(&mut buf).await.expect("read s");
+                    if n == 0 {
+                        let _ = wc.shutdown().await;
+                        break;
+                    }
+                    captured_s2c.lock().expect("lock").extend_from_slice(&buf[..n]);
+                    wc.write_all(&buf[..n]).await.expect("write c");
+                }
+            };
+            tokio::join!(c2s, s2c);
+            captured_c2s.lock().expect("lock").clone()
+        });
+
+        let mut client_ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let (c_res, s_res) = tokio::join!(
+            handshake_e2e_client(&mut client_ws, &server_pub, &route, CancellationToken::new()),
+            handshake_e2e_server(&mut server_ws, &server_key, &route, CancellationToken::new()),
+        );
+        let (client_tx, server_tx) = (c_res.expect("client handshake"), s_res.expect("server handshake"));
+
+        let (client_app, client_end) = duplex(256 * 1024);
+        let (server_app, server_end) = duplex(256 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_end);
+        let (server_read, server_write) = tokio::io::split(server_end);
+        let client = tokio::spawn(pipe_cancellable_encrypted(
+            client_ws,
+            client_tx,
+            client_read,
+            client_write,
+            CancellationToken::new(),
+        ));
+        let server = tokio::spawn(pipe_cancellable_encrypted(
+            server_ws,
+            server_tx,
+            server_read,
+            server_write,
+            CancellationToken::new(),
+        ));
+
+        let (mut client_app_read, mut client_app_write) = tokio::io::split(client_app);
+        let (mut server_app_read, mut server_app_write) = tokio::io::split(server_app);
+        let sentinel = b"TOP-SECRET-REDIS-AUTH-PASSWORD";
+        let mut payload = sentinel.to_vec();
+        payload.extend(std::iter::repeat_n(b'Z', 120_000));
+        client_app_write.write_all(&payload).await.expect("client write");
+        let mut received = vec![0u8; payload.len()];
+        server_app_read.read_exact(&mut received).await.expect("server read");
+        assert_eq!(received, payload);
+
+        let reply_sentinel = b"SERVER-PONG-SECRET";
+        server_app_write.write_all(reply_sentinel).await.expect("server reply");
+        let mut reply = vec![0u8; reply_sentinel.len()];
+        client_app_read.read_exact(&mut reply).await.expect("client read");
+        assert_eq!(reply, reply_sentinel);
+
+        client_app_write.shutdown().await.expect("shutdown c");
+        let mut eof = Vec::new();
+        server_app_read.read_to_end(&mut eof).await.expect("eof");
+        assert_eq!(eof, [] as [u8; 0]);
+        server_app_write.shutdown().await.expect("shutdown s");
+
+        let client_stats = client.await.expect("join c").expect("c ok");
+        let server_stats = server.await.expect("join s").expect("s ok");
+        assert_eq!(client_stats.bytes_out, u64::try_from(payload.len()).expect("len"));
+        assert_eq!(client_stats.bytes_in, u64::try_from(reply_sentinel.len()).expect("len"));
+        assert_eq!(server_stats.bytes_in, u64::try_from(payload.len()).expect("len"));
+        assert_eq!(server_stats.bytes_out, u64::try_from(reply_sentinel.len()).expect("len"));
+
+        let captured = tap.await.expect("tap");
+        assert_ne!(captured, [] as [u8; 0]);
+        assert!(!captured.windows(sentinel.len()).any(|w| w == sentinel));
+        assert!(!captured.windows(reply_sentinel.len()).any(|w| w == reply_sentinel));
+    }
+
+    #[tokio::test]
+    async fn e2e_noise_rejects_wrong_key_and_text_frames() {
+        let server_key = NoisePrivateKey::generate().expect("server key");
+        let wrong_key = NoisePrivateKey::generate().expect("wrong key");
+        let server_pub = server_key.public_key();
+        let wrong_pub = wrong_key.public_key();
+        let route = CarrierRoute::Tcp("pg".into());
+
+        let (c_bad, s_bad) = duplex(16 * 1024);
+        let mut c_ws = WebSocketStream::from_raw_socket(c_bad, Role::Client, None).await;
+        let server_reject = tokio::spawn({
+            let server_key = server_key.clone();
+            let route = route.clone();
+            async move {
+                let mut s_ws = WebSocketStream::from_raw_socket(s_bad, Role::Server, None).await;
+                handshake_e2e_server(&mut s_ws, &server_key, &route, CancellationToken::new()).await
+            }
+        });
+        let (c_err, s_err) =
+            tokio::join!(handshake_e2e_client(&mut c_ws, &wrong_pub, &route, CancellationToken::new()), server_reject,);
+        assert!(c_err.is_err() && s_err.expect("join").is_err());
+
+        let (c_txt, s_txt) = duplex(16 * 1024);
+        let mut c_ws = WebSocketStream::from_raw_socket(c_txt, Role::Client, None).await;
+        let mut s_ws = WebSocketStream::from_raw_socket(s_txt, Role::Server, None).await;
+        let (c_tx, s_tx) = tokio::join!(
+            handshake_e2e_client(&mut c_ws, &server_pub, &route, CancellationToken::new()),
+            handshake_e2e_server(&mut s_ws, &server_key, &route, CancellationToken::new()),
+        );
+        let _ = c_tx.expect("c tx");
+        let s_tx = s_tx.expect("s tx");
+        let (_app_r, end_r) = duplex(4096);
+        let (pr, pw) = tokio::io::split(end_r);
+        let server_task = tokio::spawn(pipe_cancellable_encrypted(s_ws, s_tx, pr, pw, CancellationToken::new()));
+        c_ws.send(Message::Text("plaintext".into())).await.expect("send text");
+        assert!(matches!(server_task.await.expect("join"), Err(CarrierError::E2e(_))));
     }
 }

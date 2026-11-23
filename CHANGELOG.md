@@ -18,6 +18,7 @@ First release candidate (0.1.0).
 - Unified `--tcp-secret-file` (`TCP_SECRET`) across `serve`, `proxy`, `ssh add` and `forward` to gate `/.flareway/ssh` and `/.flareway/tcp/*`, with optional `--ssh-secret-file` (`SSH_SECRET`) override on `serve` for SSH.
 - Scoped Ed25519 carrier access control (`--access-policy`, `keygen`, `token mint`, `policy` subcommands) with capability tokens (`--token-file`), client proof-of-possession (`--key-file`), live revocation with active session cancellation, and daily rotating JSONL carrier audit logs (`audit.log.<UTC-date>`).
 - CLI Email OTP login (`flareway login`, `flareway logout`, `--allow-email` covering HTTP/SSH/`--tcp`, optional `--allow-tcp-email`, plus `--login`, `--no-browser` and `--no-auth` across `forward`, `proxy` and `ssh add`).
+- Optional `Noise_NK_25519_ChaChaPoly_SHA256` end-to-end encryption for `--tcp` carrier streams (`--e2e` / `--e2e-key-file` on `serve`/`quick`, `--e2e-pubkey` / `--e2e-pubkey-file` on `forward`, and `flareway keygen --type x25519`).
 - `--protocol auto|quic|http2` and `--edge-ip-version auto|4|6`.
 - `flareway completions SHELL`, `flareway man` and `flareway status`.
 - Retries for edge discovery at startup and for transient Cloudflare API and provisioning failures; reconnect

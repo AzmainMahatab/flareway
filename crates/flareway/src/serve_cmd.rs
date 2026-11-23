@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Args;
 use flareway_auth::carrier::{AccessPolicy, CarrierPublicKey, effective_policy};
+use flareway_auth::noise::{NoisePrivateKey, NoisePublicKey};
 use flareway_edge::EdgeError;
 use flareway_edge::quick::{self, AuthMode, QuickTunnel};
 use flareway_edge::service::SessionRegistry;
@@ -47,6 +48,8 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 
 async fn run_command(args: ServeArgs, shutdown: CancellationToken) -> anyhow::Result<()> {
     args.expose.validate()?;
+    let explicit_e2e_key =
+        args.expose.e2e_key_file.as_deref().map(crate::auth_options::read_noise_private_key).transpose()?.map(Arc::new);
     let auth = AuthConfig::load(args.auth, &args.expose)?;
     let store = StateStore::open(&platform::state_root()?, args.account.account_id, &args.name)?;
     let http = http_client()?;
@@ -70,6 +73,7 @@ async fn run_command(args: ServeArgs, shutdown: CancellationToken) -> anyhow::Re
         expose: args.expose,
         public_url,
         auth,
+        explicit_e2e_key,
         transport: (&args.transport).into(),
     };
     supervise(&runtime, shutdown).await
@@ -92,7 +96,13 @@ async fn supervise(runtime: &impl ServeRuntime, shutdown: CancellationToken) -> 
         state
     } else {
         let Some(quick) = session::unless_cancelled(&shutdown, runtime.provision()).await? else { return Ok(()) };
-        let state = ServeState { quick, deployed_hostname: None, relay_secret: None, deployed_fingerprint: None };
+        let state = ServeState {
+            quick,
+            deployed_hostname: None,
+            relay_secret: None,
+            deployed_fingerprint: None,
+            e2e_key: None,
+        };
         runtime.save(&state)?;
         state
     };
@@ -130,6 +140,7 @@ struct Runtime {
     expose: ExposeArgs,
     public_url: Uri,
     auth: AuthConfig,
+    explicit_e2e_key: Option<Arc<NoisePrivateKey>>,
     transport: crate::transport::EdgeTransport,
 }
 
@@ -154,11 +165,18 @@ impl ServeRuntime for Runtime {
         Ok(quick)
     }
     async fn run(&self, state: &mut ServeState, shutdown: CancellationToken) -> Result<(), SessionError> {
-        if self.auth.prepare(state).map_err(SessionError::Setup)? {
+        let auth_changed = self.auth.prepare(state).map_err(SessionError::Setup)?;
+        let (e2e_key, e2e_changed) =
+            resolve_serve_e2e_key(&self.expose, self.explicit_e2e_key.as_ref(), state).map_err(SessionError::Setup)?;
+        if auth_changed || e2e_changed {
             self.store.save(state).map_err(SessionError::Setup)?;
         }
+        let e2e_pubkey = e2e_key.as_deref().map(NoisePrivateKey::public_key);
+        if let Some(pubkey) = &e2e_pubkey {
+            info!(e2e_pubkey = %pubkey, "TCP E2E encryption enabled");
+        }
         let sessions = self.auth.session_registry();
-        let inner = self.expose.ingress_with_sessions(Some(&sessions)).map_err(SessionError::Setup)?;
+        let inner = self.expose.ingress_with_options(Some(&sessions), e2e_key.as_ref()).map_err(SessionError::Setup)?;
         let ingress = self.auth.ingress(inner, state, &self.public_url, &sessions).map_err(SessionError::Setup)?;
         let credentials = state.quick.credentials.clone();
         let shared_state = Arc::new(Mutex::new(state.clone()));
@@ -167,7 +185,7 @@ impl ServeRuntime for Runtime {
 
         let session_fut = async {
             let outcome = session::run(credentials, ingress, self.transport, shutdown.clone(), || async {
-                self.publish(&shared_state).await?;
+                self.publish(&shared_state, e2e_pubkey.as_ref()).await?;
                 published.notify_one();
                 Ok(())
             })
@@ -206,7 +224,11 @@ impl ServeRuntime for Runtime {
 }
 
 impl Runtime {
-    async fn publish(&self, shared_state: &Mutex<ServeState>) -> anyhow::Result<()> {
+    async fn publish(
+        &self,
+        shared_state: &Mutex<ServeState>,
+        e2e_pubkey: Option<&NoisePublicKey>,
+    ) -> anyhow::Result<()> {
         {
             let mut guard = shared_state.lock().await;
             let settings = self.auth.relay_settings(&guard)?;
@@ -214,7 +236,7 @@ impl Runtime {
         }
         let relay_host = self.public_url.host().context("relay URL has no hostname")?;
         wait_until_ready(relay_host, &Lookup::System, READY_DEADLINE).await?;
-        for line in self.expose.announcement(&self.public_url, self.auth.announcement_secrets())? {
+        for line in self.expose.announcement(&self.public_url, self.auth.announcement_secrets(), e2e_pubkey)? {
             // Why: URL and SSH announcements are the command's data output, separate from diagnostics.
             println!("{line}");
         }
@@ -324,6 +346,25 @@ where
     save(state)
 }
 
+fn resolve_serve_e2e_key(
+    expose: &ExposeArgs,
+    explicit: Option<&Arc<NoisePrivateKey>>,
+    state: &mut ServeState,
+) -> anyhow::Result<(Option<Arc<NoisePrivateKey>>, bool)> {
+    if let Some(key) = explicit {
+        return Ok((Some(Arc::clone(key)), false));
+    }
+    if !expose.e2e {
+        return Ok((None, false));
+    }
+    if let Some(existing) = &state.e2e_key {
+        return Ok((Some(Arc::new(existing.clone())), false));
+    }
+    let generated = NoisePrivateKey::generate()?;
+    state.e2e_key = Some(generated.clone());
+    Ok((Some(Arc::new(generated)), true))
+}
+
 #[cfg(test)]
 mod live_tests;
 
@@ -372,6 +413,7 @@ mod tests {
                 deployed_hostname: Some("saved.trycloudflare.com".into()),
                 relay_secret: None,
                 deployed_fingerprint: Some("test-deployment".into()),
+                e2e_key: None,
             })),
             outcomes: RefCell::new(outcomes.into_iter().collect()),
             started: RefCell::new(Vec::new()),
@@ -502,6 +544,7 @@ mod tests {
             deployed_hostname: Some("old.trycloudflare.com".into()),
             relay_secret: None,
             deployed_fingerprint: Some("test-deployment".into()),
+            e2e_key: None,
         };
         let deployed = Cell::new(0);
         let saved = Cell::new(0);
@@ -534,6 +577,7 @@ mod tests {
             deployed_hostname: Some("old.trycloudflare.com".into()),
             relay_secret: None,
             deployed_fingerprint: Some("test-deployment".into()),
+            e2e_key: None,
         };
         let outcome = ensure_relay_target(
             &mut state,
@@ -702,5 +746,38 @@ mod tests {
 
         stop.cancel();
         watcher.await.expect("watcher finished");
+    }
+
+    #[test]
+    fn resolve_serve_e2e_key_persists_generated_key_and_respects_explicit_override() {
+        let mut state = ServeState {
+            quick: quick("e2e.trycloudflare.com"),
+            deployed_hostname: None,
+            relay_secret: None,
+            deployed_fingerprint: None,
+            e2e_key: None,
+        };
+        let plain = ExposeArgs { tcp: vec!["pg=5432".parse().expect("route")], ..ExposeArgs::default() };
+        let (none, changed) = resolve_serve_e2e_key(&plain, None, &mut state).expect("plain");
+        assert!(none.is_none() && !changed);
+
+        let e2e = ExposeArgs { tcp: vec!["pg=5432".parse().expect("route")], e2e: true, ..ExposeArgs::default() };
+        let (first, changed1) = resolve_serve_e2e_key(&e2e, None, &mut state).expect("first");
+        let first_pub = first.expect("key").public_key();
+        assert!(changed1);
+        assert_eq!(state.e2e_key.as_ref().map(NoisePrivateKey::public_key), Some(first_pub.clone()));
+
+        // Subsequent restarts reuse the persisted E2E key without regenerating.
+        let (second, changed2) = resolve_serve_e2e_key(&e2e, None, &mut state).expect("second");
+        assert!(!changed2);
+        assert_eq!(second.expect("key").public_key(), first_pub);
+
+        // Explicit --e2e-key-file overrides without overwriting the persisted auto-generated key.
+        let explicit = Arc::new(NoisePrivateKey::generate().expect("explicit"));
+        let explicit_pub = explicit.public_key();
+        let (chosen, changed3) = resolve_serve_e2e_key(&e2e, Some(&explicit), &mut state).expect("override");
+        assert!(!changed3);
+        assert_eq!(chosen.expect("key").public_key(), explicit_pub);
+        assert_eq!(state.e2e_key.as_ref().map(NoisePrivateKey::public_key), Some(first_pub));
     }
 }
