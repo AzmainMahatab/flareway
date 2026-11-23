@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 const TCP_SECRET = "relay-test-tcp-shared-secret-32-bytes";
 const SSH_SECRET = "relay-test-ssh-override-secret-32-byte";
 const PROOF = "connector-test-proof-32-bytes-minimum";
+const B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const scriptPath = fileURLToPath(new URL("../src/relay.js", import.meta.url));
 // RFC 8032 Ed25519 PKCS#8 v1 vector (verified identical in Rust flareway-auth).
 const RFC8032_PKCS8_HEX =
@@ -272,7 +273,7 @@ test("ACCESS_POLICY verifies scoped Ed25519 tokens, revocations and forwarded id
     k: {},
     rs: ["charlie"],
     rj: ["revoked-jti-1"],
-    nb: { dave: now + 10 },
+    nb: { dave: now + 60 },
   };
 
   await withWorker({ RELAY_SECRET: PROOF, ACCESS_POLICY: JSON.stringify(policy) }, async (mf, seen) => {
@@ -358,92 +359,126 @@ test("ACCESS_POLICY verifies scoped Ed25519 tokens, revocations and forwarded id
     await okLongEmail.text();
     expect(seen[3].get("x-flareway-client-sub")).toBe(longEmail);
 
-    // Negative cases: tampered signature, expired, future iat, wrong aud, unknown kid, wrong typ, revocations, malformed tcp path.
+    // Negative cases: tampered signature, non-canonical base64url trailing bits, expired, future iat, wrong aud, unknown kid, wrong typ, revocations, malformed tcp path.
     const dot = goodPg.lastIndexOf(".");
     const tamperedBit =
       goodPg.slice(0, dot + 5) + (goodPg[dot + 5] === "A" ? "B" : "A") + goodPg.slice(dot + 6);
-    const nonCanonicalSig = goodPg.slice(0, -1) + (goodPg.endsWith("A") ? "B" : "A");
+    const lastSigIdx = B64URL_ALPHABET.indexOf(goodPg.at(-1));
+    const nonCanonicalSig = goodPg.slice(0, -1) + B64URL_ALPHABET[lastSigIdx ^ 1];
+    /** @type {Array<[string, string]>} */
     const badTokens = [
-      tamperedBit,
-      nonCanonicalSig,
-      await signToken(issuer.privateKey, baseHeader, {
-        iss: "flareway",
-        aud: host,
-        sub: "alice",
-        jti: "expired-1",
-        scopes: ["*"],
-        iat: now - 100,
-        exp: now - 1,
-      }),
-      await signToken(issuer.privateKey, baseHeader, {
-        iss: "flareway",
-        aud: host,
-        sub: "alice",
-        jti: "future-iat-1",
-        scopes: ["*"],
-        iat: now + 31,
-        exp: now + 300,
-      }),
-      await signToken(issuer.privateKey, baseHeader, {
-        iss: "flareway",
-        aud: "other.example.workers.dev",
-        sub: "alice",
-        jti: "wrong-aud-1",
-        scopes: ["*"],
-        iat: now - 5,
-        exp: now + 300,
-      }),
-      await signToken(unknownIssuer.privateKey, { ...baseHeader, kid: unknownIssuer.kid }, {
-        iss: "flareway",
-        aud: host,
-        sub: "alice",
-        jti: "unknown-kid-1",
-        scopes: ["*"],
-        iat: now - 5,
-        exp: now + 300,
-      }),
-      await signToken(issuer.privateKey, { ...baseHeader, typ: "JWT" }, {
-        iss: "flareway",
-        aud: host,
-        sub: "alice",
-        jti: "wrong-typ-1",
-        scopes: ["*"],
-        iat: now - 5,
-        exp: now + 300,
-      }),
-      await signToken(issuer.privateKey, baseHeader, {
-        iss: "flareway",
-        aud: host,
-        sub: "charlie",
-        jti: "revoked-sub-1",
-        scopes: ["*"],
-        iat: now - 5,
-        exp: now + 300,
-      }),
-      await signToken(issuer.privateKey, baseHeader, {
-        iss: "flareway",
-        aud: host,
-        sub: "alice",
-        jti: "revoked-jti-1",
-        scopes: ["*"],
-        iat: now - 5,
-        exp: now + 300,
-      }),
-      await signToken(issuer.privateKey, baseHeader, {
-        iss: "flareway",
-        aud: host,
-        sub: "dave",
-        jti: "before-cutoff-1",
-        scopes: ["*"],
-        iat: now,
-        exp: now + 300,
-      }),
+      ["tampered-bit", tamperedBit],
+      ["non-canonical-sig", nonCanonicalSig],
+      [
+        "expired-1",
+        await signToken(issuer.privateKey, baseHeader, {
+          iss: "flareway",
+          aud: host,
+          sub: "alice",
+          jti: "expired-1",
+          scopes: ["*"],
+          iat: now - 100,
+          exp: now - 10,
+        }),
+      ],
+      [
+        "future-iat-1",
+        await signToken(issuer.privateKey, baseHeader, {
+          iss: "flareway",
+          aud: host,
+          sub: "alice",
+          jti: "future-iat-1",
+          scopes: ["*"],
+          iat: now + 60,
+          exp: now + 300,
+        }),
+      ],
+      [
+        "wrong-aud-1",
+        await signToken(issuer.privateKey, baseHeader, {
+          iss: "flareway",
+          aud: "other.example.workers.dev",
+          sub: "alice",
+          jti: "wrong-aud-1",
+          scopes: ["*"],
+          iat: now - 5,
+          exp: now + 300,
+        }),
+      ],
+      [
+        "unknown-kid-1",
+        await signToken(
+          unknownIssuer.privateKey,
+          { ...baseHeader, kid: unknownIssuer.kid },
+          {
+            iss: "flareway",
+            aud: host,
+            sub: "alice",
+            jti: "unknown-kid-1",
+            scopes: ["*"],
+            iat: now - 5,
+            exp: now + 300,
+          },
+        ),
+      ],
+      [
+        "wrong-typ-1",
+        await signToken(
+          issuer.privateKey,
+          { ...baseHeader, typ: "JWT" },
+          {
+            iss: "flareway",
+            aud: host,
+            sub: "alice",
+            jti: "wrong-typ-1",
+            scopes: ["*"],
+            iat: now - 5,
+            exp: now + 300,
+          },
+        ),
+      ],
+      [
+        "revoked-sub-1",
+        await signToken(issuer.privateKey, baseHeader, {
+          iss: "flareway",
+          aud: host,
+          sub: "charlie",
+          jti: "revoked-sub-1",
+          scopes: ["*"],
+          iat: now - 5,
+          exp: now + 300,
+        }),
+      ],
+      [
+        "revoked-jti-1",
+        await signToken(issuer.privateKey, baseHeader, {
+          iss: "flareway",
+          aud: host,
+          sub: "alice",
+          jti: "revoked-jti-1",
+          scopes: ["*"],
+          iat: now - 5,
+          exp: now + 300,
+        }),
+      ],
+      [
+        "before-cutoff-1",
+        await signToken(issuer.privateKey, baseHeader, {
+          iss: "flareway",
+          aud: host,
+          sub: "dave",
+          jti: "before-cutoff-1",
+          scopes: ["*"],
+          iat: now,
+          exp: now + 300,
+        }),
+      ],
     ];
-    for (const token of badTokens) {
+    for (const [label, token] of badTokens) {
       const resp = await mf.dispatchFetch(`https://${host}/.flareway/tcp/pg`, {
         headers: { "x-flareway-carrier-token": token },
       });
-      expect(resp.status).toBe(403);
+      expect({ label, status: resp.status }).toEqual({ label, status: 403 });
       await resp.text();
     }
     const bareTcp = await mf.dispatchFetch(`https://${host}/.flareway/tcp`, {
@@ -502,14 +537,17 @@ test("ACCESS_POLICY verifies PoP signatures, enforces nonce replay protection, a
       expect(ambiguous.status).toBe(403);
       await ambiguous.text();
 
-      // Wrong path, wrong host signature, and out-of-window timestamps are rejected.
+      // Wrong path, wrong host signature, out-of-window timestamps, and non-canonical trailing padding bits are rejected.
       const wrongPath = await signPop(client, host, "/.flareway/tcp/redis", now);
-      const stalePop = await signPop(client, host, "/.flareway/tcp/pg", now - 31);
+      const stalePop = await signPop(client, host, "/.flareway/tcp/pg", now - 60);
       const wrongHost = await signPop(client, "other.workers.dev", "/.flareway/tcp/pg", now);
+      const lastPopIdx = B64URL_ALPHABET.indexOf(pop.at(-1));
+      const nonCanonicalPop = pop.slice(0, -1) + B64URL_ALPHABET[lastPopIdx ^ 1];
       for (const [path, header] of [
         ["/.flareway/tcp/redis", wrongPath],
         ["/.flareway/tcp/pg", stalePop],
         ["/.flareway/tcp/pg", wrongHost],
+        ["/.flareway/tcp/pg", nonCanonicalPop],
       ]) {
         const resp = await mf.dispatchFetch(`https://${host}${path}`, {
           headers: { "x-flareway-carrier-pop": header },

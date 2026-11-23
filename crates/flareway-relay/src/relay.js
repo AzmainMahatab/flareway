@@ -479,6 +479,10 @@ function decodeBase64Url(input) {
     for (let i = 0; i < raw.length; i++) {
       out[i] = raw.charCodeAt(i);
     }
+    // Why: RFC 4648 canonical base64url rejects non-zero trailing padding bits so Ed25519 signatures and token segments are non-malleable.
+    if (encodeBase64Url(out) !== input) {
+      return null;
+    }
     return out;
   } catch {
     return null;
