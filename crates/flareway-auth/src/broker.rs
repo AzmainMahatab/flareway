@@ -345,7 +345,8 @@ mod tests {
         }
         let mut symmetric = Header::new(Algorithm::HS256);
         symmetric.kid = Some("test-key".into());
-        let assertion = encode(&symmetric, &claims(&state), &EncodingKey::from_secret(b"test-key")).expect("sign");
+        let assertion =
+            encode(&symmetric, &claims(&state), &EncodingKey::from_secret(b"test-key").expect("secret")).expect("sign");
         assert!(assertion_header(&assertion).is_err());
     }
 

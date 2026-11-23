@@ -11,17 +11,17 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-aws-lc-rs = "1.18.1"
+aws-lc-rs = "1.19.0"
 base64 = "0.23.1"
 cookie = "0.18.3"
-email_address = "0.2.9"
+email_address = "0.2.10"
 getrandom = { version = "0.4.3", features = ["std"] }
 http = "1.5.0"
-jsonwebtoken = { version = "11.1.0", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
-sha2 = "0.11.0"
+serde_json = "1.0.154"
+sha2 = "0.11.1"
 snow = { version = "0.10.0", default-features = false, features = [
     "default-resolver",
     "use-curve25519",
@@ -31,5 +31,5 @@ snow = { version = "0.10.0", default-features = false, features = [
 ] }
 subtle = "2.6.1"
 thiserror = "2.0.21"
-tokio = { version = "1.53.1", features = ["sync"] }
-zeroize = "1.9.0"
+tokio = { version = "1.54.1", features = ["sync"] }
+zeroize = "1.9.2"

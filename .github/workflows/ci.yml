@@ -126,7 +126,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.2
+          bun-version: 1.4.5
 
       - name: Install locked runtime dependencies
         run: bun install --frozen-lockfile
@@ -149,7 +149,7 @@ jobs:
       - name: Setup uv
         uses: astral-sh/setup-uv@v10.4.0
         with:
-          version: 0.11.29
+          version: 0.13.9
 
       - name: Check Python lint
         run: uvx ruff check tools .github/scripts

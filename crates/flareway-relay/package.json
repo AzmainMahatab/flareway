@@ -6,6 +6,6 @@
     "miniflare": "4.20260730.0"
   },
   "overrides": {
-    "workerd": "1.20261004.1"
+    "workerd": "1.20261123.1"
   }
 }

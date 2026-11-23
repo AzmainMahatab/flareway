@@ -12,37 +12,37 @@ workspace = true
 
 [dependencies]
 base64 = "0.23.1"
-bytes = "1.12.1"
-capnp = "0.27.2"
+bytes = "1.12.2"
+capnp = "0.28.2"
 flareway-proto = { path = "../flareway-proto" }
 flareway-auth = { path = "../flareway-auth" }
 fastrand = "2.5.0"
 futures-util = "0.3.34"
-h2 = "0.4.19"
+h2 = "0.4.20"
 hickory-resolver = "0.26.3"
 http = "1.5.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
-mime = "0.3.17"
-hyper = { version = "1.11.1", features = ["client", "http1"] }
+mime = "0.3.18"
+hyper = { version = "1.12.0", features = ["client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-rustls = "0.23.45"
-rustls-pki-types = "1.15.1"
+rustls = "0.23.46"
+rustls-pki-types = "1.16.0"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.151", features = ["raw_value"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
 serde_urlencoded = "0.7.1"
 thiserror = "2.0.21"
-tokio = { version = "1.53.1", features = ["net", "io-util", "rt", "sync", "time", "macros"] }
+tokio = { version = "1.54.1", features = ["net", "io-util", "rt", "sync", "time", "macros"] }
 tokio-rustls = "0.26.6"
 tokio-tungstenite = "0.30.0"
-tokio-util = { version = "0.7.19", features = ["rt"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
 tracing = "0.1.44"
-uuid = { version = "1.26.1", features = ["v4", "serde"] }
-webpki-roots = "1.0.9"
-url = "2.5.8"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+webpki-roots = "1.0.12"
+url = "2.5.9"
 
 [dev-dependencies]
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
-tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
