@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 base64 = "0.23.1"
 bytes = "1.12.1"
-capnp = "0.27.2"
+capnp = "0.28.1"
 flareway-proto = { path = "../flareway-proto" }
 flareway-auth = { path = "../flareway-auth" }
 fastrand = "2.5.0"
