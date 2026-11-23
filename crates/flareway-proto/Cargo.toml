@@ -8,4 +8,4 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
-capnp = "0.27.2"
+capnp = "0.28.1"
