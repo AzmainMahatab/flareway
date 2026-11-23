@@ -72,50 +72,64 @@ or `--tcp`. Each `--tcp` route names a 1–63 lowercase alphanumeric/inner-hyphe
 
 ### HTTP authentication, carrier secrets and scoped carrier access policies
 
-`serve --allow-email RULE` requires `--http`; repeat it for up to 100 rules. A rule is a normalized bare ASCII
+`serve --allow-email RULE` protects all exposed services (`--http`, `--ssh`, `--tcp`); repeat it for up to 100
+rules. Optional `--allow-tcp-email RULE` requires `--ssh` or `--tcp` (up to 100 rules), overriding SSH and
+`--tcp` rules or protecting carriers alone while leaving `--http` public. A rule is a normalized bare ASCII
 email address or `*@domain`; domain rules match that exact DNS domain, excluding subdomains. With no rules,
-HTTP remains public. OTP tunnels are provisioned with `auth_mode: "otp"`; switching broker mode replaces the
-quick tunnel before registration. The fixed relay name remains unchanged.
+HTTP and carriers remain unauthenticated unless shared secrets or `--access-policy` are set. OTP tunnels are
+provisioned with `auth_mode: "otp"`; switching broker mode replaces the quick tunnel before registration. The
+fixed relay name remains unchanged.
 
 `--tcp-secret-file PATH` on `serve` requires `--ssh` or `--tcp` and deploys `TCP_SECRET` to gate both
 `/.flareway/ssh` and `/.flareway/tcp/*`. Optional `--ssh-secret-file PATH` on `serve` requires `--ssh` and deploys
 `SSH_SECRET`, overriding `/.flareway/ssh` while leaving `/.flareway/tcp/*` on `TCP_SECRET` (warning if used with
 `--tcp` and no `--tcp-secret-file`). On `proxy`, `forward` and `ssh add`, at most one of `--tcp-secret-file`,
-`--token-file` or `--key-file` may be supplied.
+`--token-file`, `--key-file`, `--login` or `--no-auth` may be supplied (`--no-browser` requires `--login` on `proxy` and `forward`).
 Secret files contain 32–256 visible ASCII bytes plus an optional LF or CRLF. Secrets and keys are absent from argv,
-diagnostics and managed SSH metadata; profiles store a canonical absolute file path. The Worker keeps secrets
+diagnostics and managed SSH metadata; profiles store a canonical absolute file path or login/no-auth flag. The Worker keeps secrets
 in encrypted `secret_text` bindings and compares SHA-256 digests using the native constant-time comparison.
 Gates match `/.flareway/ssh` or `/.flareway/tcp` on whole path segments and refuse incorrect keys with `403`.
 
-`--access-policy PATH` on `serve` requires `--ssh` or `--tcp` and may coexist with shared secrets during migration.
+`--access-policy PATH` on `serve` requires `--ssh` or `--tcp` and may coexist with shared secrets and Email OTP.
 The policy JSON file stores version `1`, trusted Ed25519 issuer public keys (`ed25519:...`), authorized client public
 keys with route scopes (`ssh`, `tcp:<name>`, `tcp:*`, `*`), `revoked_subs`, `revoked_jtis`, and `sub_not_before`
 cutoffs, compactly serialized into the encrypted `ACCESS_POLICY` binding (max `5000` bytes). Private keys remain local
-in RFC 7468 PKCS#8 PEM files (`flareway keygen`).
+in RFC 7468 PKCS#8 PEM files (`flareway keygen`). When carrier Email OTP is enabled, `serve` generates an ephemeral
+Ed25519 issuer keypair for the connector's lifetime and merges its public key into `ACCESS_POLICY` cleanly across
+startup and `1 s` policy reloads.
 
 - **Capability tokens (`x-flareway-carrier-token`):** compact `EdDSA` JWS (`typ: flareway-cap+jwt`, `iss: flareway`,
-  `aud`: normalized `host[:port]`, `sub`, `jti`, `scopes`, `iat`, `exp` with TTL `1s..=365d` and `±30 s` skew) minted by
-  `flareway token mint` and distributed via `--token-file`.
+  `aud`: normalized `host[:port]`, `sub` (1–320 visible ASCII bytes), `jti`, `scopes`, `iat`, `exp` with TTL `1s..=365d` and `±30 s` skew) minted offline by
+  `flareway token mint` (for `--token-file`) or online via CLI Email OTP PKCE exchange.
 - **Proof-of-possession (`x-flareway-carrier-pop`):** clients using `--key-file` sign
   `flareway-pop-v1\nGET\n{host}\n{path}\n{ts}\n{nonce}` per WebSocket upgrade (`v1.<kid>.<ts>.<nonce>.<sig>`) within
   `±30 s`, tracked against a bounded per-isolate nonce replay cache (`2048` entries, `60 s` window) populated only after
   signature verification. Both tokens and PoP reject non-canonical base64url encodings.
 - **Revocation and live reload:** `flareway policy init|issuer|key|revoke|unrevoke|show` edits `--access-policy`
-  atomically. A running `serve` polls the file every `1 s`, immediately updates its in-memory `SessionRegistry`
-  (blocking revoked requests in `GuardedIngress` before Worker deployment propagation finishes and cancelling open
-  matching `TcpOrigin` streams), and redeploys `ACCESS_POLICY` on the Worker (retaining the previous valid policy if a
-  file edit is malformed, and retrying failed uploads while enforcing connector revocation).
+  atomically. A running `serve` polls the file every `1 s`, merges any runtime OTP issuer public key, immediately updates its in-memory `SessionRegistry`
+  (blocking revoked requests in `GuardedIngress` before Worker deployment propagation finishes, blocking new OTP
+  exchanges for revoked subjects, and cancelling open matching `TcpOrigin` streams), and redeploys `ACCESS_POLICY` on
+  the Worker (retaining the previous valid policy if a file edit is malformed, and retrying failed uploads while
+  enforcing connector revocation).
+- **CLI Email OTP PKCE flow (`/.flareway/auth/cli/start` and `/.flareway/auth/cli/exchange`):** `flareway login`,
+  `proxy --login` and `forward --login` bind an ephemeral `127.0.0.1:<port>` callback (`port >= 1024`) with an RFC
+  7636 `S256` PKCE challenge, direct the browser through the Cloudflare broker using `tcp` mail rules, receive a
+  single-use `60 s` authorization code on finish without minting an HTTP session cookie, and exchange
+  `(code, code_verifier)` for a short-lived Ed25519 capability token (`sub = email`, `exp <= 4h`). Tokens are cached
+  privately under `<state-root>/tokens/` (`0600` / Win32 owner DACL). Without auth flags, `proxy` and `forward` reuse
+  a matching unexpired cached token without opening a browser; `--no-auth` skips the cache; `--login` runs
+  single-flight interactive login and retries once on `401`/`403` rejection.
 
-When any protection option (`--allow-email`, `--tcp-secret-file`, `--ssh-secret-file`, or `--access-policy`) is
+When any protection option (`--allow-email`, `--allow-tcp-email`, `--tcp-secret-file`, `--ssh-secret-file`, or `--access-policy`) is
 enabled, origin traffic requires a connector-generated relay proof and the relay host. The Worker overwrites those
 headers, forwards verified `x-flareway-client-{sub,auth,jti,kid,iat}` headers to the connector, and strips client
 credentials before forwarding; the HTTP origin adapter removes all authentication headers and owned cookies in every
 mode. Direct quick-host access receives `403`. Readiness remains public; the broker callback is separately
 authenticated by its assertion.
 
-For an unauthenticated HTTP GET/HEAD, the connector creates a ten-minute state and independent random browser
+For an unauthenticated HTTP GET/HEAD (when `--allow-email` applies to HTTP), the connector creates a ten-minute state and independent random browser
 binding, then redirects to the Cloudflare broker. Other HTTP methods and application WebSockets receive `401`
-until the browser signs in. Only actual TCP routes are exempt from HTTP authentication.
+until the browser signs in. Only configured carrier TCP/SSH routes and `/.flareway/auth/cli/*` bypass HTTP login.
 
 The callback is exactly `POST /.cloudflared/qt-auth/callback` on the quick host, without a query, with a form body
 at most 4 KiB containing exactly `state` and `assertion`. Its ES256 JWT must have the broker issuer and audience,
@@ -159,7 +173,7 @@ them. Authentication responses use `no-store` and `no-referrer`.
 
 ### `flareway proxy`
 
-`flareway proxy TARGET [--tcp-secret-file PATH | --token-file PATH | --key-file PATH]` bridges stdin and stdout to a carrier WebSocket.
+`flareway proxy TARGET [--tcp-secret-file PATH | --token-file PATH | --key-file PATH | --login | --no-auth] [--no-browser]` bridges stdin and stdout to a carrier WebSocket.
 
 - **`TARGET`** is either a hostname, meaning `https://HOST/.flareway/ssh`, or an `https://` URL. A URL with no path,
   or with just `/`, gets the SSH path; a URL with any other path is used as given. Any other scheme is an error.
@@ -173,8 +187,8 @@ them. Authentication responses use `no-store` and `no-referrer`.
 
 ### `flareway forward`
 
-`flareway forward TARGET --listen ADDR [-l ADDR] [--tcp-secret-file PATH | --token-file PATH | --key-file PATH]` binds a local TCP listener and bridges each
-accepted TCP connection over its own carrier WebSocket.
+`flareway forward TARGET --listen ADDR [-l ADDR] [--tcp-secret-file PATH | --token-file PATH | --key-file PATH | --login | --no-auth] [--no-browser]` binds a local TCP listener and bridges each
+accepted TCP connection over its own carrier WebSocket. With `--login`, interactive browser login completes eagerly before binding `--listen`.
 
 - **`TARGET`** is either `HOST/NAME` (expanding to `https://HOST/.flareway/tcp/NAME`, where `NAME` follows `--tcp` route
   naming) or an explicit `https://` URL with a non-root route path.
@@ -184,9 +198,16 @@ accepted TCP connection over its own carrier WebSocket.
 - **Output and exit:** prints `Listening on LOCAL_ADDR -> URL` on stdout once bound; Ctrl-C drains/cancels active
   sessions and exits 0. Bind or configuration failures exit non-zero.
 
+### `flareway login` and `flareway logout`
+
+- `flareway login TARGET [--scope SCOPE] [--no-browser]` (`TARGET` is `HOST[:PORT]` or `https://...`; `--scope`
+  defaults to `*`, accepts `ssh`, `tcp:<name>`, `tcp:*`, `*`) runs the browser PKCE S256 loopback login and stores the
+  issued token under `<state-root>/tokens/`.
+- `flareway logout [TARGET]` removes one host's cached token (or all cached tokens if omitted) idempotently.
+
 ### SSH profile commands
 
-`flareway ssh add ALIAS TARGET [--user USER] [--identity-file PATH] [--tcp-secret-file PATH | --token-file PATH | --key-file PATH] [--config PATH]
+`flareway ssh add ALIAS TARGET [--user USER] [--identity-file PATH] [--tcp-secret-file PATH | --token-file PATH | --key-file PATH | --login | --no-auth] [--config PATH]
 [--program PATH]` upserts an alias; `flareway ssh remove ALIAS [--config PATH]` removes it. `TARGET` follows
 the proxy command's contract.
 Aliases start with a lowercase letter or digit and contain lowercase letters, digits, dots, hyphens or underscores.
@@ -222,7 +243,7 @@ not serialized by the local lock. Cleanup does not remove SSH aliases or unrelat
 
 `flareway status [--account-id ID]` reads `<state-root>/tunnels/*/*.json` without network access and prints a
 tab-separated table to stdout: account, name, connector (`running` when another process holds the name's lock,
-otherwise `stopped`), HTTP mode (`public` or `email-otp`), quick hostname, and relay target (`deployed` when the
+otherwise `stopped`), auth mode (`public` or `email-otp`), quick hostname, and relay target (`deployed` when the
 last successful deployment points at that hostname, otherwise `pending`). An unreadable state file is listed with
 its error instead of hiding the others. Credentials and secrets are never printed. Probing takes each lock
 non-blockingly and releases it at once.
@@ -236,7 +257,7 @@ non-blockingly and releases it at once.
 - **File directory:** `--log-dir` / `FLAREWAY_LOG_DIR`, default `<state-root>/logs`.
 - **Rotation:** daily files named `<command>.log.<UTC-date>`. `serve` and `quick` also write daily JSONL files named
   `audit.log.<UTC-date>` capturing structured `flareway::audit` events (`carrier_connect`, `carrier_disconnect`,
-  `carrier_denied`). `--log-retain` / `FLAREWAY_LOG_RETAIN` retains at most that many matching files per stream
+  `carrier_denied`, `carrier_token_issued`). `--log-retain` / `FLAREWAY_LOG_RETAIN` retains at most that many matching files per stream
   (default 7, minimum 1). There is no per-file byte limit.
 - Invalid configuration or file IO errors fail explicitly. Announcements (`serve`/`quick`/`forward`) and `proxy`'s
   carrier bytes are stdout data output; runtime diagnostics use the logger and runtime failures exit non-zero.

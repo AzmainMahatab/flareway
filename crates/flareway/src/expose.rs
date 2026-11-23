@@ -60,12 +60,33 @@ impl FromStr for TcpRoute {
     }
 }
 
-/// Which carrier authentication flags apply to announced client commands.
-#[derive(Debug, Clone, Copy, Default)]
+/// Recommended client authentication flag for announced SSH or TCP commands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CarrierHint {
+    #[default]
+    Public,
+    EmailOtp,
+    SharedSecret,
+    AccessPolicy,
+}
+
+impl CarrierHint {
+    #[must_use]
+    pub const fn flag(self) -> &'static str {
+        match self {
+            Self::Public => "",
+            Self::EmailOtp => " --login",
+            Self::SharedSecret => " --tcp-secret-file PATH",
+            Self::AccessPolicy => " --key-file PATH",
+        }
+    }
+}
+
+/// Which carrier authentication hints apply to announced SSH and `--tcp` commands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AnnouncementSecrets {
-    pub ssh: bool,
-    pub tcp: bool,
-    pub access_policy: bool,
+    pub ssh: CarrierHint,
+    pub tcp: CarrierHint,
 }
 
 #[derive(Args)]
@@ -131,16 +152,15 @@ impl ExposeArgs {
             lines.push(format!("HTTP: {base_url}"));
         }
         if self.ssh.is_some() {
-            let auth_option = auth_flag_hint(secrets.ssh, secrets.access_policy);
-            lines.push(format!("SSH:  ssh -o ProxyCommand=\"flareway proxy %h{auth_option}\" <user>@{host}"));
+            lines.push(format!("SSH:  ssh -o ProxyCommand=\"flareway proxy %h{}\" <user>@{host}", secrets.ssh.flag()));
         }
         for route in &self.tcp {
-            let auth_option = auth_flag_hint(secrets.tcp, secrets.access_policy);
             lines.push(format!(
-                "TCP ({}): flareway forward {host}/{} --listen {}{auth_option}",
+                "TCP ({}): flareway forward {host}/{} --listen {}{}",
                 route.name,
                 route.name,
-                route.origin.port()
+                route.origin.port(),
+                secrets.tcp.flag()
             ));
         }
         Ok(lines)
@@ -153,16 +173,6 @@ fn tcp_service(addr: String, route: CarrierRoute, sessions: Option<&SessionRegis
         origin = origin.with_sessions(sessions.clone());
     }
     Service::TcpOverWebSocket(origin)
-}
-
-fn auth_flag_hint(shared_secret: bool, access_policy: bool) -> &'static str {
-    if shared_secret {
-        " --tcp-secret-file PATH"
-    } else if access_policy {
-        " --key-file PATH"
-    } else {
-        ""
-    }
 }
 
 fn prefix(path: &'static str) -> PathPrefix {
@@ -230,17 +240,22 @@ mod tests {
             ]
         );
         let protected = expose
-            .announcement(&url, AnnouncementSecrets { ssh: true, tcp: false, access_policy: false })
+            .announcement(&url, AnnouncementSecrets { ssh: CarrierHint::SharedSecret, tcp: CarrierHint::Public })
             .expect("ssh only");
         assert!(protected[0].contains("--tcp-secret-file PATH"));
         assert!(!protected[1].contains("--tcp-secret-file"));
         let policy_only = expose
-            .announcement(&url, AnnouncementSecrets { ssh: false, tcp: false, access_policy: true })
+            .announcement(&url, AnnouncementSecrets { ssh: CarrierHint::AccessPolicy, tcp: CarrierHint::AccessPolicy })
             .expect("policy");
         assert!(policy_only[0].contains("--key-file PATH"));
         assert!(policy_only[1].contains("--key-file PATH"));
+        let otp_only = expose
+            .announcement(&url, AnnouncementSecrets { ssh: CarrierHint::EmailOtp, tcp: CarrierHint::EmailOtp })
+            .expect("otp");
+        assert!(otp_only[0].contains(" --login"));
+        assert!(otp_only[1].contains(" --login"));
         let both = expose
-            .announcement(&url, AnnouncementSecrets { ssh: true, tcp: true, access_policy: false })
+            .announcement(&url, AnnouncementSecrets { ssh: CarrierHint::SharedSecret, tcp: CarrierHint::SharedSecret })
             .expect("both");
         assert!(both[0].contains("--tcp-secret-file PATH"));
         assert!(both[1].contains("--tcp-secret-file PATH"));

@@ -23,8 +23,9 @@ const KEYS_TTL: Duration = Duration::from_hours(24);
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 pub const BROKER_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
+    pub email: String,
     pub expires_at: u64,
 }
 
@@ -230,7 +231,7 @@ fn validate_claims(
     if !rules.iter().any(|rule| rule.allows(&email)) {
         return Err(AuthError::Recipient);
     }
-    Ok(Identity { expires_at: claims.identity_exp })
+    Ok(Identity { email: email.as_str().to_owned(), expires_at: claims.identity_exp })
 }
 
 #[cfg(test)]
@@ -278,7 +279,9 @@ mod tests {
     #[test]
     fn verifies_real_es256_signatures_and_rejects_tampering() {
         let state = Secret::random().expect("state");
-        assert_eq!(verify(&claims(&state), &header(), &state, 1_000).expect("verified").expires_at, 20_000);
+        let id = verify(&claims(&state), &header(), &state, 1_000).expect("verified");
+        assert_eq!(id.email, "dev@example.com");
+        assert_eq!(id.expires_at, 20_000);
         let mut key = jwk();
         let different_pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).expect("key");
         let different = different_pair.public_key().as_ref();

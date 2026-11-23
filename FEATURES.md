@@ -29,7 +29,7 @@
 - **Cleanup:** `flareway cleanup --name NAME` deletes only an exactly named, flareway-tagged Worker and then
   removes its saved credentials. Active local connectors and references from other Workers prevent deletion.
 - **Status:** `flareway status [--account-id ID]` lists saved tunnels, whether a connector holds each one's lock,
-  the HTTP mode, quick hostname and whether the relay points at it, from local state alone.
+  the auth mode, quick hostname and whether the relay points at it, from local state alone.
 - **Token files:** `serve` and `cleanup` accept `--api-token-file` as an alternative to argv/environment tokens.
 - **HTTP reverse proxy:**
   - streaming bodies both ways; HTTP trailers with `--protocol http2`;
@@ -43,17 +43,21 @@
 - **Graceful stop:** Ctrl-C unregisters every connection and drains in-flight requests for up to 30 s.
 - **Persistent state:** atomic credential and deployment-state replacement, isolated per account and Worker name,
   with an OS lock preventing simultaneous owners. Missing state provisions a tunnel; malformed state is an error.
-- **Email OTP:** `serve --allow-email RULE` protects HTTP through Cloudflare's quick-tunnel broker. Exact addresses
-  and exact-domain wildcards are supported. Login tickets are browser-bound and single-use; sessions are capped
-  at four hours and the Access identity expiry. Broker signature, issuer, audience, hostname, state and email
-  policy are checked before login. Authentication headers and cookies are removed before forwarding to HTTP.
+- **Email OTP:** `serve --allow-email RULE` protects HTTP and carrier routes (`--ssh`, `--tcp`) through
+  Cloudflare's quick-tunnel broker; optional `--allow-tcp-email RULE` overrides SSH/`--tcp` rules or leaves HTTP
+  public. Exact addresses and exact-domain wildcards are supported. Web login tickets are browser-bound and single-use;
+  CLI `flareway login`, `flareway logout`, `forward --login`, `proxy --login` and `ssh add --login` run an RFC 7636 `S256`
+  PKCE loopback exchange to mint and privately cache short-lived Ed25519 capability tokens (`<= 4h`), reused cleanly
+  by no-flag runs and bypassable with `--no-auth` or `--no-browser`. Sessions/tokens are capped at four hours and the
+  Access identity expiry; connector restart rotates the ephemeral OTP issuer key and invalidates issued OTP tokens.
+  Authentication headers and cookies are removed before forwarding to HTTP.
 - **TCP and SSH shared secrets and scoped access policies:** `--tcp-secret-file` (`TCP_SECRET`) gates both
   `/.flareway/ssh` and `/.flareway/tcp/*` at the relay before requests reach the tunnel, with optional
   `--ssh-secret-file` (`SSH_SECRET`) override on `serve` for SSH. `--access-policy PATH` adds stateless Ed25519
   capability tokens (`flareway token mint`), client proof-of-possession keys (`flareway keygen`, `flareway policy key add`),
   per-subject/token revocation with live reload and active stream cancellation, and daily rotating JSONL audit logs
-  (`audit.log.<UTC-date>`). `proxy`, `ssh add` and `forward` accept `--tcp-secret-file`, `--token-file` or `--key-file`,
-  storing only canonical file paths in SSH profiles.
+  (`audit.log.<UTC-date>`). `proxy`, `ssh add` and `forward` accept `--tcp-secret-file`, `--token-file`, `--key-file`,
+  `--login` or `--no-auth`, storing only canonical file paths or auth flags in SSH profiles.
 - **Protected origins:** optional protection requires a relay proof before any origin service, blocking direct
   quick-host bypass. Readiness and the signed broker callback have explicit exceptions. Tunnel state files have
   private permissions on both Unix and Windows.
@@ -68,6 +72,5 @@
 
 See [ROADMAP.md](ROADMAP.md) for the full list. Highlights:
 - Execute the workflows, verify platform release builds and publish a first release.
-- CLI Email OTP login for TCP and SSH (`flareway forward` / `flareway proxy`), plus optional Noise end-to-end
-  encryption for generic TCP streams.
+- Optional Noise end-to-end encryption for generic TCP streams.
 - Multiple HTTP routes, a configuration file, health reporting and running as a background service.

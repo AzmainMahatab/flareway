@@ -48,17 +48,39 @@ optional final newline. Use exactly one token source; the dashboard-format file 
 
 ## Optional protection
 
-HTTP is public by default. To require Cloudflare email OTP at the fixed URL:
+Both HTTP and carrier routes (`--ssh`, `--tcp`) are public by default. To require Cloudflare email OTP at the fixed URL:
 
 ```sh
-flareway serve --name mybox --http 8080 --allow-email dev@example.com
-flareway serve --name team --http 8080 --allow-email '*@example.com' --allow-email guest@other.example
+# Protect everything exposed on this tunnel (HTTP, SSH and --tcp)
+flareway serve --name mybox --http 8080 --ssh 22 --tcp pg=5432 --allow-email dev@example.com
+flareway serve --name team --http 8080 --ssh 22 --allow-email '*@example.com' --allow-email guest@other.example
+
+# Optional: override the email allowlist for SSH/--tcp, or leave HTTP public
+flareway serve --name ops --http 8080 --ssh 22 --tcp pg=5432 --allow-email '*@example.com' --allow-tcp-email ops@example.com
+flareway serve --name split --http 8080 --ssh 22 --allow-tcp-email ops@example.com
 ```
 
 Cloudflare sends the code; no mail domain or sending service is needed. Rules match exact addresses or an exact
-domain (a domain rule excludes its subdomains). Login returns to the original path on the fixed URL. Sessions
-last at most four hours, end earlier when the Cloudflare identity expires, and disappear when the connector restarts.
-Sign in with an ordinary HTTP GET before making API requests or opening an application WebSocket.
+domain (a domain rule excludes its subdomains). HTTP login returns to the original path on the fixed URL and lasts
+at most four hours, ending earlier when the Cloudflare identity expires or when the connector restarts. Sign in with
+an ordinary HTTP GET before making API requests or opening an application WebSocket.
+
+For SSH and `--tcp` routes protected by `--allow-email` or `--allow-tcp-email`, sign in via browser Email OTP PKCE
+and cache a short-lived signed capability token (`<state-root>/tokens/`):
+
+```sh
+# Sign in once (caches token for up to 4h; plain forward/proxy reuse it automatically)
+flareway login mybox.example.workers.dev
+flareway forward mybox.example.workers.dev/pg --listen 5432
+
+# Or integrate interactive login directly (opens browser only if cache is missing/expired)
+flareway ssh add mybox mybox.example.workers.dev --user user --login
+flareway forward mybox.example.workers.dev/pg --listen 5432 --login --no-browser   # headless URL-only prompt
+
+# Force anonymous for one command, or clear cached logins
+flareway forward mybox.example.workers.dev/pg --listen 5432 --no-auth
+flareway logout mybox.example.workers.dev
+```
 
 To add a shared secret before SSH or `--tcp` connections, put a random secret of 32–256 visible ASCII bytes in a
 private file and distribute it to clients through a secure channel:
@@ -181,7 +203,7 @@ Cleanup uses the same account/token options as `serve`. It requires the exact Wo
 refuses while a local connector holds the state lock, and lets Cloudflare refuse deletion when other Workers
 reference it. Repeated cleanup succeeds. SSH aliases are managed separately on the client machine.
 
-`flareway forward` also accepts `--token-file PATH` and `--key-file PATH`, and both carrier credentials work across `serve`, `proxy` and `ssh add`.
+`flareway forward` and `ssh add` also accept `--token-file PATH`, `--key-file PATH`, `--login` and `--no-auth`, matching `proxy`.
 
 Set the `FLAREWAY_LOG` environment variable to choose the log verbosity. It takes `tracing` directives, for example
 `flareway_edge=debug`. Logs also go to daily rotating files with an independent `FLAREWAY_FILE_LOG` filter
@@ -191,7 +213,7 @@ Set the `FLAREWAY_LOG` environment variable to choose the log verbosity. It take
 
 State lives under `%LOCALAPPDATA%/flareway` on Windows, `~/Library/Application Support/flareway` on macOS,
 and `$XDG_STATE_HOME/flareway` (default `~/.local/state/flareway`) on Linux. `FLAREWAY_STATE_DIR` overrides that
-root. Credentials are stored per account and Worker name; logs default to its `logs` directory. A second `serve`
+root. Credentials are stored per account and Worker name, cached `--login` tokens live in `tokens/`, and logs default to its `logs` directory. A second `serve`
 process using the same account and name exits with a lock error.
 
 ## Shell completions and manual page

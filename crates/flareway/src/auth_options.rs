@@ -6,7 +6,9 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::Args;
 use flareway_auth::broker::Broker;
-use flareway_auth::carrier::{AccessPolicy, CarrierSigningKey, CarrierToken, MAX_TOKEN_BYTES};
+use flareway_auth::carrier::{
+    AccessPolicy, CarrierPublicKey, CarrierSigningKey, CarrierToken, MAX_TOKEN_BYTES, effective_policy,
+};
 use flareway_auth::{MailRule, Secret};
 use flareway_edge::carrier::CarrierAuth;
 use flareway_edge::ingress::Ingress;
@@ -15,19 +17,23 @@ use flareway_edge::service::{CarrierGuardConfig, EmailOtp, GuardedIngress, Servi
 use flareway_relay::worker::RelaySettings;
 use http::Uri;
 
-use crate::expose::{AnnouncementSecrets, ExposeArgs};
+use crate::expose::{AnnouncementSecrets, CarrierHint, ExposeArgs};
 use crate::state::ServeState;
 
 // Why: PKCS#8 Ed25519 PEM files are a few hundred bytes; bound reads against unrelated large files.
 const MAX_PEM_READ_BYTES: usize = 4096;
 // Why: human-formatted policy JSON whose compact form must fit Cloudflare's 5 KB binding budget.
 const MAX_POLICY_READ_BYTES: usize = 128 * 1024;
+const MAX_MAIL_RULES: usize = 100;
 
 #[derive(Args, Default)]
 pub struct AuthArgs {
-    /// Protect HTTP with Cloudflare email OTP; repeat for addresses or *@example.com.
-    #[arg(long, value_name = "RULE", requires = "http")]
+    /// Protect HTTP (and SSH/`--tcp` unless `--allow-tcp-email` overrides) with Cloudflare email OTP.
+    #[arg(long, value_name = "RULE")]
     pub allow_email: Vec<MailRule>,
+    /// Protect or override SSH and `--tcp` routes with Cloudflare email OTP (leaves HTTP public if `--allow-email` is omitted).
+    #[arg(long, value_name = "RULE")]
+    pub allow_tcp_email: Vec<MailRule>,
     /// Require this shared secret for SSH and `--tcp` carrier routes; file contains 32-256 visible ASCII bytes.
     #[arg(long, value_name = "PATH")]
     pub tcp_secret_file: Option<PathBuf>,
@@ -39,7 +45,16 @@ pub struct AuthArgs {
     pub access_policy: Option<PathBuf>,
 }
 
-/// Client carrier authentication source; at most one credential file may be given.
+/// Client carrier authentication source resolved from CLI flags.
+#[derive(Debug, Clone, Default)]
+pub enum ClientAuthMode {
+    Static(CarrierAuth),
+    #[default]
+    CachedOrAnonymous,
+    InteractiveLogin,
+}
+
+/// Client carrier authentication source; at most one credential option may be given.
 #[derive(Args, Clone, Default)]
 #[group(multiple = false)]
 pub struct CarrierAuthArgs {
@@ -52,66 +67,115 @@ pub struct CarrierAuthArgs {
     /// File containing an Ed25519 PKCS#8 PEM private key for proof-of-possession.
     #[arg(long = "key-file", value_name = "PATH")]
     pub key: Option<PathBuf>,
+    /// Authenticate via browser Cloudflare Email OTP login and cache the issued capability token.
+    #[arg(long)]
+    pub login: bool,
+    /// Connect anonymously without reading cached `--login` credentials.
+    #[arg(long = "no-auth")]
+    pub no_auth: bool,
 }
 
 impl CarrierAuthArgs {
-    pub fn load(&self) -> anyhow::Result<CarrierAuth> {
-        match (&self.tcp_secret, &self.token, &self.key) {
-            (Some(path), None, None) => Ok(CarrierAuth::SharedSecret(read_secret(path)?)),
-            (None, Some(path), None) => Ok(CarrierAuth::Token(read_carrier_token(path)?)),
-            (None, None, Some(path)) => Ok(CarrierAuth::SigningKey(Arc::new(read_signing_key(path)?))),
-            (None, None, None) => Ok(CarrierAuth::None),
-            _ => anyhow::bail!("provide at most one of --tcp-secret-file, --token-file or --key-file"),
+    pub fn resolve(&self) -> anyhow::Result<ClientAuthMode> {
+        let active = usize::from(self.tcp_secret.is_some())
+            + usize::from(self.token.is_some())
+            + usize::from(self.key.is_some())
+            + usize::from(self.login)
+            + usize::from(self.no_auth);
+        anyhow::ensure!(
+            active <= 1,
+            "provide at most one of --tcp-secret-file, --token-file, --key-file, --login or --no-auth"
+        );
+        if let Some(path) = &self.tcp_secret {
+            Ok(ClientAuthMode::Static(CarrierAuth::SharedSecret(read_secret(path)?)))
+        } else if let Some(path) = &self.token {
+            Ok(ClientAuthMode::Static(CarrierAuth::Token(read_carrier_token(path)?)))
+        } else if let Some(path) = &self.key {
+            Ok(ClientAuthMode::Static(CarrierAuth::SigningKey(Arc::new(read_signing_key(path)?))))
+        } else if self.login {
+            Ok(ClientAuthMode::InteractiveLogin)
+        } else if self.no_auth {
+            Ok(ClientAuthMode::Static(CarrierAuth::None))
+        } else {
+            Ok(ClientAuthMode::CachedOrAnonymous)
         }
     }
 }
 
 pub struct AuthConfig {
-    rules: Vec<MailRule>,
+    http_rules: Vec<MailRule>,
+    tcp_rules: Vec<MailRule>,
+    cli_issuer: Option<Arc<CarrierSigningKey>>,
     pub tcp_secret: Option<Secret>,
     pub ssh_secret: Option<Secret>,
     pub access_policy_path: Option<PathBuf>,
-    initial_policy: Option<AccessPolicy>,
+    base_policy: Option<AccessPolicy>,
+    initial_effective_policy: Option<AccessPolicy>,
     broker: Option<Arc<Broker>>,
 }
 
 impl AuthConfig {
     pub fn load(args: AuthArgs, expose: &ExposeArgs) -> anyhow::Result<Self> {
-        anyhow::ensure!(args.allow_email.len() <= 100, "at most 100 allowed-mail rules may be supplied");
+        anyhow::ensure!(args.allow_email.len() <= MAX_MAIL_RULES, "at most 100 allowed-mail rules may be supplied");
+        anyhow::ensure!(args.allow_tcp_email.len() <= MAX_MAIL_RULES, "at most 100 allowed-mail rules may be supplied");
+        if !args.allow_tcp_email.is_empty() {
+            anyhow::ensure!(expose.has_carrier(), "--allow-tcp-email requires --ssh or --tcp");
+        }
         if args.tcp_secret_file.is_some() {
             anyhow::ensure!(expose.has_carrier(), "--tcp-secret-file requires --ssh or --tcp");
         }
         if args.access_policy.is_some() {
             anyhow::ensure!(expose.has_carrier(), "--access-policy requires --ssh or --tcp");
         }
+        if !args.allow_email.is_empty() && !args.allow_tcp_email.is_empty() && expose.http.is_none() {
+            tracing::warn!("--allow-tcp-email overrides --allow-email for all exposed routes when --http is absent");
+        }
         if args.ssh_secret_file.is_some() && !expose.tcp.is_empty() && args.tcp_secret_file.is_none() {
             tracing::warn!(
                 "--ssh-secret-file protects /.flareway/ssh only; pass --tcp-secret-file to also protect --tcp routes"
             );
         }
+
+        let http_rules = if expose.http.is_some() { args.allow_email.clone() } else { Vec::new() };
+        let tcp_rules = if !expose.has_carrier() {
+            Vec::new()
+        } else if !args.allow_tcp_email.is_empty() {
+            args.allow_tcp_email
+        } else {
+            args.allow_email
+        };
+
         let tcp_secret = args.tcp_secret_file.as_deref().map(read_secret).transpose()?;
         let ssh_secret = args.ssh_secret_file.as_deref().map(read_secret).transpose()?;
-        let initial_policy = args.access_policy.as_deref().map(read_access_policy).transpose()?;
-        let broker = if args.allow_email.is_empty() { None } else { Some(Arc::new(Broker::new()?)) };
+        let base_policy = args.access_policy.as_deref().map(read_access_policy).transpose()?;
+        let cli_issuer = (!tcp_rules.is_empty()).then(|| CarrierSigningKey::generate().map(Arc::new)).transpose()?;
+        let cli_issuer_pub = cli_issuer.as_deref().map(CarrierSigningKey::public_key);
+        let initial_effective_policy = effective_policy(base_policy.as_ref(), cli_issuer_pub.as_ref())
+            .context("merging runtime CLI OTP issuer into access policy")?;
+        let broker = if http_rules.is_empty() && tcp_rules.is_empty() { None } else { Some(Arc::new(Broker::new()?)) };
         Ok(Self {
-            rules: args.allow_email,
+            http_rules,
+            tcp_rules,
+            cli_issuer,
             tcp_secret,
             ssh_secret,
             access_policy_path: args.access_policy,
-            initial_policy,
+            base_policy,
+            initial_effective_policy,
             broker,
         })
     }
 
     pub fn mode(&self) -> AuthMode {
-        if self.rules.is_empty() { AuthMode::Public } else { AuthMode::Otp }
+        if self.http_rules.is_empty() && self.tcp_rules.is_empty() { AuthMode::Public } else { AuthMode::Otp }
     }
 
     pub fn prepare(&self, state: &mut ServeState) -> anyhow::Result<bool> {
-        let protected = !self.rules.is_empty()
+        let protected = !self.http_rules.is_empty()
+            || !self.tcp_rules.is_empty()
             || self.tcp_secret.is_some()
             || self.ssh_secret.is_some()
-            || self.initial_policy.is_some();
+            || self.initial_effective_policy.is_some();
         match (protected, state.relay_secret.is_some()) {
             (true, false) => state.relay_secret = Some(Secret::random()?),
             (false, true) => state.relay_secret = None,
@@ -121,17 +185,24 @@ impl AuthConfig {
     }
 
     #[must_use]
+    pub fn cli_issuer_pubkey(&self) -> Option<CarrierPublicKey> {
+        self.cli_issuer.as_deref().map(CarrierSigningKey::public_key)
+    }
+
+    #[must_use]
     pub fn initial_policy(&self) -> Option<&AccessPolicy> {
-        self.initial_policy.as_ref()
+        self.initial_effective_policy.as_ref()
     }
 
     #[must_use]
     pub fn session_registry(&self) -> SessionRegistry {
-        SessionRegistry::new(self.initial_policy.clone(), self.initial_policy.is_some())
+        let policy = self.initial_effective_policy.clone();
+        let required = policy.is_some();
+        SessionRegistry::new(policy, required)
     }
 
     pub fn relay_settings(&self, state: &ServeState) -> anyhow::Result<RelaySettings> {
-        self.relay_settings_with_policy(state, self.initial_policy.as_ref())
+        self.relay_settings_with_policy(state, self.initial_effective_policy.as_ref())
     }
 
     pub fn relay_settings_with_policy(
@@ -150,10 +221,20 @@ impl AuthConfig {
 
     #[must_use]
     pub fn announcement_secrets(&self) -> AnnouncementSecrets {
+        let hint = |shared_secret: bool| {
+            if !self.tcp_rules.is_empty() {
+                CarrierHint::EmailOtp
+            } else if shared_secret {
+                CarrierHint::SharedSecret
+            } else if self.base_policy.is_some() {
+                CarrierHint::AccessPolicy
+            } else {
+                CarrierHint::Public
+            }
+        };
         AnnouncementSecrets {
-            ssh: self.ssh_secret.is_some() || self.tcp_secret.is_some(),
-            tcp: self.tcp_secret.is_some(),
-            access_policy: self.initial_policy.is_some(),
+            ssh: hint(self.ssh_secret.is_some() || self.tcp_secret.is_some()),
+            tcp: hint(self.tcp_secret.is_some()),
         }
     }
 
@@ -169,11 +250,13 @@ impl AuthConfig {
         sessions: &SessionRegistry,
     ) -> anyhow::Result<Ingress> {
         let Some(proof) = &state.relay_secret else { return Ok(inner) };
-        let email = if self.rules.is_empty() {
+        let email = if self.http_rules.is_empty() && self.tcp_rules.is_empty() {
             None
         } else {
             Some(EmailOtp::new(
-                self.rules.clone(),
+                self.http_rules.clone(),
+                self.tcp_rules.clone(),
+                self.cli_issuer.clone(),
                 self.broker.as_ref().expect("invariant: an email policy owns a broker").clone(),
             )?)
         };
@@ -278,6 +361,13 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            AuthConfig::load(
+                AuthArgs { allow_tcp_email: vec!["ops@example.com".parse().expect("mail")], ..AuthArgs::default() },
+                &http_only
+            )
+            .is_err()
+        );
 
         let tcp_only = ExposeArgs { http: None, ssh: None, tcp: vec!["pg=5432".parse().expect("route")] };
         let cfg = AuthConfig::load(
@@ -285,7 +375,8 @@ mod tests {
             &tcp_only,
         )
         .expect("valid");
-        assert!(cfg.announcement_secrets().tcp && cfg.announcement_secrets().ssh);
+        assert_eq!(cfg.announcement_secrets().tcp, CarrierHint::SharedSecret);
+        assert_eq!(cfg.announcement_secrets().ssh, CarrierHint::SharedSecret);
 
         let ssh_and_tcp = ExposeArgs {
             http: None,
@@ -294,6 +385,7 @@ mod tests {
         };
         let both_auth = AuthArgs {
             allow_email: vec![],
+            allow_tcp_email: vec![],
             tcp_secret_file: Some(tcp_file.path().to_path_buf()),
             ssh_secret_file: Some(ssh_file.path().to_path_buf()),
             access_policy: Some(policy_file.path().to_path_buf()),
@@ -319,25 +411,84 @@ mod tests {
         assert!(settings.tcp_secret.as_ref().is_some_and(|s| s.matches("tcp-secret-value-at-least-32-bytes")));
         assert!(settings.ssh_secret.as_ref().is_some_and(|s| s.matches("ssh-secret-value-at-least-32-bytes")));
         assert!(settings.access_policy.is_some());
-        assert!(cfg.announcement_secrets().ssh && cfg.announcement_secrets().tcp);
-        assert!(cfg.announcement_secrets().access_policy);
+        assert_eq!(cfg.announcement_secrets().ssh, CarrierHint::SharedSecret);
+        assert_eq!(cfg.announcement_secrets().tcp, CarrierHint::SharedSecret);
     }
 
     #[test]
-    fn carrier_auth_args_load_secret_token_or_key() {
+    fn allow_email_and_allow_tcp_email_configure_broker_and_ephemeral_issuer() {
+        let ssh_only = ExposeArgs { http: None, ssh: Some("22".parse().expect("ssh")), tcp: Vec::new() };
+        let cfg = AuthConfig::load(
+            AuthArgs { allow_email: vec!["alice@example.com".parse().expect("rule")], ..AuthArgs::default() },
+            &ssh_only,
+        )
+        .expect("ssh with allow-email");
+        assert_eq!(cfg.mode(), AuthMode::Otp);
+        assert_eq!(cfg.http_rules, Vec::<MailRule>::new());
+        assert_eq!(cfg.tcp_rules.len(), 1);
+        assert!(cfg.cli_issuer_pubkey().is_some());
+        assert!(cfg.initial_policy().is_some_and(|p| p.issuers.len() == 1));
+        assert_eq!(cfg.announcement_secrets().ssh, CarrierHint::EmailOtp);
+
+        let http_and_ssh = ExposeArgs {
+            http: Some("8080".parse().expect("http")),
+            ssh: Some("22".parse().expect("ssh")),
+            tcp: Vec::new(),
+        };
+        let split = AuthConfig::load(
+            AuthArgs {
+                allow_email: vec!["*@example.com".parse().expect("http rule")],
+                allow_tcp_email: vec!["ops@example.com".parse().expect("tcp rule")],
+                ..AuthArgs::default()
+            },
+            &http_and_ssh,
+        )
+        .expect("split allowlists");
+        assert_eq!(split.http_rules.len(), 1);
+        assert_eq!(split.tcp_rules.len(), 1);
+        assert!(split.cli_issuer_pubkey().is_some());
+
+        let http_only = ExposeArgs { http: Some("8080".parse().expect("http")), ssh: None, tcp: Vec::new() };
+        let web_only = AuthConfig::load(
+            AuthArgs { allow_email: vec!["alice@example.com".parse().expect("rule")], ..AuthArgs::default() },
+            &http_only,
+        )
+        .expect("http-only otp");
+        assert_eq!(web_only.mode(), AuthMode::Otp);
+        assert!(web_only.cli_issuer_pubkey().is_none());
+        assert!(web_only.initial_policy().is_none());
+        assert_eq!(web_only.announcement_secrets().ssh, CarrierHint::Public);
+    }
+
+    #[test]
+    fn carrier_auth_args_resolve_all_modes_and_reject_conflicts() {
         let key = CarrierSigningKey::generate().expect("key");
         let mut key_file = tempfile::NamedTempFile::new().expect("key file");
         key_file.write_all(key.to_pem().expect("pem").as_bytes()).expect("write");
         let loaded = CarrierAuthArgs { key: Some(key_file.path().to_path_buf()), ..CarrierAuthArgs::default() }
-            .load()
+            .resolve()
             .expect("load key");
-        assert!(matches!(loaded, CarrierAuth::SigningKey(_)));
+        assert!(matches!(loaded, ClientAuthMode::Static(CarrierAuth::SigningKey(_))));
 
         let mut token_file = tempfile::NamedTempFile::new().expect("token file");
         writeln!(token_file, "header.payload.sig").expect("write");
         let loaded = CarrierAuthArgs { token: Some(token_file.path().to_path_buf()), ..CarrierAuthArgs::default() }
-            .load()
+            .resolve()
             .expect("load token");
-        assert!(matches!(loaded, CarrierAuth::Token(_)));
+        assert!(matches!(loaded, ClientAuthMode::Static(CarrierAuth::Token(_))));
+
+        assert!(matches!(CarrierAuthArgs::default().resolve().expect("default"), ClientAuthMode::CachedOrAnonymous));
+        assert!(matches!(
+            CarrierAuthArgs { login: true, ..CarrierAuthArgs::default() }.resolve().expect("login"),
+            ClientAuthMode::InteractiveLogin
+        ));
+        assert!(matches!(
+            CarrierAuthArgs { no_auth: true, ..CarrierAuthArgs::default() }.resolve().expect("no_auth"),
+            ClientAuthMode::Static(CarrierAuth::None)
+        ));
+        assert!(
+            CarrierAuthArgs { login: true, no_auth: true, ..CarrierAuthArgs::default() }.resolve().is_err(),
+            "login and no_auth must conflict"
+        );
     }
 }

@@ -224,13 +224,30 @@ test("SSH_SECRET alone gates SSH while leaving generic TCP paths ungated", async
   });
 });
 
-test("carrier protection applies at segment boundaries while HTTP receives the relay proof", async () => {
-  await withWorker({ RELAY_SECRET: PROOF, TCP_SECRET }, async (mf, seen) => {
+test("carrier protection applies at segment boundaries while HTTP and CLI OTP auth routes receive relay proof", async () => {
+  const issuer = await generateEd25519();
+  const policy = { v: 1, i: { [issuer.kid]: issuer.pubB64 }, k: {}, rs: [], rj: [], nb: {} };
+  await withWorker({ RELAY_SECRET: PROOF, TCP_SECRET, ACCESS_POLICY: JSON.stringify(policy) }, async (mf, seen) => {
+    const start = await mf.dispatchFetch(
+      "https://relay.example/.flareway/auth/cli/start?port=41234&challenge=abc&state=xyz",
+    );
+    expect(start.status).toBe(200);
+    await start.text();
+
+    const exchange = await mf.dispatchFetch("https://relay.example/.flareway/auth/cli/exchange", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: "code123", code_verifier: "verifier123" }),
+    });
+    expect(exchange.status).toBe(200);
+    await exchange.text();
+
     for (const path of ["/", "/.flareway/ssh-other", "/.flareway/tcp-other", "/.flareway/auth/finish?ticket=x"]) {
       const response = await mf.dispatchFetch(`https://relay.example${path}`);
       expect(response.status).toBe(200);
       await response.text();
     }
+    expect(seen.length).toBe(6);
     expect(seen.every((headers) => headers.get("x-flareway-relay-secret") === PROOF)).toBe(true);
   });
 });
@@ -288,6 +305,17 @@ test("ACCESS_POLICY verifies scoped Ed25519 tokens, revocations and forwarded id
       iat: now - 5,
       exp: now + 300,
     });
+    const longEmail = `${"u".repeat(60)}@${"d".repeat(60)}.${"e".repeat(60)}.example.com`;
+    expect(longEmail.length).toBeGreaterThan(128);
+    const longEmailToken = await signToken(issuer.privateKey, baseHeader, {
+      iss: "flareway",
+      aud: host,
+      sub: longEmail,
+      jti: "valid-jti-004",
+      scopes: ["*"],
+      iat: now - 5,
+      exp: now + 300,
+    });
 
     const okPg = await mf.dispatchFetch(`https://${host}/.flareway/tcp/pg`, {
       headers: {
@@ -322,6 +350,13 @@ test("ACCESS_POLICY verifies scoped Ed25519 tokens, revocations and forwarded id
     });
     expect(okSsh.status).toBe(200);
     await okSsh.text();
+
+    const okLongEmail = await mf.dispatchFetch(`https://${host}/.flareway/ssh`, {
+      headers: { "x-flareway-carrier-token": longEmailToken },
+    });
+    expect(okLongEmail.status).toBe(200);
+    await okLongEmail.text();
+    expect(seen[3].get("x-flareway-client-sub")).toBe(longEmail);
 
     // Negative cases: tampered signature, expired, future iat, wrong aud, unknown kid, wrong typ, revocations, malformed tcp path.
     const dot = goodPg.lastIndexOf(".");
@@ -416,7 +451,7 @@ test("ACCESS_POLICY verifies scoped Ed25519 tokens, revocations and forwarded id
     });
     expect(bareTcp.status).toBe(403);
     await bareTcp.text();
-    expect(seen.length).toBe(3);
+    expect(seen.length).toBe(4);
   });
 });
 

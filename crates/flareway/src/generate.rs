@@ -53,8 +53,14 @@ mod tests {
                 && bash.contains("token")
                 && bash.contains("policy")
                 && bash.contains("--access-policy")
+                && bash.contains("--allow-tcp-email")
                 && bash.contains("--token-file")
-                && bash.contains("--key-file"),
+                && bash.contains("--key-file")
+                && bash.contains("--login")
+                && bash.contains("--no-auth")
+                && bash.contains("--no-browser")
+                && bash.contains("login")
+                && bash.contains("logout"),
             "{bash}"
         );
         let page = printed(PrintCommand::Man);
@@ -65,7 +71,9 @@ mod tests {
                 && page.contains("forward")
                 && page.contains("keygen")
                 && page.contains("token")
-                && page.contains("policy"),
+                && page.contains("policy")
+                && page.contains("login")
+                && page.contains("logout"),
             "{page}"
         );
     }

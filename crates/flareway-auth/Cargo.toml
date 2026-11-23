@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 aws-lc-rs = "1.18.1"
 base64 = "0.23.1"
-cookie = "0.18.2"
+cookie = "0.18.3"
 email_address = "0.2.9"
 getrandom = { version = "0.4.3", features = ["std"] }
 http = "1.5.0"

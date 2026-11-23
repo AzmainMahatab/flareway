@@ -17,9 +17,9 @@
 |---|---|
 | `flareway-proto` | Code generated from `proto/*.capnp` (the `cloudflared` tunnel RPC and Cap'n Proto `rpc.capnp`). Committed; regenerate with `scripts/gen-proto.sh`. |
 | `flareway-edge` | The connector library. It has no CLI, config files or global state, so it runs the same in a daemon, a test or another program. |
-| `flareway-auth` | Pure browser login transitions, typed email policy, secure cookies and secrets; Ed25519 capability tokens, PoP signing/verification and `AccessPolicy` (`#![forbid(unsafe_code)]`); an explicit broker key-resolution adapter and signature/claim validator. No edge transport, CLI, origin or filesystem dependency. |
+| `flareway-auth` | Pure browser and CLI PKCE login transitions (`flow`, `pkce`), typed email policy, secure cookies and secrets; Ed25519 capability tokens, PoP signing/verification and `AccessPolicy` (`#![forbid(unsafe_code)]`); an explicit broker key-resolution adapter and signature/claim validator. No edge transport, CLI, origin or filesystem dependency. |
 | `flareway-relay` | The Cloudflare v4 REST client, scoped to one account, and the relay Worker (`relay.js`, embedded with `include_str!`): subdomain lookup, upload with `TARGET`, optional encrypted secret/policy bindings and the `flareway` tag, `workers.dev` enablement, delete. |
-| `flareway` | The binary: `serve`, `quick`, `proxy`, `forward`, `ssh`, `keygen`, `token`, `policy`, `cleanup` and `status`. `expose` holds origins and routes. `serve_cmd` composes recovery, storage, deployment and live policy reload; `session` owns cancellation; `forward_cmd` manages concurrent local TCP listeners. `ssh_config` renders profiles and owns their file transaction; `account` loads credentials; `target` parses carrier endpoints. `ready` probes readiness; `state` stores tunnel checkpoints and locks; `platform` supplies paths, command grammar, atomic private writes and permissions; `logging` configures console, file and JSONL audit sinks. |
+| `flareway` | The binary: `serve`, `quick`, `proxy`, `forward`, `login`, `logout`, `ssh`, `keygen`, `token`, `policy`, `cleanup` and `status`. `expose` holds origins and routes. `serve_cmd` composes recovery, storage, deployment and live policy reload; `cli_login` and `token_cache` run loopback PKCE flows and single-flight token caching; `session` owns cancellation; `forward_cmd` manages concurrent local TCP listeners. `ssh_config` renders profiles and owns their file transaction; `account` loads credentials; `target` parses carrier endpoints. `ready` probes readiness; `state` stores tunnel checkpoints and locks; `platform` supplies paths, command grammar, atomic private writes and permissions; `logging` configures console, file and JSONL audit sinks. |
 
 ## `flareway-edge` modules
 
@@ -120,10 +120,13 @@ through to HTTP. See [ADR 009](docs/adr/009-optional-authentication.md) and
 
 The browser receives a pending cookie on the fixed host. The broker posts an assertion to the quick hostname;
 signature and policy verification produce a short-lived ticket and a 200 landing page. Navigation to the
-fixed host's finish endpoint requires both that ticket and the independent browser binding, consumes them,
-sets an opaque session cookie, and returns to the original local path. A quick host cannot set the fixed
+fixed host's finish endpoint requires both that ticket and the independent browser binding, consumes them, and
+either sets an opaque HTTP session cookie (`LoginKind::Http`) or redirects to the CLI's loopback callback with a
+single-use `60 s` code that `POST /.flareway/auth/cli/exchange` swaps via `S256` PKCE for a short-lived Ed25519
+capability token signed by the connector's ephemeral OTP issuer (`LoginKind::Cli`). A quick host cannot set the fixed
 host's session cookie. Domain transitions stay in this small adapter; the flow kernel receives explicit time,
-random values and parsed paths and can run headlessly. See [ADR 009](docs/adr/009-optional-authentication.md).
+random values and parsed targets and can run headlessly. See [ADR 009](docs/adr/009-optional-authentication.md) and
+[ADR 013](docs/adr/013-cli-email-otp-login.md).
 
 ## Client configuration and cleanup
 

@@ -2,7 +2,8 @@ use super::*;
 use crate::ingress::PathPrefix;
 use crate::service::{SSH_PATH, TCP_PATH_PREFIX, TcpOrigin};
 use flareway_auth::broker::Identity;
-use flareway_auth::carrier::{AccessPolicy, CarrierSigningKey};
+use flareway_auth::carrier::{AccessPolicy, CarrierSigningKey, effective_policy, verify_token};
+use flareway_auth::pkce::CodeVerifier;
 use flareway_auth::{CLIENT_AUTH_HEADER, CLIENT_IAT_HEADER, CLIENT_JTI_HEADER, CLIENT_KID_HEADER, CLIENT_SUB_HEADER};
 use tokio::task::JoinSet;
 
@@ -11,6 +12,19 @@ fn guard(ssh: bool, email: bool) -> GuardedIngress {
 }
 
 fn guard_with_carrier(ssh: bool, email: bool, carrier: CarrierGuardConfig) -> GuardedIngress {
+    let email = email.then(|| {
+        EmailOtp::new(
+            vec!["dev@example.com".parse().expect("rule")],
+            Vec::new(),
+            None,
+            Arc::new(Broker::new().expect("broker")),
+        )
+        .expect("email")
+    });
+    guard_with_email(ssh, email, carrier)
+}
+
+fn guard_with_email(ssh: bool, email: Option<EmailOtp>, carrier: CarrierGuardConfig) -> GuardedIngress {
     let mut inner = Ingress::default()
         .fallback(Service::Status(StatusCode::ACCEPTED))
         .route(PathPrefix::new(READY_PATH).expect("path"), Service::Status(StatusCode::NO_CONTENT))
@@ -26,10 +40,6 @@ fn guard_with_carrier(ssh: bool, email: bool, carrier: CarrierGuardConfig) -> Gu
             .route(PathPrefix::new(SSH_PATH).expect("path"), Service::TcpOverWebSocket(ssh_origin))
             .route(PathPrefix::new("/.flareway/tcp/pg").expect("path"), Service::TcpOverWebSocket(pg_origin));
     }
-    let email = email.then(|| {
-        EmailOtp::new(vec!["dev@example.com".parse().expect("rule")], Arc::new(Broker::new().expect("broker")))
-            .expect("email")
-    });
     GuardedIngress::new(
         inner,
         "test-proof-secret-at-least-32-bytes".parse().expect("proof"),
@@ -149,7 +159,7 @@ async fn finish_requires_the_browser_cookie_and_replay_is_refused() {
         flow.accept_callback(
             &state,
             &ticket,
-            Identity { expires_at: unix_seconds().expect("clock") + 100 },
+            Identity { email: "dev@example.com".into(), expires_at: unix_seconds().expect("clock") + 100 },
             Instant::now(),
         )
         .expect("callback");
@@ -232,4 +242,190 @@ async fn carrier_policy_enforces_identity_headers_and_hot_revocation() {
     policy.revoke_sub("alice".parse().expect("sub")).expect("revoke");
     assert_eq!(registry.update_policy(policy), 0);
     assert_eq!(call(guard, token_req, Exchange::Http).await.status(), StatusCode::FORBIDDEN);
+}
+
+fn build_cli_guard(
+    http_rules: Vec<&str>,
+    tcp_rules: Vec<&str>,
+    issuer: Arc<CarrierSigningKey>,
+    policy: &AccessPolicy,
+) -> (GuardedIngress, SessionRegistry) {
+    let registry = SessionRegistry::new(Some(policy.clone()), true);
+    let email_otp = EmailOtp::new(
+        http_rules.into_iter().map(|rule| rule.parse().expect("rule")).collect(),
+        tcp_rules.into_iter().map(|rule| rule.parse().expect("rule")).collect(),
+        Some(issuer),
+        Arc::new(Broker::new().expect("broker")),
+    )
+    .expect("email otp");
+    let guard = guard_with_email(
+        true,
+        Some(email_otp),
+        CarrierGuardConfig { sessions: Some(registry.clone()), ssh_secret: false, tcp_secret: false },
+    );
+    (guard, registry)
+}
+
+async fn issue_cli_code(
+    guard: &GuardedIngress,
+    verifier: &CodeVerifier,
+    cli_state: &Secret,
+    scope: &str,
+    email_addr: &str,
+) -> Secret {
+    let start_path = format!(
+        "{CLI_START_PATH}?port=41234&challenge={}&state={}&scope={scope}",
+        verifier.challenge().as_str(),
+        cli_state.expose()
+    );
+    let start_resp = call(guard.clone(), request(&start_path, Method::GET, true), Exchange::Http).await;
+    assert_eq!(start_resp.status(), StatusCode::FOUND);
+    let start_headers = crate::headers::decode_user_headers(start_resp.headers());
+    let start_location =
+        start_headers.iter().find_map(|(name, value)| (name == "location").then_some(value.as_str())).expect("loc");
+    let location = Url::parse(start_location).expect("url");
+    let broker_state =
+        location.query_pairs().find_map(|(k, v)| (k == "state").then(|| v.into_owned())).expect("broker state");
+    let set_cookie = start_headers
+        .iter()
+        .find_map(|(name, value)| (name == "set-cookie").then_some(value.as_str()))
+        .expect("cookie");
+    let cookie_pair = set_cookie.split(';').next().expect("cookie pair").to_owned();
+
+    let email = guard.email.as_ref().expect("email");
+    let ticket = Secret::random().expect("ticket");
+    let expires_at = unix_seconds().expect("now") + 600;
+    {
+        let mut flow = email.flow.lock().expect("lock");
+        let parsed_state = Secret::nonce(&broker_state).expect("nonce");
+        assert_eq!(flow.awaiting_callback(&parsed_state, Instant::now()).expect("awaiting"), LoginKind::Cli);
+        flow.accept_callback(
+            &parsed_state,
+            &ticket,
+            Identity { email: email_addr.to_owned(), expires_at },
+            Instant::now(),
+        )
+        .expect("callback");
+    }
+
+    let mut finish_req = request(&format!("{FINISH_PATH}?ticket={}", ticket.expose()), Method::GET, true);
+    finish_req.headers_mut().insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).expect("cookie header"));
+    let finish_resp = call(guard.clone(), finish_req, Exchange::Http).await;
+    assert_eq!(finish_resp.status(), StatusCode::FOUND);
+    let finish_headers = crate::headers::decode_user_headers(finish_resp.headers());
+    let has_session_cookie =
+        finish_headers.iter().any(|(name, value)| name == "set-cookie" && value.starts_with(SESSION_COOKIE));
+    assert!(!has_session_cookie, "CLI OTP finish must not set an HTTP session cookie");
+
+    let loopback_location =
+        finish_headers.iter().find_map(|(name, value)| (name == "location").then_some(value.as_str())).expect("loc");
+    let loopback = Url::parse(loopback_location).expect("loopback");
+    assert_eq!((loopback.host_str(), loopback.port(), loopback.path()), (Some("127.0.0.1"), Some(41234), "/callback"));
+    let code = loopback.query_pairs().find_map(|(k, v)| (k == "code").then(|| v.into_owned())).expect("code");
+    let returned_state =
+        loopback.query_pairs().find_map(|(k, v)| (k == "state").then(|| v.into_owned())).expect("state");
+    assert_eq!(returned_state, cli_state.expose());
+    Secret::nonce(&code).expect("code nonce")
+}
+
+async fn post_cli_exchange(guard: &GuardedIngress, code: &str, verifier: &CodeVerifier) -> Response<Bytes> {
+    let mut req = request(CLI_EXCHANGE_PATH, Method::POST, true);
+    req.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    *req.body_mut() = Bytes::from(
+        serde_json::to_vec(&CliExchangeRequest { code: code.to_owned(), code_verifier: verifier.expose().to_owned() })
+            .expect("json"),
+    );
+    call(guard.clone(), req, Exchange::Http).await
+}
+
+#[tokio::test]
+async fn cli_pkce_flow_mints_scoped_token_and_keeps_http_public_for_tcp_only_email() {
+    let issuer = Arc::new(CarrierSigningKey::generate().expect("issuer"));
+    let merged = effective_policy(None, Some(&issuer.public_key())).expect("merge").expect("policy");
+    let (guard, _) = build_cli_guard(Vec::new(), vec!["ops@example.com"], issuer, &merged);
+
+    assert_eq!(
+        call(guard.clone(), request("/", Method::GET, true), Exchange::Http).await.status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        call(guard.clone(), request(SSH_PATH, Method::GET, true), Exchange::Http).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(guard.clone(), request(CLI_START_PATH, Method::GET, false), Exchange::Http).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(guard.clone(), request(CLI_EXCHANGE_PATH, Method::POST, false), Exchange::Http).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let verifier = CodeVerifier::generate().expect("verifier");
+    let cli_state = Secret::random().expect("cli state");
+    let privileged =
+        format!("{CLI_START_PATH}?port=80&challenge={}&state={}", verifier.challenge().as_str(), cli_state.expose());
+    assert_eq!(
+        call(guard.clone(), request(&privileged, Method::GET, true), Exchange::Http).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let code = issue_cli_code(&guard, &verifier, &cli_state, "tcp:pg", "ops@example.com").await;
+    let exchange_resp = post_cli_exchange(&guard, code.expose(), &verifier).await;
+    assert_eq!(exchange_resp.status(), StatusCode::OK);
+    let body: CliExchangeResponse = serde_json::from_slice(exchange_resp.body()).expect("exchange response");
+    assert_eq!(body.sub.as_str(), "ops@example.com");
+    assert_eq!(body.scopes, vec![CarrierScope::Tcp("pg".into())]);
+    let identity = verify_token(
+        body.token.expose(),
+        "relay.example",
+        &CarrierRoute::Tcp("pg".into()),
+        &merged,
+        unix_seconds().expect("now"),
+    )
+    .expect("token verifies");
+    assert_eq!(identity.sub_label(), "ops@example.com");
+    assert!(
+        verify_token(body.token.expose(), "relay.example", &CarrierRoute::Ssh, &merged, unix_seconds().expect("now"))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn cli_exchange_rejects_replay_wrong_verifier_revoked_sub_split_rules_and_disabled_mode() {
+    let issuer = Arc::new(CarrierSigningKey::generate().expect("issuer"));
+    let merged = effective_policy(None, Some(&issuer.public_key())).expect("merge").expect("policy");
+    let (guard, registry) =
+        build_cli_guard(vec!["web@example.com"], vec!["ops@example.com"], Arc::clone(&issuer), &merged);
+    let email = guard.email.as_ref().expect("email");
+    assert!(
+        !email.rules_for(LoginKind::Http).iter().any(|r| r.allows(&"ops@example.com".parse().expect("mail")))
+            && email.rules_for(LoginKind::Cli).iter().any(|r| r.allows(&"ops@example.com".parse().expect("mail")))
+    );
+
+    // Wrong verifier burns the single-use code cleanly and prevents subsequent replay.
+    let verifier = CodeVerifier::generate().expect("verifier");
+    let wrong_verifier = CodeVerifier::generate().expect("wrong verifier");
+    let cli_state = Secret::random().expect("cli state");
+    let code = issue_cli_code(&guard, &verifier, &cli_state, "ssh", "ops@example.com").await;
+    assert_eq!(post_cli_exchange(&guard, code.expose(), &wrong_verifier).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(post_cli_exchange(&guard, code.expose(), &verifier).await.status(), StatusCode::FORBIDDEN);
+
+    // Revoked subjects are refused at exchange even with a freshly minted authorization code.
+    let mut revoked = merged;
+    revoked.revoke_sub("ops@example.com".parse().expect("sub")).expect("revoke");
+    assert_eq!(registry.update_policy(revoked), 0);
+    let code2 = issue_cli_code(&guard, &verifier, &cli_state, "*", "ops@example.com").await;
+    assert_eq!(post_cli_exchange(&guard, code2.expose(), &verifier).await.status(), StatusCode::FORBIDDEN);
+
+    // Disabled CLI OTP returns 404 on both /cli/start and /cli/exchange.
+    let http_only_guard = super::tests::guard(false, true);
+    assert_eq!(
+        call(http_only_guard.clone(), request(CLI_START_PATH, Method::GET, true), Exchange::Http).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(http_only_guard, request(CLI_EXCHANGE_PATH, Method::POST, true), Exchange::Http).await.status(),
+        StatusCode::NOT_FOUND
+    );
 }

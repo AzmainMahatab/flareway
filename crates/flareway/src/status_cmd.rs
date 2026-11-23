@@ -30,7 +30,7 @@ fn render(tunnels: &[SavedTunnel]) -> String {
     if tunnels.is_empty() {
         return "No saved tunnels.\n".to_owned();
     }
-    let mut out = String::from("ACCOUNT\tNAME\tCONNECTOR\tHTTP\tQUICK HOSTNAME\tRELAY TARGET\n");
+    let mut out = String::from("ACCOUNT\tNAME\tCONNECTOR\tAUTH\tQUICK HOSTNAME\tRELAY TARGET\n");
     for tunnel in tunnels {
         let connector = if tunnel.running { "running" } else { "stopped" };
         let details = match &tunnel.state {
@@ -95,7 +95,7 @@ mod tests {
         ];
         assert_eq!(
             render(&tunnels),
-            "ACCOUNT\tNAME\tCONNECTOR\tHTTP\tQUICK HOSTNAME\tRELAY TARGET\n\
+            "ACCOUNT\tNAME\tCONNECTOR\tAUTH\tQUICK HOSTNAME\tRELAY TARGET\n\
              acct\tbox\trunning\temail-otp\tbox.trycloudflare.com\tdeployed\n\
              acct\tweb\tstopped\tpublic\tweb.trycloudflare.com\tpending\n\
              acct\tbad\tstopped\t-\tunreadable: parsing saved tunnel state\t-\n"

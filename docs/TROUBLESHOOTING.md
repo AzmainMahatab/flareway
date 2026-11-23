@@ -57,6 +57,8 @@ curl -sI https://NAME.SUBDOMAIN.workers.dev/ | grep -i x-flareway-offline-reason
 
 **`flareway proxy` or `flareway forward` fails with HTTP 403:** the relay or connector rejected carrier authentication:
 - With shared secrets (`--tcp-secret-file` / `--ssh-secret-file`), pass the server's matching `--tcp-secret-file`.
+- With `--allow-email` or `--allow-tcp-email`, run `flareway login HOST` or pass `--login` (`--no-browser` if headless)
+  to mint a fresh token (connector restarts rotate the ephemeral OTP key, expiring older cached OTP tokens).
 - With `--access-policy`, pass `--token-file` or `--key-file`, check that the token is unexpired and targets the exact
   relay hostname (`--host`), verify the route scope (`ssh`, `tcp:<name>`, `tcp:*`, `*`), confirm the client/issuer public
   key and subject are not revoked in `access.json`, and ensure client and connector clocks agree within 30 s.

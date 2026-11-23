@@ -22,10 +22,10 @@ pub enum SessionError {
     Publish(anyhow::Error),
 }
 
-pub async fn until_interrupt<F, Fut>(work: F) -> anyhow::Result<()>
+pub async fn until_interrupt<T, F, Fut>(work: F) -> anyhow::Result<T>
 where
     F: FnOnce(CancellationToken) -> Fut,
-    Fut: Future<Output = anyhow::Result<()>>,
+    Fut: Future<Output = anyhow::Result<T>>,
 {
     let shutdown = CancellationToken::new();
     let running = work(shutdown.clone());

@@ -66,6 +66,8 @@ pub fn run(args: SshArgs) -> anyhow::Result<()> {
                 secret_file,
                 token_file,
                 key_file,
+                login: auth.login,
+                no_auth: auth.no_auth,
                 syntax: platform::command_syntax(),
             };
             ConfigStore::open(&config)?.add(&alias, profile)?;

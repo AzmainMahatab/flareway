@@ -96,19 +96,21 @@ pub fn connector_response(status: StatusCode) -> Response<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn decode_user_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    let serialized = headers[RESPONSE_USER_HEADERS].to_str().expect("ascii serialized headers");
+    serialized
+        .split(';')
+        .map(|pair| {
+            let (n, v) = pair.split_once(':').expect("name:value pair");
+            let text = |s: &str| String::from_utf8(STANDARD_NO_PAD.decode(s).expect("base64")).expect("utf-8");
+            (text(n), text(v))
+        })
+        .collect()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn decode(serialized: &str) -> Vec<(String, String)> {
-        serialized
-            .split(';')
-            .map(|pair| {
-                let (n, v) = pair.split_once(':').expect("name:value pair");
-                let text = |s: &str| String::from_utf8(STANDARD_NO_PAD.decode(s).expect("base64")).expect("utf-8");
-                (text(n), text(v))
-            })
-            .collect()
-    }
 
     #[test]
     fn serializes_user_headers_and_filters_control_and_hop_headers() {
@@ -124,7 +126,7 @@ mod tests {
         let head = response.headers();
         assert_eq!(head[header::CONTENT_LENGTH], "5");
         assert_eq!(head[RESPONSE_META], r#"{"src":"origin"}"#);
-        let user = decode(head[RESPONSE_USER_HEADERS].to_str().expect("ascii"));
+        let user = decode_user_headers(head);
         assert_eq!(
             user,
             [
@@ -150,7 +152,7 @@ mod tests {
         let mut origin = HeaderMap::new();
         origin.insert(CONNECTOR_MARKER, HeaderValue::from_static("forged"));
         let response = origin_response(StatusCode::OK, &origin);
-        let user = decode(response.headers()[RESPONSE_USER_HEADERS].to_str().expect("ascii"));
+        let user = decode_user_headers(response.headers());
         assert_eq!(user, [(CONNECTOR_MARKER.to_owned(), "1".to_owned())]);
     }
 
@@ -165,7 +167,7 @@ mod tests {
         let response = connector_response(StatusCode::BAD_GATEWAY);
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(response.headers()[RESPONSE_META], r#"{"src":"cloudflared"}"#);
-        let user = decode(response.headers()[RESPONSE_USER_HEADERS].to_str().expect("ascii"));
+        let user = decode_user_headers(response.headers());
         assert_eq!(user, [(CONNECTOR_MARKER.to_owned(), "1".to_owned())]);
     }
 }

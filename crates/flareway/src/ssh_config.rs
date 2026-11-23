@@ -54,13 +54,17 @@ pub struct Profile {
     pub program: String,
     pub user: Option<String>,
     pub identity: Option<String>,
-    // Why: existing managed profiles omit optional auth paths and must still render byte for byte.
+    // Why: existing managed profiles omit optional auth paths/modes and must still render byte for byte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_file: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_auth: bool,
     pub syntax: CommandSyntax,
 }
 
@@ -74,12 +78,12 @@ impl Profile {
         if let Some(identity) = &self.identity {
             validate_path_argument(identity)?;
         }
-        let mut credentials = 0u8;
+        let mut credentials = u8::from(self.login) + u8::from(self.no_auth);
         for field in [&self.secret_file, &self.token_file, &self.key_file].into_iter().flatten() {
             validate_path_argument(field)?;
             credentials += 1;
         }
-        ensure!(credentials <= 1, "SSH profile may store at most one carrier credential file");
+        ensure!(credentials <= 1, "SSH profile may store at most one carrier auth option");
         Ok(target)
     }
 
@@ -103,6 +107,10 @@ impl Profile {
             write!(command, " --token-file {}", command_argument(path, self.syntax)?)?;
         } else if let Some(path) = &self.key_file {
             write!(command, " --key-file {}", command_argument(path, self.syntax)?)?;
+        } else if self.login {
+            command.push_str(" --login");
+        } else if self.no_auth {
+            command.push_str(" --no-auth");
         }
         let command = command.replace('%', "%%");
         writeln!(text, "    ProxyCommand {command}")?;
@@ -333,8 +341,38 @@ mod tests {
             secret_file: None,
             token_file: None,
             key_file: None,
+            login: false,
+            no_auth: false,
             syntax: CommandSyntax::Posix,
         }
+    }
+
+    #[test]
+    fn login_and_no_auth_profiles_roundtrip_preserve_legacy_json_and_reject_conflicts() {
+        let mut login_profile = profile();
+        login_profile.login = true;
+        let mut no_auth_profile = profile();
+        no_auth_profile.no_auth = true;
+        let profiles = Profiles::from([("login-box".into(), login_profile), ("anon-box".into(), no_auth_profile)]);
+        let text = render_profiles(&profiles).expect("render");
+        assert!(text.contains("--login"));
+        assert!(text.contains("--no-auth"));
+        assert_eq!(render_profiles(&parse_profiles(&text).expect("parse")).expect("re-render"), text);
+
+        // Legacy profile metadata lacking `login`/`no_auth` still deserializes cleanly.
+        let legacy_json = r#"{"target":"https://box.example.workers.dev/.flareway/ssh","program":"/bin/flareway","user":null,"identity":null,"syntax":"Posix"}"#;
+        let legacy: Profile = serde_json::from_str(legacy_json).expect("legacy profile");
+        assert!(!legacy.login && !legacy.no_auth);
+
+        let mut conflict = profile();
+        conflict.login = true;
+        conflict.no_auth = true;
+        assert!(conflict.validate().is_err());
+
+        let mut file_and_login = profile();
+        file_and_login.login = true;
+        file_and_login.secret_file = Some("/tmp/secret".into());
+        assert!(file_and_login.validate().is_err());
     }
 
     #[test]

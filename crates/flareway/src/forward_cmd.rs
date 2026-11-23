@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Args;
-use flareway_edge::carrier::CarrierClient;
+use flareway_edge::carrier::{self, CarrierAuth, CarrierClient};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::auth_options::CarrierAuthArgs;
+use crate::cli_login::CarrierAuthProvider;
 use crate::origin::OriginAddr;
 use crate::session;
 use crate::target::ForwardTarget;
@@ -22,6 +23,9 @@ pub struct ForwardArgs {
     listen: OriginAddr,
     #[command(flatten)]
     auth: CarrierAuthArgs,
+    /// Print the login URL instead of automatically opening a browser (`--login` only).
+    #[arg(long, requires = "login")]
+    no_browser: bool,
 }
 
 /// Binds a local TCP listener and forwards each accepted connection over a flareway carrier WebSocket.
@@ -30,8 +34,13 @@ pub async fn run(args: ForwardArgs) -> anyhow::Result<()> {
 }
 
 async fn run_command(args: ForwardArgs, shutdown: CancellationToken) -> anyhow::Result<()> {
-    let client = CarrierClient::new(args.auth.load()?);
     let url = args.target.0;
+    let mode = args.auth.resolve()?;
+    let provider = CarrierAuthProvider::from_state_dir(&url, mode, !args.no_browser)?;
+    // Why: complete any interactive browser Email OTP sign-in before binding/announcing so TCP clients do not time out.
+    let _ = provider.initial_auth(shutdown.clone()).await?;
+    let client = CarrierClient::new(CarrierAuth::None);
+
     let listener = TcpListener::bind(args.listen.socket_address())
         .await
         .with_context(|| format!("binding local TCP listener on {}", args.listen.socket_address()))?;
@@ -41,16 +50,29 @@ async fn run_command(args: ForwardArgs, shutdown: CancellationToken) -> anyhow::
     println!("Listening on {local_addr} -> {url}");
     serve_listener(listener, shutdown, move |tcp, stop| {
         let client = client.clone();
+        let provider = provider.clone();
         let url = url.clone();
         async move {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => Ok(()),
-                result = client.forward(&url, tcp) => result.context("carrier session"),
+                result = forward_one(&client, &provider, &url, tcp, stop.clone()) => result,
             }
         }
     })
     .await
+}
+
+async fn forward_one(
+    client: &CarrierClient,
+    provider: &CarrierAuthProvider,
+    url: &http::Uri,
+    tcp: TcpStream,
+    stop: CancellationToken,
+) -> anyhow::Result<()> {
+    let socket = provider.connect_carrier(client, url, stop).await?;
+    let (read, write) = tcp.into_split();
+    carrier::pipe(socket, read, write).await.context("carrier session")
 }
 
 async fn serve_listener<F, Fut>(listener: TcpListener, shutdown: CancellationToken, handle: F) -> anyhow::Result<()>
@@ -114,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_args_parses_shorthand_and_listen_short_flag() {
+    fn forward_args_parses_shorthand_login_no_auth_and_rejects_conflicts() {
         let Options { command: Sub::Forward(args) } = Options::try_parse_from([
             "flareway",
             "forward",
@@ -128,12 +150,26 @@ mod tests {
         assert_eq!(args.target.0.to_string(), "https://mybox.example.workers.dev/.flareway/tcp/pg");
         assert_eq!(args.listen.socket_address(), "127.0.0.1:5432");
         assert_eq!(args.auth.tcp_secret.as_deref(), Some(std::path::Path::new("secret.txt")));
-    }
 
-    #[test]
-    fn forward_rejects_conflicting_carrier_auth_flags() {
-        assert!(
-            Options::try_parse_from([
+        let Options { command: Sub::Forward(login_args) } = Options::try_parse_from([
+            "flareway",
+            "forward",
+            "mybox.example.workers.dev/pg",
+            "-l",
+            "5432",
+            "--login",
+            "--no-browser",
+        ])
+        .expect("valid login args");
+        assert!(login_args.auth.login && login_args.no_browser);
+
+        let Options { command: Sub::Forward(no_auth_args) } =
+            Options::try_parse_from(["flareway", "forward", "mybox.example.workers.dev/pg", "-l", "5432", "--no-auth"])
+                .expect("valid no-auth args");
+        assert!(no_auth_args.auth.no_auth);
+
+        let invalid: &[&[&str]] = &[
+            &[
                 "flareway",
                 "forward",
                 "mybox.example.workers.dev/pg",
@@ -143,9 +179,13 @@ mod tests {
                 "a.token",
                 "--key-file",
                 "b.key",
-            ])
-            .is_err()
-        );
+            ],
+            &["flareway", "forward", "mybox.example.workers.dev/pg", "-l", "5432", "--login", "--no-auth"],
+            &["flareway", "forward", "mybox.example.workers.dev/pg", "-l", "5432", "--no-browser"],
+        ];
+        for argv in invalid {
+            assert!(Options::try_parse_from(argv.iter().copied()).is_err(), "{argv:?}");
+        }
     }
 
     #[tokio::test]

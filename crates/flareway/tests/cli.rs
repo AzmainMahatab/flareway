@@ -477,3 +477,83 @@ async fn verify_ssh_credential_profiles_and_forward_conflicts(directory: &Path, 
     .await;
     assert!(!conflict.status.success());
 }
+
+#[tokio::test]
+async fn login_logout_ssh_profiles_and_forward_login_flags() {
+    use std::ffi::OsStr;
+    let directory = tempfile::tempdir().expect("directory");
+    let ssh_config = directory.path().join("ssh_config");
+    std::fs::write(&ssh_config, "# personal\n").expect("config");
+
+    run_cli_ok(
+        directory.path(),
+        &[
+            OsStr::new("ssh"),
+            OsStr::new("add"),
+            OsStr::new("otp-box"),
+            OsStr::new("box.example.workers.dev"),
+            OsStr::new("--config"),
+            ssh_config.as_os_str(),
+            OsStr::new("--login"),
+        ],
+    )
+    .await;
+    run_cli_ok(
+        directory.path(),
+        &[
+            OsStr::new("ssh"),
+            OsStr::new("add"),
+            OsStr::new("anon-box"),
+            OsStr::new("box.example.workers.dev"),
+            OsStr::new("--config"),
+            ssh_config.as_os_str(),
+            OsStr::new("--no-auth"),
+        ],
+    )
+    .await;
+    for ssh in openssh_clients() {
+        let otp_opts = ssh_options(&ssh, &ssh_config, "otp-box").await;
+        assert!(ssh_option_values(&otp_opts, "proxycommand")[0].contains(" --login"));
+        let anon_opts = ssh_options(&ssh, &ssh_config, "anon-box").await;
+        assert!(ssh_option_values(&anon_opts, "proxycommand")[0].contains(" --no-auth"));
+    }
+
+    let invalid: &[&[&OsStr]] = &[
+        &[
+            OsStr::new("forward"),
+            OsStr::new("box.example.workers.dev/pg"),
+            OsStr::new("--listen"),
+            OsStr::new("0"),
+            OsStr::new("--login"),
+            OsStr::new("--no-auth"),
+        ],
+        &[
+            OsStr::new("forward"),
+            OsStr::new("box.example.workers.dev/pg"),
+            OsStr::new("--listen"),
+            OsStr::new("0"),
+            OsStr::new("--no-browser"),
+            OsStr::new("--log"),
+            OsStr::new("error"),
+        ],
+    ];
+    for argv in invalid {
+        let out = run_cli(directory.path(), argv).await;
+        assert!(!out.status.success(), "{argv:?}");
+    }
+
+    for logout_args in [vec![OsStr::new("logout"), OsStr::new("box.example.workers.dev")], vec![OsStr::new("logout")]] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_flareway"));
+        command
+            .kill_on_drop(true)
+            .env("FLAREWAY_STATE_DIR", directory.path())
+            .arg("--log-dir")
+            .arg(directory.path().join("logs"))
+            .args(&logout_args);
+        let output = tokio::time::timeout(PROCESS_DEADLINE, command.output())
+            .await
+            .expect("logout deadline")
+            .expect("logout output");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+}

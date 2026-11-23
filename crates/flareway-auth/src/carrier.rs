@@ -43,7 +43,8 @@ const PUBLIC_KEY_BYTES: usize = 32;
 const KEY_ID_HASH_BYTES: usize = 8;
 const POP_NONCE_BYTES: usize = 16;
 const SIGNATURE_BYTES: usize = 64;
-const MAX_SUBJECT_BYTES: usize = 128;
+// Why: matches MailRule's 320-byte email cap in recipient.rs so verified emails fit as capability token subjects.
+const MAX_SUBJECT_BYTES: usize = 320;
 const MIN_TOKEN_ID_BYTES: usize = 8;
 const MAX_TOKEN_ID_BYTES: usize = 64;
 const SHARED_SECRET_SUBJECT: &str = "shared-secret";
@@ -292,7 +293,7 @@ impl FromStr for Subject {
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         if input.is_empty() || input.len() > MAX_SUBJECT_BYTES || !input.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(AuthError::Invalid("subject must contain 1 to 128 visible ASCII characters"));
+            return Err(AuthError::Invalid("subject must contain 1 to 320 visible ASCII characters"));
         }
         Ok(Self(input.to_owned()))
     }
@@ -409,6 +410,18 @@ impl FromStr for CarrierToken {
 impl fmt::Debug for CarrierToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("CarrierToken([redacted])")
+    }
+}
+
+impl Serialize for CarrierToken {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.expose())
+    }
+}
+
+impl<'de> Deserialize<'de> for CarrierToken {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -872,6 +885,27 @@ impl AccessPolicy {
         self.validate()?;
         Ok(removed)
     }
+}
+
+/// Combines an optional declarative `AccessPolicy` with an optional runtime issuer public key (e.g. CLI OTP).
+pub fn effective_policy(
+    base: Option<&AccessPolicy>,
+    extra_issuer: Option<&CarrierPublicKey>,
+) -> Result<Option<AccessPolicy>, AuthError> {
+    if base.is_none() && extra_issuer.is_none() {
+        return Ok(None);
+    }
+    let mut combined = match base {
+        Some(policy) => {
+            policy.validate()?;
+            policy.clone()
+        }
+        None => AccessPolicy::empty(),
+    };
+    if let Some(issuer) = extra_issuer {
+        combined.add_issuer(issuer.clone())?;
+    }
+    Ok(Some(combined))
 }
 
 /// JWT claims embedded in a signed carrier capability token.
@@ -1371,5 +1405,54 @@ mod tests {
         assert_eq!(sig, expected_empty_sig);
         let expected_kid = URL_SAFE_NO_PAD.encode(&Sha256::digest(key.public_key().raw_bytes())[..8]);
         assert_eq!(key.public_key().key_id(), expected_kid);
+    }
+
+    #[test]
+    fn subjects_accept_320_byte_emails_and_carrier_tokens_roundtrip_serde() {
+        let long_local = "a".repeat(64);
+        let long_domain = format!("{}.{}.example.com", "d".repeat(63), "e".repeat(63));
+        let email_254 = format!("{long_local}@{long_domain}");
+        assert!(email_254.len() <= 254);
+        let sub_254: Subject = email_254.parse().expect("254-byte email subject");
+        assert_eq!(sub_254.as_str(), email_254);
+
+        let sub_320: Subject = format!("{}@example.com", "u".repeat(308)).parse().expect("320-byte subject");
+        assert_eq!(sub_320.as_str().len(), 320);
+        assert!("x".repeat(321).parse::<Subject>().is_err());
+
+        let token: CarrierToken = "header.payload.signature".parse().expect("token");
+        let encoded = serde_json::to_string(&token).expect("serialize");
+        assert_eq!(encoded, "\"header.payload.signature\"");
+        let decoded: CarrierToken = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded.expose(), token.expose());
+        assert!(serde_json::from_str::<CarrierToken>("\"bad\"").is_err());
+    }
+
+    #[test]
+    fn effective_policy_merges_extra_issuer_deduplicates_and_enforces_worker_budget() {
+        assert_eq!(effective_policy(None, None).expect("empty"), None);
+
+        let extra = CarrierSigningKey::generate().expect("extra").public_key();
+        let only_extra = effective_policy(None, Some(&extra)).expect("only extra").expect("some");
+        assert_eq!(only_extra.issuers, vec![extra.clone()]);
+
+        let base_only = effective_policy(Some(&only_extra), None).expect("base only").expect("some");
+        assert_eq!(base_only, only_extra);
+
+        let deduped = effective_policy(Some(&only_extra), Some(&extra)).expect("deduped").expect("some");
+        assert_eq!(deduped.issuers, vec![extra.clone()]);
+
+        // Adding an extra issuer past a nearly full 5000-byte policy must fail explicitly.
+        let mut near_full = AccessPolicy::empty();
+        for n in 0..80 {
+            let key = CarrierSigningKey::generate().expect("k");
+            let mut next = near_full.clone();
+            let sub: Subject = format!("user-{n:03}").parse().expect("sub");
+            if next.upsert_key(sub, key.public_key(), vec![CarrierScope::Ssh, CarrierScope::TcpAll]).is_err() {
+                break;
+            }
+            near_full = next;
+        }
+        assert!(effective_policy(Some(&near_full), Some(&extra)).is_err());
     }
 }

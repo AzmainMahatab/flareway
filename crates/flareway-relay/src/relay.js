@@ -45,7 +45,8 @@ const MAX_SEEN_NONCES = 2048;
 const MAX_CACHED_KEYS = 256;
 const UINT_RE = /^(?:0|[1-9]\d*)$/;
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
-const SUBJECT_RE = /^[\x21-\x7e]{1,128}$/;
+// Why: matches flareway-auth Subject and MailRule 320-byte ASCII email length cap.
+const SUBJECT_RE = /^[\x21-\x7e]{1,320}$/;
 const TOKEN_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
 const textEncoder = new TextEncoder();

@@ -1,11 +1,13 @@
 mod account;
 mod auth_options;
 mod cleanup_cmd;
+mod cli_login;
 mod expose;
 mod forward_cmd;
 mod generate;
 mod keygen_cmd;
 mod logging;
+mod login_cmd;
 mod origin;
 mod platform;
 mod policy_cmd;
@@ -20,6 +22,7 @@ mod ssh_config;
 mod state;
 mod status_cmd;
 mod target;
+mod token_cache;
 mod token_cmd;
 mod transport;
 
@@ -62,6 +65,10 @@ enum RunCommand {
     Token(token_cmd::TokenArgs),
     /// Manage declarative `--access-policy` JSON files, authorized keys and revocations.
     Policy(policy_cmd::PolicyArgs),
+    /// Sign in with Cloudflare Email OTP in a browser and cache a short-lived carrier token.
+    Login(login_cmd::LoginArgs),
+    /// Remove cached Cloudflare Email OTP carrier tokens from local state.
+    Logout(login_cmd::LogoutArgs),
     /// Delete an exactly named flareway-owned Worker and its saved tunnel state.
     Cleanup(cleanup_cmd::CleanupArgs),
     /// List the tunnels saved on this machine and whether a connector is running, without network access.
@@ -93,6 +100,8 @@ async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Res
         RunCommand::Keygen(_) => ("keygen", "warn", false),
         RunCommand::Token(_) => ("token", "warn", false),
         RunCommand::Policy(_) => ("policy", "warn", false),
+        RunCommand::Login(_) => ("login", "info", false),
+        RunCommand::Logout(_) => ("logout", "warn", false),
         RunCommand::Cleanup(_) => ("cleanup", "info", false),
         RunCommand::Status(_) => ("status", "warn", false),
     };
@@ -107,6 +116,8 @@ async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Res
         RunCommand::Keygen(args) => keygen_cmd::run(&args),
         RunCommand::Token(args) => token_cmd::run(args),
         RunCommand::Policy(args) => policy_cmd::run(args),
+        RunCommand::Login(args) => login_cmd::run_login(args).await,
+        RunCommand::Logout(args) => login_cmd::run_logout(&args),
         RunCommand::Cleanup(args) => cleanup_cmd::run(args).await,
         RunCommand::Status(args) => status_cmd::run(&args),
     };

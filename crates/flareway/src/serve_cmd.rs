@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Args;
-use flareway_auth::carrier::AccessPolicy;
+use flareway_auth::carrier::{AccessPolicy, CarrierPublicKey, effective_policy};
 use flareway_edge::EdgeError;
 use flareway_edge::quick::{self, AuthMode, QuickTunnel};
 use flareway_edge::service::SessionRegistry;
@@ -187,6 +187,7 @@ impl ServeRuntime for Runtime {
                 watch_access_policy(
                     policy_path,
                     POLICY_POLL_INTERVAL,
+                    self.auth.cli_issuer_pubkey(),
                     &sessions,
                     initial_policy,
                     |updated| {
@@ -248,6 +249,7 @@ impl Runtime {
 async fn watch_access_policy<F, Fut>(
     path: &Path,
     interval: Duration,
+    cli_issuer: Option<CarrierPublicKey>,
     sessions: &SessionRegistry,
     initial: AccessPolicy,
     mut deploy: F,
@@ -271,10 +273,22 @@ async fn watch_access_policy<F, Fut>(
                 continue;
             }
         };
-        if candidate != active_policy {
-            let cancelled = sessions.update_policy(candidate.clone());
+        let merged = match effective_policy(Some(&candidate), cli_issuer.as_ref()) {
+            Ok(Some(policy)) => policy,
+            Ok(None) => continue,
+            Err(err) => {
+                warn!(
+                    %err,
+                    path = %path.display(),
+                    "ignoring access policy update that conflicts or overflows with active OTP issuer"
+                );
+                continue;
+            }
+        };
+        if merged != active_policy {
+            let cancelled = sessions.update_policy(merged.clone());
             info!(path = %path.display(), cancelled_sessions = cancelled, "reloaded carrier access policy in connector");
-            active_policy = candidate;
+            active_policy = merged;
         }
         if deployed_policy != active_policy {
             match deploy(active_policy.clone()).await {
@@ -566,6 +580,7 @@ mod tests {
                 watch_access_policy(
                     &path,
                     Duration::from_secs(1),
+                    None,
                     &registry,
                     initial,
                     move |_| {
@@ -608,6 +623,82 @@ mod tests {
         tokio::time::advance(Duration::from_secs(2)).await;
         tokio::task::yield_now().await;
         assert_eq!(*deploy_calls.lock().await, 2);
+
+        stop.cancel();
+        watcher.await.expect("watcher finished");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_policy_reload_preserves_cli_otp_issuer_and_cancels_revoked_email_session() {
+        use flareway_auth::carrier::{CarrierAuthKind, CarrierIdentity, CarrierRoute, CarrierSigningKey};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("access.json");
+        let static_issuer = CarrierSigningKey::generate().expect("static issuer");
+        let otp_issuer = CarrierSigningKey::generate().expect("otp issuer").public_key();
+        let mut disk_initial = AccessPolicy::empty();
+        disk_initial.add_issuer(static_issuer.public_key()).expect("static issuer");
+        std::fs::write(&path, serde_json::to_vec_pretty(&disk_initial).expect("json")).expect("write");
+
+        let merged_initial = effective_policy(Some(&disk_initial), Some(&otp_issuer)).expect("merge").expect("policy");
+        let registry = SessionRegistry::new(Some(merged_initial.clone()), true);
+        let otp_id = CarrierIdentity {
+            sub: Some("ops@example.com".parse().expect("sub")),
+            auth: CarrierAuthKind::Token,
+            jti: Some("jti-otp-123".parse().expect("jti")),
+            kid: Some(otp_issuer.key_id()),
+            iat: Some(1_000),
+        };
+        let (_guard, otp_cancel) =
+            registry.register_if_permitted(CarrierRoute::Ssh, otp_id.clone()).expect("register otp session");
+
+        let stop = CancellationToken::new();
+        let deployed = Arc::new(Mutex::new(Vec::<AccessPolicy>::new()));
+        let deployed_ref = Arc::clone(&deployed);
+        let watcher = tokio::spawn({
+            let path = path.clone();
+            let registry = registry.clone();
+            let otp_issuer = otp_issuer.clone();
+            let stop = stop.clone();
+            async move {
+                watch_access_policy(
+                    &path,
+                    Duration::from_secs(1),
+                    Some(otp_issuer),
+                    &registry,
+                    merged_initial,
+                    move |updated| {
+                        let deployed = Arc::clone(&deployed_ref);
+                        async move {
+                            deployed.lock().await.push(updated);
+                            Ok(())
+                        }
+                    },
+                    stop,
+                )
+                .await;
+            }
+        });
+
+        // Unchanged disk policy keeps exact merged policy without triggering redeploy.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(deployed.lock().await.is_empty());
+
+        // Revoking the OTP user email on disk preserves the ephemeral OTP issuer in the Worker policy and cancels session.
+        let mut disk_revoked = disk_initial;
+        disk_revoked.revoke_sub("ops@example.com".parse().expect("sub")).expect("revoke email");
+        std::fs::write(&path, serde_json::to_vec_pretty(&disk_revoked).expect("revoked json")).expect("write");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+
+        assert!(otp_cancel.is_cancelled());
+        assert!(!registry.permits(&otp_id, &CarrierRoute::Ssh));
+        let pushed = deployed.lock().await;
+        assert_eq!(pushed.len(), 1);
+        assert!(pushed[0].issuers.contains(&otp_issuer));
+        assert!(pushed[0].revoked_subs.contains(&"ops@example.com".parse().expect("sub")));
+        drop(pushed);
 
         stop.cancel();
         watcher.await.expect("watcher finished");

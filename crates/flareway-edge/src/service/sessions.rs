@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use flareway_auth::carrier::{AccessPolicy, CarrierAuthKind, CarrierIdentity, CarrierRoute};
+use flareway_auth::carrier::{AccessPolicy, CarrierAuthKind, CarrierIdentity, CarrierRoute, Subject};
 use tokio_util::sync::CancellationToken;
 
 /// Dedicated tracing target routed into the connector's rotating JSONL audit log.
@@ -81,6 +81,16 @@ impl SessionRegistry {
     pub fn permits(&self, identity: &CarrierIdentity, route: &CarrierRoute) -> bool {
         let state = self.inner.lock().expect("invariant: session registry mutex is not poisoned");
         permits_locked(&state, identity, route)
+    }
+
+    /// Checks whether the current active policy has explicitly revoked `sub`.
+    ///
+    /// # Panics
+    /// Never in practice: the lock protects only short synchronous memory updates.
+    #[must_use]
+    pub fn is_sub_revoked(&self, sub: &Subject) -> bool {
+        let state = self.inner.lock().expect("invariant: session registry mutex is not poisoned");
+        state.policy.as_ref().is_some_and(|policy| policy.revoked_subs.contains(sub))
     }
 
     /// Atomically verifies `identity` against the current policy and registers an active cancellable session.

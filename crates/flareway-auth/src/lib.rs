@@ -6,6 +6,7 @@ pub mod broker;
 pub mod carrier;
 pub mod cookies;
 pub mod flow;
+pub mod pkce;
 pub mod recipient;
 pub mod secret;
 
@@ -14,6 +15,8 @@ pub use secret::Secret;
 
 pub const CALLBACK_PATH: &str = "/.cloudflared/qt-auth/callback";
 pub const FINISH_PATH: &str = "/.flareway/auth/finish";
+pub const CLI_START_PATH: &str = "/.flareway/auth/cli/start";
+pub const CLI_EXCHANGE_PATH: &str = "/.flareway/auth/cli/exchange";
 pub const SESSION_COOKIE: &str = "__Host-flareway-session";
 pub const PENDING_COOKIE_PREFIX: &str = "__Secure-flareway-pending-";
 pub const RELAY_SECRET_HEADER: &str = "x-flareway-relay-secret";

@@ -48,6 +48,21 @@ pub enum CarrierError {
     Auth(#[from] AuthError),
 }
 
+impl CarrierError {
+    /// Returns whether the relay or connector rejected the carrier WebSocket upgrade for authentication (`401`/`403`).
+    #[must_use]
+    pub fn is_auth_rejected(&self) -> bool {
+        matches!(
+            self,
+            Self::WebSocket(tungstenite::Error::Http(response))
+                if matches!(response.status(), http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN)
+        )
+    }
+}
+
+/// Connected TLS-backed client carrier WebSocket stream.
+pub type CarrierSocket = WebSocketStream<TlsStream<TcpStream>>;
+
 /// Client credential attached to outbound carrier WebSocket upgrades.
 #[derive(Clone, Default)]
 pub enum CarrierAuth {
@@ -94,11 +109,23 @@ impl CarrierClient {
     }
 
     pub async fn connect(&self, url: &Uri) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
-        connect_with_tls(url, &self.auth, Arc::clone(&self.tls)).await
+        self.connect_with_auth(url, &self.auth).await
+    }
+
+    pub async fn connect_with_auth(
+        &self,
+        url: &Uri,
+        auth: &CarrierAuth,
+    ) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
+        connect_with_tls(url, auth, Arc::clone(&self.tls)).await
     }
 
     pub async fn forward(&self, url: &Uri, tcp: TcpStream) -> Result<(), CarrierError> {
-        let socket = self.connect(url).await?;
+        self.forward_with_auth(url, &self.auth, tcp).await
+    }
+
+    pub async fn forward_with_auth(&self, url: &Uri, auth: &CarrierAuth, tcp: TcpStream) -> Result<(), CarrierError> {
+        let socket = self.connect_with_auth(url, auth).await?;
         let (read, write) = tcp.into_split();
         pipe(socket, read, write).await
     }
@@ -566,5 +593,18 @@ mod tests {
     async fn rejects_non_https_urls() {
         let url: Uri = "http://example.com/x".parse().expect("valid uri");
         assert!(matches!(connect(&url, &CarrierAuth::None).await, Err(CarrierError::InvalidUrl(_))));
+    }
+
+    #[test]
+    fn carrier_error_identifies_auth_rejections() {
+        let unauthorized = tungstenite::http::Response::builder().status(401).body(None).expect("resp");
+        let forbidden = tungstenite::http::Response::builder().status(403).body(None).expect("resp");
+        let bad_gateway = tungstenite::http::Response::builder().status(502).body(None).expect("resp");
+
+        assert!(CarrierError::WebSocket(tungstenite::Error::Http(Box::new(unauthorized))).is_auth_rejected());
+        assert!(CarrierError::WebSocket(tungstenite::Error::Http(Box::new(forbidden))).is_auth_rejected());
+        assert!(!CarrierError::WebSocket(tungstenite::Error::Http(Box::new(bad_gateway))).is_auth_rejected());
+        assert!(!CarrierError::InvalidUrl("bad".into()).is_auth_rejected());
+        assert!(!CarrierError::Io(io::Error::other("io")).is_auth_rejected());
     }
 }
