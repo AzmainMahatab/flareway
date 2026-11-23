@@ -316,6 +316,15 @@ async fn run_lifetime(
         ..ExposeArgs::default()
     };
     let auth = AuthConfig::load(auth_args(phase)?, &expose)?;
+    let transport = crate::transport::EdgeTransport {
+        protocol: match std::env::var("FLAREWAY_LIVE_PROTOCOL").as_deref() {
+            Ok("auto") | Err(std::env::VarError::NotPresent) => flareway_edge::tunnel::ProtocolMode::Auto,
+            Ok("quic") => flareway_edge::tunnel::ProtocolMode::Quic,
+            Ok("http2") => flareway_edge::tunnel::ProtocolMode::Http2,
+            _ => anyhow::bail!("FLAREWAY_LIVE_PROTOCOL must be auto, quic or http2"),
+        },
+        ip_version: flareway_edge::discovery::IpVersion::Auto,
+    };
     let runtime = Runtime {
         store: StateStore::open(root, account, name)?,
         http: http.clone(),
@@ -325,15 +334,8 @@ async fn run_lifetime(
         public_url: url.clone(),
         auth,
         explicit_e2e_key: None,
-        transport: crate::transport::EdgeTransport {
-            protocol: match std::env::var("FLAREWAY_LIVE_PROTOCOL").as_deref() {
-                Ok("auto") | Err(std::env::VarError::NotPresent) => flareway_edge::tunnel::ProtocolMode::Auto,
-                Ok("quic") => flareway_edge::tunnel::ProtocolMode::Quic,
-                Ok("http2") => flareway_edge::tunnel::ProtocolMode::Http2,
-                _ => anyhow::bail!("FLAREWAY_LIVE_PROTOCOL must be auto, quic or http2"),
-            },
-            ip_version: flareway_edge::discovery::IpVersion::Auto,
-        },
+        transport,
+        health: crate::health::HealthHandle::detached(crate::health::HealthMeta::serve(name, transport)),
     };
     let shutdown = CancellationToken::new();
     let _cancel_on_exit = shutdown.clone().drop_guard();

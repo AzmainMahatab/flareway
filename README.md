@@ -78,11 +78,19 @@ pg = 5432
 [auth]
 allow_email = ["*@example.com"]
 allow_tcp_email = ["ops@example.com"]
+
+[health]
+addr = "127.0.0.1:20241"
+file = "./run/health.json"
 ```
 
-Relative file paths inside the config (`api_token_file`, `e2e_key_file`, `[auth]` files, `logging.log_dir`) resolve
+Relative file paths inside the config (`api_token_file`, `e2e_key_file`, `[auth]` files, `logging.log_dir`, `health.file`) resolve
 against the config file's parent directory. Inline plaintext secrets are rejected, and any CLI flag or environment
 variable (`CLOUDFLARE_*`, `FLAREWAY_*`) overrides the config file cleanly.
+
+For service monitoring, `--health-addr ADDR` serves local JSON `GET`/`HEAD` endpoints (`/ready` returning `200` when
+ready else `503`, plus `/health` and `/` returning `200` with connection count, protocol and phase), and `--health-file PATH`
+writes atomic JSON snapshots (flushing `phase: "stopped"` on exit).
 
 ## Optional protection
 
@@ -231,7 +239,7 @@ Windows (Git Bash MSYS OpenSSH) are supported. Config paths cannot contain glob 
 command arguments cannot contain `$`, `` ` `` or `"`). The ordinary test suite requires an installed OpenSSH client
 for its configuration checks.
 
-`flareway status` lists the tunnels saved on this machine and whether a connector is running for each.
+`flareway status [--json]` lists the tunnels saved on this machine, whether a connector is running for each, and live runtime health (phase, connected HA count, and active protocol) when active.
 
 After stopping a connector, remove its relay and saved tunnel credentials:
 

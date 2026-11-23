@@ -34,6 +34,13 @@ pub struct ServeConfig {
     pub auth: AuthConfigSection,
     pub transport: TransportConfigSection,
     pub logging: LoggingArgs,
+    pub health: HealthConfigSection,
+}
+
+#[derive(Default)]
+pub struct HealthConfigSection {
+    pub addr: Option<OriginAddr>,
+    pub file: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -71,6 +78,15 @@ struct RawServeConfig {
     transport: RawTransportConfig,
     #[serde(default)]
     logging: RawLoggingConfig,
+    #[serde(default)]
+    health: RawHealthConfig,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawHealthConfig {
+    addr: Option<OriginAddr>,
+    file: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +161,10 @@ pub fn parse_serve_config(text: &str, base_dir: &Path) -> anyhow::Result<ServeCo
     let transport =
         TransportConfigSection { protocol: raw.transport.protocol, edge_ip_version: raw.transport.edge_ip_version };
     let logging = parse_logging(raw.logging, base_dir)?;
+    let health = HealthConfigSection {
+        addr: raw.health.addr,
+        file: resolve_opt_path(raw.health.file, base_dir, "health.file")?,
+    };
 
     Ok(ServeConfig {
         name,
@@ -159,6 +179,7 @@ pub fn parse_serve_config(text: &str, base_dir: &Path) -> anyhow::Result<ServeCo
         auth,
         transport,
         logging,
+        health,
     })
 }
 
@@ -257,6 +278,10 @@ log = "debug"
 file_log = "warn"
 log_dir = "./logs"
 log_retain = 14
+
+[health]
+addr = 20241
+file = "./run/health.json"
 "#
         );
 
@@ -290,6 +315,8 @@ log_retain = 14
         assert_eq!(parsed.logging.file_log.as_deref(), Some("warn"));
         assert_eq!(parsed.logging.log_dir, Some(dir.path().join("./logs")));
         assert_eq!(parsed.logging.log_retain, Some(14));
+        assert_eq!(parsed.health.addr.as_ref().map(OriginAddr::socket_address).as_deref(), Some("127.0.0.1:20241"));
+        assert_eq!(parsed.health.file, Some(dir.path().join("./run/health.json")));
     }
 
     #[test]
@@ -309,6 +336,8 @@ log_retain = 14
             "[logging]\nlog_retain = 0",
             "[logging]\nlog = \"   \"",
             "[logging]\nfile_log = \"\"",
+            "[health]\nfile = \"\"",
+            "[health]\nunknown_health_key = 1",
         ] {
             assert!(parse_serve_config(bad, dir.path()).is_err(), "expected rejection for:\n{bad}");
         }

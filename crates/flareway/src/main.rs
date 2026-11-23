@@ -6,6 +6,7 @@ mod config;
 mod expose;
 mod forward_cmd;
 mod generate;
+mod health;
 mod keygen_cmd;
 mod logging;
 mod login_cmd;

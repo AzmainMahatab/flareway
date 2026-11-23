@@ -56,6 +56,11 @@ impl StateStore {
         Ok(Self { path, _lock: lock, private_files: crate::platform::PrivateFiles::resolve()? })
     }
 
+    #[must_use]
+    pub fn health_path(&self) -> PathBuf {
+        health_path_for(&self.path)
+    }
+
     pub fn load(&self) -> anyhow::Result<Option<ServeState>> {
         read_state(&self.path)
     }
@@ -74,11 +79,20 @@ impl StateStore {
 
     pub fn remove(&self) -> anyhow::Result<()> {
         // Why: the lock file must survive deletion so another process cannot lock a different inode for this name.
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err).context("removing saved tunnel state"),
-        }
+        remove_if_exists(&self.path, "removing saved tunnel state")?;
+        remove_if_exists(&self.health_path(), "removing tunnel runtime health snapshot")
+    }
+}
+
+fn health_path_for(state_path: &Path) -> PathBuf {
+    state_path.with_extension("health.json")
+}
+
+fn remove_if_exists(path: &Path, context_msg: &str) -> anyhow::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| context_msg.to_owned()),
     }
 }
 
@@ -98,6 +112,7 @@ pub struct SavedTunnel {
     pub account: String,
     pub name: String,
     pub running: bool,
+    pub health: Option<crate::health::HealthSnapshot>,
     /// The parsed state, or why it could not be read; one unreadable file never hides the others.
     pub state: anyhow::Result<ServeState>,
 }
@@ -113,11 +128,28 @@ pub fn list_saved(root: &Path) -> anyhow::Result<Vec<SavedTunnel>> {
         for entry in std::fs::read_dir(account.path()).context("listing saved tunnels")? {
             let path = entry.context("listing saved tunnels")?.path();
             let Some(name) = saved_name(&path) else { continue };
+            let running = lock_held(&path.with_extension("lock"))?;
+            let health = if running {
+                match crate::health::read_health_snapshot(&health_path_for(&path)) {
+                    Ok(snapshot) => snapshot,
+                    Err(err) => {
+                        tracing::debug!(
+                            %err,
+                            path = %health_path_for(&path).display(),
+                            "ignoring unreadable runtime health snapshot"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let state = read_state(&path).and_then(|state| state.context("saved tunnel state disappeared"));
             found.push(SavedTunnel {
                 account: account.file_name().to_string_lossy().into_owned(),
                 name: name.to_string(),
-                running: lock_held(&path.with_extension("lock"))?,
+                running,
+                health,
                 state,
             });
         }
@@ -315,5 +347,36 @@ mod tests {
         store.save(&state).expect("save e2e");
         let reloaded = store.load().expect("reload").expect("state");
         assert_eq!(reloaded.e2e_key.as_ref().map(NoisePrivateKey::public_key), Some(e2e.public_key()));
+    }
+
+    #[test]
+    fn attaches_runtime_health_only_while_locked_and_ignores_health_json_as_a_tunnel() {
+        let directory = tempfile::tempdir().expect("directory");
+        let name: WorkerName = "box".parse().expect("name");
+        let store = StateStore::open(directory.path(), Uuid::from_u128(1), &name).expect("store");
+        store.save(&state("box.trycloudflare.com")).expect("save");
+
+        let meta = crate::health::HealthMeta::serve(
+            &name,
+            crate::transport::EdgeTransport {
+                protocol: flareway_edge::tunnel::ProtocolMode::Auto,
+                ip_version: flareway_edge::discovery::IpVersion::Auto,
+            },
+        );
+        let tracker = crate::health::HealthTracker::new(meta, 100);
+        let bytes = serde_json::to_vec_pretty(tracker.snapshot()).expect("json");
+        std::fs::write(store.health_path(), bytes).expect("write health");
+
+        let running = list_saved(directory.path()).expect("list running");
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].name, "box");
+        assert!(running[0].running);
+        assert_eq!(running[0].health.as_ref().map(|h| h.phase), Some(crate::health::HealthPhase::Starting));
+
+        drop(store);
+        let stale = list_saved(directory.path()).expect("list unlocked");
+        assert_eq!(stale.len(), 1);
+        assert!(!stale[0].running);
+        assert!(stale[0].health.is_none());
     }
 }

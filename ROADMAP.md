@@ -32,7 +32,7 @@ Each item is one line saying what done means; decisions, notes and verification 
 - [x] R31 End-to-end encryption for generic TCP forwarding — optional Noise encryption inside the WebSocket stream between `flareway forward` and `flareway serve`, hiding plaintext TCP payloads from Cloudflare TLS termination [details](docs/roadmap/R31.md#r31-end-to-end-encryption-for-generic-tcp-forwarding)
 - [x] R18 Multiple HTTP routes — path-prefix routes to several local HTTP origins on one tunnel [details](docs/roadmap/R18.md#r18-multiple-http-routes)
 - [x] R19 Configuration file — an optional profile file reproduces `serve` options for services and long command lines [details](docs/roadmap/R19.md#r19-configuration-file)
-- [ ] R22 Health reporting — a local status endpoint or status file exposes connection count, protocol and readiness for monitoring [details](docs/roadmap/R22.md#r22-health-reporting)
+- [x] R22 Health reporting — a local status endpoint or status file exposes connection count, protocol and readiness for monitoring [details](docs/roadmap/R22.md#r22-health-reporting)
 - [ ] R15 Background service — `flareway service install|uninstall` for a systemd user unit, a launchd agent and Windows, with restart on failure [details](docs/roadmap/R15.md#r15-background-service)
 
 ## Reliability

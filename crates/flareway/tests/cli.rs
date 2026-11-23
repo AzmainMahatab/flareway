@@ -674,3 +674,171 @@ async fn serve_config_rejects_inline_secrets_and_resolves_relative_log_dir_from_
     let log_text = log_files.iter().map(|p| std::fs::read_to_string(p).expect("log")).collect::<Vec<_>>().join("\n");
     assert!(log_text.contains("missing-token"), "{log_text}");
 }
+
+#[tokio::test]
+async fn status_reports_runtime_health_in_tsv_and_json_while_locked() {
+    let directory = tempfile::tempdir().expect("state dir");
+    let account = "0123456789abcdef0123456789abcdef";
+    let tunnel_dir = directory.path().join("tunnels").join(account);
+    std::fs::create_dir_all(&tunnel_dir).expect("tunnel dir");
+
+    std::fs::write(
+        tunnel_dir.join("box.json"),
+        serde_json::json!({
+            "quick": {
+                "hostname": "box.trycloudflare.com",
+                "auth_mode": "public",
+                "credentials": {
+                    "account_tag": "test-account",
+                    "tunnel_id": "00000000-0000-0000-0000-000000000001",
+                    "secret": "AQ=="
+                }
+            },
+            "deployed_hostname": "box.trycloudflare.com"
+        })
+        .to_string(),
+    )
+    .expect("write state");
+
+    std::fs::write(
+        tunnel_dir.join("box.health.json"),
+        serde_json::json!({
+            "version": 1,
+            "pid": 4242,
+            "mode": "serve",
+            "name": "box",
+            "public_url": "https://box.example.workers.dev",
+            "ready": true,
+            "phase": "ready",
+            "configured_protocol": "auto",
+            "protocol": "quic",
+            "configured_ip_version": "auto",
+            "expected_connections": 4,
+            "connected_connections": 4,
+            "connections": [],
+            "started_at_unix": 100,
+            "updated_at_unix": 105
+        })
+        .to_string(),
+    )
+    .expect("write health");
+
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(tunnel_dir.join("box.lock"))
+        .expect("lock");
+    lock.try_lock().expect("try lock");
+
+    let run_status = |extra_arg: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_flareway"));
+        cmd.kill_on_drop(true)
+            .env("FLAREWAY_STATE_DIR", directory.path())
+            .arg("--log-dir")
+            .arg(directory.path().join("logs"))
+            .arg("status");
+        if let Some(arg) = extra_arg {
+            cmd.arg(arg);
+        }
+        cmd
+    };
+
+    let tsv = tokio::time::timeout(PROCESS_DEADLINE, run_status(None).output()).await.expect("tsv").expect("output");
+    assert!(tsv.status.success(), "{}", String::from_utf8_lossy(&tsv.stderr));
+    let tsv_text = String::from_utf8(tsv.stdout).expect("utf8");
+    assert!(tsv_text.contains("ACCOUNT\tNAME\tCONNECTOR\tHEALTH\tAUTH\tQUICK HOSTNAME\tRELAY TARGET"), "{tsv_text}");
+    assert!(tsv_text.contains("running\tready (4/4 quic)\tpublic\tbox.trycloudflare.com\tdeployed"), "{tsv_text}");
+
+    let json_out =
+        tokio::time::timeout(PROCESS_DEADLINE, run_status(Some("--json")).output()).await.expect("json").expect("out");
+    assert!(json_out.status.success());
+    let parsed: Vec<serde_json::Value> = serde_json::from_slice(&json_out.stdout).expect("json array");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0]["running"], true);
+    assert_eq!(parsed[0]["health"]["phase"], "ready");
+    assert_eq!(parsed[0]["health"]["connected_connections"], 4);
+    assert_eq!(parsed[0]["health"]["protocol"], "quic");
+
+    drop(lock);
+    let stopped_out = tokio::time::timeout(PROCESS_DEADLINE, run_status(Some("--json")).output())
+        .await
+        .expect("stopped")
+        .expect("out");
+    assert!(stopped_out.status.success());
+    let stopped: Vec<serde_json::Value> = serde_json::from_slice(&stopped_out.stdout).expect("json array");
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0]["running"], false);
+    assert!(stopped[0].get("health").is_none());
+}
+
+#[tokio::test]
+async fn serve_config_resolves_relative_health_file_and_fails_fast_when_health_addr_is_occupied() {
+    let cfg_dir = tempfile::tempdir().expect("cfg dir");
+    let cwd_dir = tempfile::tempdir().expect("cwd dir");
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let tok = cfg_dir.path().join("cf-token");
+    std::fs::write(&tok, "test-cf-token\n").expect("token");
+
+    let cfg = cfg_dir.path().join("serve.toml");
+    std::fs::write(
+        &cfg,
+        "name = \"mybox\"\naccount_id = \"0123456789abcdef0123456789abcdef\"\napi_token_file = \"./cf-token\"\n[[http]]\norigin = 8080\n[health]\nfile = \"./run/health.json\"\n",
+    )
+    .expect("write cfg");
+
+    let occupied = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = occupied.local_addr().expect("addr").port();
+
+    let mut conflict_cmd = Command::new(env!("CARGO_BIN_EXE_flareway"));
+    conflict_cmd
+        .kill_on_drop(true)
+        .current_dir(cwd_dir.path())
+        .env("FLAREWAY_STATE_DIR", state_dir.path())
+        .arg("--log-dir")
+        .arg(state_dir.path().join("logs"))
+        .args(["serve", "-c"])
+        .arg(&cfg)
+        .args(["--health-addr", &port.to_string()]);
+    let conflict_out =
+        tokio::time::timeout(PROCESS_DEADLINE, conflict_cmd.output()).await.expect("conflict").expect("out");
+    assert!(!conflict_out.status.success());
+    let conflict_err = String::from_utf8_lossy(&conflict_out.stderr);
+    assert!(conflict_err.contains("binding health listener"), "{conflict_err}");
+    assert!(!cwd_dir.path().join("run").exists(), "relative health.file must not resolve against CWD");
+
+    let health_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(cfg_dir.path().join("run/health.json")).expect("health file"))
+            .expect("json");
+    assert_eq!(health_json["phase"], "starting");
+    assert_eq!(health_json["ready"], false);
+
+    // Point api_token_file to a missing file so serve starts the HealthReporter, fails setup, and flushes phase=stopped.
+    std::fs::remove_file(&tok).expect("remove token");
+    let free_listener = TcpListener::bind("127.0.0.1:0").await.expect("free port");
+    let free_port = free_listener.local_addr().expect("addr").port();
+    drop(free_listener);
+    drop(occupied);
+
+    let mut stop_cmd = Command::new(env!("CARGO_BIN_EXE_flareway"));
+    stop_cmd
+        .kill_on_drop(true)
+        .current_dir(cwd_dir.path())
+        .env("FLAREWAY_STATE_DIR", state_dir.path())
+        .arg("--log-dir")
+        .arg(state_dir.path().join("logs"))
+        .args(["serve", "-c"])
+        .arg(&cfg)
+        .args(["--health-addr", &free_port.to_string()]);
+    let stop_out = tokio::time::timeout(PROCESS_DEADLINE, stop_cmd.output()).await.expect("stop").expect("out");
+    assert!(!stop_out.status.success());
+    let final_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(cfg_dir.path().join("run/health.json")).expect("final health"))
+            .expect("json");
+    assert_eq!(final_json["phase"], "stopped");
+    assert_eq!(final_json["ready"], false);
+    let internal_health =
+        state_dir.path().join("tunnels").join("0123456789abcdef0123456789abcdef").join("mybox.health.json");
+    assert!(!internal_health.exists(), "internal state health snapshot must be cleaned up on exit");
+}

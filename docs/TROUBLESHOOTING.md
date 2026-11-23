@@ -30,6 +30,7 @@ Brief Cloudflare API outages (no answer, HTTP 429 or 5xx) are retried automatica
   Fresh quick hostnames took 15–30 s in live tests, and some starts converged after about a minute. Restart;
   `serve` reuses its saved tunnel, so later starts usually announce sooner.
 - `last:` a DNS or connection error: the machine cannot reach the hostname itself. Check outbound HTTPS and DNS.
+- Run `flareway status` (or configure `--health-addr` / `--health-file`) to inspect live phase, connected HA count, active protocol (`quic` vs `http2`), and per-connection retry errors.
 
 **`tunnel connection unavailable`** repeating with a growing `retry_in`: the edge cannot be reached. Outbound
 TCP and UDP port 7844 must be open. A startup DNS failure is retried the same way, so `serve` can be started

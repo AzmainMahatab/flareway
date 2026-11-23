@@ -23,6 +23,7 @@ use crate::account::{AccountArgs, ServeAccountArgs};
 use crate::auth_options::{AuthArgs, AuthConfig};
 use crate::config::{self, ServeConfig};
 use crate::expose::ExposeArgs;
+use crate::health::{HealthArgs, HealthHandle, HealthMeta, HealthReporter};
 use crate::logging::LoggingArgs;
 use crate::ready::{Lookup, READY_DEADLINE, wait_until_ready};
 use crate::session::SessionError;
@@ -46,6 +47,8 @@ pub struct ServeArgs {
     auth: AuthArgs,
     #[command(flatten)]
     transport: TransportArgs,
+    #[command(flatten)]
+    health: HealthArgs,
 }
 
 pub struct ResolvedServe {
@@ -54,6 +57,7 @@ pub struct ResolvedServe {
     account: AccountArgs,
     auth: AuthArgs,
     transport: EdgeTransport,
+    health: HealthArgs,
 }
 
 pub fn resolve(args: ServeArgs, cli_logging: &LoggingArgs) -> anyhow::Result<(ResolvedServe, LoggingArgs)> {
@@ -99,9 +103,14 @@ fn resolve_with_config(
         protocol: args.transport.protocol.or(cfg.transport.protocol),
         edge_ip_version: args.transport.edge_ip_version.or(cfg.transport.edge_ip_version),
     });
+    let health = HealthArgs {
+        health_addr: args.health.health_addr.or(cfg.health.addr),
+        health_file: args.health.health_file.or(cfg.health.file),
+    };
+    health.validate()?;
     let logging = cli_logging.with_fallback(&cfg.logging);
 
-    Ok((ResolvedServe { name, expose, account, auth, transport }, logging))
+    Ok((ResolvedServe { name, expose, account, auth, transport, health }, logging))
 }
 
 pub async fn run(args: ResolvedServe) -> anyhow::Result<()> {
@@ -110,35 +119,47 @@ pub async fn run(args: ResolvedServe) -> anyhow::Result<()> {
 
 async fn run_command(args: ResolvedServe, shutdown: CancellationToken) -> anyhow::Result<()> {
     args.expose.validate()?;
+    args.health.validate()?;
     let explicit_e2e_key =
         args.expose.e2e_key_file.as_deref().map(crate::auth_options::read_noise_private_key).transpose()?.map(Arc::new);
     let auth = AuthConfig::load(args.auth, &args.expose)?;
     let store = StateStore::open(&platform::state_root()?, args.account.account_id, &args.name)?;
-    let http = http_client()?;
-    let api = CloudflareApi::new(http.clone(), args.account.load()?);
-    let relay = Relay::new(api);
-    let Some(subdomain) = session::unless_cancelled(&shutdown, async {
-        retry::transient("checking the Cloudflare account", ApiError::is_transient, || relay.account_subdomain())
-            .await
-            .context("checking the Cloudflare account")
-    })
-    .await?
-    else {
-        return Ok(());
-    };
-    let public_url = relay_url(&args.name, &subdomain).parse::<Uri>().context("relay URL")?;
-    let runtime = Runtime {
-        store,
-        http,
-        relay,
-        name: args.name,
-        expose: args.expose,
-        public_url,
-        auth,
-        explicit_e2e_key,
-        transport: args.transport,
-    };
-    supervise(&runtime, shutdown).await
+    let reporter =
+        HealthReporter::start(HealthMeta::serve(&args.name, args.transport), &args.health, Some(store.health_path()))
+            .await?;
+    let health = reporter.handle().clone();
+    let outcome: anyhow::Result<()> = async {
+        let http = http_client()?;
+        let api = CloudflareApi::new(http.clone(), args.account.load()?);
+        let relay = Relay::new(api);
+        let Some(subdomain) = session::unless_cancelled(&shutdown, async {
+            retry::transient("checking the Cloudflare account", ApiError::is_transient, || relay.account_subdomain())
+                .await
+                .context("checking the Cloudflare account")
+        })
+        .await?
+        else {
+            return Ok(());
+        };
+        let public_url = relay_url(&args.name, &subdomain).parse::<Uri>().context("relay URL")?;
+        health.set_public_url(public_url.to_string());
+        let runtime = Runtime {
+            store,
+            http,
+            relay,
+            name: args.name,
+            expose: args.expose,
+            public_url,
+            auth,
+            explicit_e2e_key,
+            transport: args.transport,
+            health: health.clone(),
+        };
+        supervise(&runtime, shutdown).await
+    }
+    .await;
+    reporter.finish().await;
+    outcome
 }
 
 /// The application's setup and session boundary; the recovery policy has no network or filesystem dependencies.
@@ -204,6 +225,7 @@ struct Runtime {
     auth: AuthConfig,
     explicit_e2e_key: Option<Arc<NoisePrivateKey>>,
     transport: crate::transport::EdgeTransport,
+    health: HealthHandle,
 }
 
 impl ServeRuntime for Runtime {
@@ -246,12 +268,14 @@ impl ServeRuntime for Runtime {
         let watcher_stop = shutdown.child_token();
 
         let session_fut = async {
-            let outcome = session::run(credentials, ingress, self.transport, shutdown.clone(), || async {
-                self.publish(&shared_state, e2e_pubkey.as_ref()).await?;
-                published.notify_one();
-                Ok(())
-            })
-            .await;
+            self.health.reset_for_reconnect();
+            let outcome =
+                session::run(credentials, ingress, self.transport, &self.health, shutdown.clone(), || async {
+                    self.publish(&shared_state, e2e_pubkey.as_ref()).await?;
+                    published.notify_one();
+                    Ok(())
+                })
+                .await;
             watcher_stop.cancel();
             outcome
         };
@@ -873,6 +897,10 @@ log = "debug"
 file_log = "warn"
 log_dir = "./logs"
 log_retain = 9
+
+[health]
+addr = 20241
+file = "./serve-health.json"
 "#;
 
     #[test]
@@ -911,6 +939,11 @@ log_retain = 9
         assert_eq!(log.file_log.as_deref(), Some("warn"));
         assert_eq!(log.log_dir, Some(dir.path().join("./logs")));
         assert_eq!(log.log_retain, Some(9));
+        assert_eq!(
+            resolved.health.health_addr.as_ref().map(crate::origin::OriginAddr::socket_address).as_deref(),
+            Some("127.0.0.1:20241")
+        );
+        assert_eq!(resolved.health.health_file, Some(dir.path().join("./serve-health.json")));
     }
 
     #[test]
@@ -930,6 +963,7 @@ log_retain = 9
 
         let dir = tempfile::tempdir().expect("dir");
         let key_path = dir.path().join("override-e2e.pem");
+        let override_health_file = dir.path().join("override-health.json");
         let cli_override = FullCli::try_parse_from([
             "serve",
             "--log",
@@ -952,6 +986,10 @@ log_retain = 9
             "http2",
             "--edge-ip-version",
             "4",
+            "--health-addr",
+            "127.0.0.1:29999",
+            "--health-file",
+            override_health_file.to_str().expect("utf8"),
         ])
         .expect("parse");
         let (overridden, over_log) = resolve_with_config(
@@ -974,6 +1012,11 @@ log_retain = 9
         assert_eq!(over_log.log.as_deref(), Some("trace"));
         assert_eq!(over_log.file_log.as_deref(), Some("warn"));
         assert_eq!(over_log.log_retain, Some(3));
+        assert_eq!(
+            overridden.health.health_addr.as_ref().map(crate::origin::OriginAddr::socket_address).as_deref(),
+            Some("127.0.0.1:29999")
+        );
+        assert_eq!(overridden.health.health_file, Some(override_health_file));
     }
 
     #[test]

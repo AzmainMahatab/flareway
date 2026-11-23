@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use crate::health::HealthHandle;
 use crate::transport::EdgeTransport;
 
 #[derive(Debug, thiserror::Error)]
@@ -58,6 +59,7 @@ pub async fn run<F, Fut>(
     credentials: TunnelCredentials,
     ingress: Ingress,
     transport: EdgeTransport,
+    health: &HealthHandle,
     shutdown: CancellationToken,
     publish: F,
 ) -> Result<(), SessionError>
@@ -70,13 +72,15 @@ where
     let mut config = TunnelConfig::new(credentials, ingress);
     config.protocol = transport.protocol;
     config.ip_version = transport.ip_version;
+    health.mark_connecting();
     let tunnel = tunnel::run(config, events_tx, stop.clone());
-    drive(tunnel, events, stop, publish).await
+    drive(tunnel, events, health, stop, publish).await
 }
 
 async fn drive<F, Fut>(
     tunnel: impl Future<Output = Result<(), EdgeError>>,
     mut events: mpsc::UnboundedReceiver<TunnelEvent>,
+    health: &HealthHandle,
     shutdown: CancellationToken,
     publish: F,
 ) -> Result<(), SessionError>
@@ -96,6 +100,7 @@ where
             biased;
             () = shutdown.cancelled(), if !stopping => {
                 stopping = true;
+                health.mark_stopping();
                 publish = None;
                 publishing = None;
             }
@@ -106,24 +111,32 @@ where
                 return result.map_err(|source| SessionError::Tunnel { source, connected });
             }
             event = events.recv(), if events_open => match event {
-                Some(TunnelEvent::Connected { .. }) => {
-                    connected = true;
-                    if let Some(start) = publish.take() {
-                        publishing = Some(Box::pin(start()));
+                Some(ref tunnel_event) => {
+                    health.on_tunnel_event(tunnel_event);
+                    match tunnel_event {
+                        TunnelEvent::Connected { .. } => {
+                            connected = true;
+                            if let Some(start) = publish.take() {
+                                publishing = Some(Box::pin(start()));
+                            }
+                        }
+                        TunnelEvent::Disconnected { .. } | TunnelEvent::Unregistered { .. } => {}
+                        TunnelEvent::Stopping => {
+                            publish = None;
+                            publishing = None;
+                        }
                     }
-                }
-                Some(TunnelEvent::Disconnected { .. } | TunnelEvent::Unregistered { .. }) => {}
-                Some(TunnelEvent::Stopping) => {
-                    publish = None;
-                    publishing = None;
                 }
                 None => events_open = false,
             },
             Some(outcome) = OptionFuture::from(publishing.as_mut()) => {
                 publishing = None;
-                if let Err(err) = outcome {
-                    publish_error = Some(err);
-                    shutdown.cancel();
+                match outcome {
+                    Ok(()) => health.mark_published(),
+                    Err(err) => {
+                        publish_error = Some(err);
+                        shutdown.cancel();
+                    }
                 }
             }
         }
@@ -133,7 +146,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::health::{HealthMeta, HealthPhase};
     use std::cell::Cell;
+
+    fn test_health() -> HealthHandle {
+        HealthHandle::detached(HealthMeta::quick(EdgeTransport {
+            protocol: flareway_edge::tunnel::ProtocolMode::Auto,
+            ip_version: flareway_edge::discovery::IpVersion::Auto,
+        }))
+    }
 
     fn connected() -> TunnelEvent {
         TunnelEvent::Connected {
@@ -146,6 +167,7 @@ mod tests {
 
     #[tokio::test]
     async fn publishes_once_and_cancels_pending_publish_when_the_tunnel_ends() {
+        let health = test_health();
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(connected()).expect("event");
         tx.send(connected()).expect("event");
@@ -155,7 +177,7 @@ mod tests {
             done_rx.await.expect("publish started");
             Ok(())
         };
-        drive(tunnel, rx, CancellationToken::new(), || async {
+        drive(tunnel, rx, &health, CancellationToken::new(), || async {
             started.set(started.get() + 1);
             done_tx.send(()).expect("finish tunnel");
             std::future::pending::<anyhow::Result<()>>().await
@@ -167,6 +189,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_publish_failure_cancels_and_waits_for_the_tunnel() {
+        let health = test_health();
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(connected()).expect("event");
         let shutdown = CancellationToken::new();
@@ -176,22 +199,27 @@ mod tests {
             stopped.set(true);
             Ok(())
         };
-        let outcome = drive(tunnel, rx, shutdown.clone(), || async { anyhow::bail!("deploy refused") }).await;
+        let outcome = drive(tunnel, rx, &health, shutdown.clone(), || async { anyhow::bail!("deploy refused") }).await;
         assert!(matches!(outcome, Err(SessionError::Publish(_))));
         assert!(stopped.get());
+        assert_eq!(health.snapshot().phase, HealthPhase::Stopping);
+        assert!(!health.snapshot().ready);
     }
 
     #[tokio::test]
     async fn cancellation_before_registration_never_publishes() {
+        let health = test_health();
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(connected()).expect("event");
         let shutdown = CancellationToken::new();
         shutdown.cancel();
-        drive(async { Ok(()) }, rx, shutdown, || async { panic!("must not publish") }).await.expect("stopped");
+        drive(async { Ok(()) }, rx, &health, shutdown, || async { panic!("must not publish") }).await.expect("stopped");
+        assert_eq!(health.snapshot().phase, HealthPhase::Stopping);
     }
 
     #[tokio::test(start_paused = true)]
     async fn fatal_shutdown_cancels_publishing_before_connection_drain_finishes() {
+        let health = test_health();
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(connected()).expect("event");
         let shutdown = CancellationToken::new();
@@ -200,7 +228,7 @@ mod tests {
             publisher_gone.cancelled().await;
             Err(EdgeError::Registration { cause: "Tunnel not found".into(), retry_after: None, should_retry: false })
         };
-        let outcome = drive(tunnel, rx, shutdown, || async {
+        let outcome = drive(tunnel, rx, &health, shutdown, || async {
             let _publish_guard = publisher_gone.clone().drop_guard();
             tx.send(TunnelEvent::Stopping).expect("event");
             std::future::pending::<anyhow::Result<()>>().await
@@ -210,5 +238,40 @@ mod tests {
             .await
             .expect("publisher cancelled before drain completes");
         assert!(matches!(outcome, Err(SessionError::Tunnel { connected: true, .. })));
+    }
+
+    #[tokio::test]
+    async fn transitions_health_snapshot_from_connecting_to_publishing_and_ready() {
+        let health = test_health();
+        health.mark_connecting();
+        assert_eq!(health.snapshot().phase, HealthPhase::Connecting);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(connected()).expect("event");
+        let (pub_done_tx, pub_done_rx) = tokio::sync::oneshot::channel();
+        let (end_tx, end_rx) = tokio::sync::oneshot::channel();
+        let check_health = health.clone();
+        let tunnel = async {
+            let _ = end_rx.await;
+            Ok(())
+        };
+        let driver = tokio::spawn(async move {
+            drive(tunnel, rx, &health, CancellationToken::new(), move || {
+                let check_health = check_health;
+                async move {
+                    assert_eq!(check_health.snapshot().phase, HealthPhase::Publishing);
+                    let _ = pub_done_tx.send(());
+                    Ok(())
+                }
+            })
+            .await
+            .expect("done");
+            health.snapshot()
+        });
+        pub_done_rx.await.expect("published");
+        tokio::task::yield_now().await;
+        let _ = end_tx.send(());
+        let final_snap = driver.await.expect("driver");
+        assert_eq!(final_snap.phase, HealthPhase::Ready);
+        assert!(final_snap.ready);
     }
 }

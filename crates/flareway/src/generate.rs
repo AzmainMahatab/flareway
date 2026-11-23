@@ -46,6 +46,9 @@ mod tests {
         let bash = printed(PrintCommand::Completions { shell: Shell::Bash });
         assert!(
             bash.contains("--edge-ip-version")
+                && bash.contains("--health-addr")
+                && bash.contains("--health-file")
+                && bash.contains("--json")
                 && bash.contains("cleanup")
                 && bash.contains("forward")
                 && bash.contains("--http-strip")

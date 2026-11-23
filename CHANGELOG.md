@@ -14,7 +14,8 @@ First release candidate (0.1.0).
   `--http-strip PREFIX=ADDR` (stripping `PREFIX`, setting `X-Forwarded-Prefix` and rejecting dot-segments with `400`),
   with longest-prefix matching, reserved `/.flareway`/`/.cloudflared` isolation, and `404` when no `/` route is configured.
 - TOML configuration file support on `flareway serve --config PATH` (`-c PATH`) reproducing all `serve` routes, auth,
-  transport and logging options with config-parent path resolution, strict rejection of inline secrets, and CLI/env precedence.
+  transport, logging and health options with config-parent path resolution, strict rejection of inline secrets, and CLI/env precedence.
+- Local health reporting (`--health-addr ADDR` serving `/ready`, `/health`, `/` and `--health-file PATH` atomic JSON snapshots, plus `[health]` in `serve --config`) and live runtime health snapshots integrated into `flareway status [--json]`.
 - `flareway serve`: a fixed `https://NAME.<account>.workers.dev` URL through a relay Worker, with saved-credential
   reuse, automatic replacement of expired tunnels and an offline page.
 - `flareway quick`: an account-free temporary `trycloudflare.com` URL.

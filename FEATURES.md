@@ -28,10 +28,11 @@
   Original config text is preserved, concurrent edits are locked, and new files have private permissions.
 - **Cleanup:** `flareway cleanup --name NAME` deletes only an exactly named, flareway-tagged Worker and then
   removes its saved credentials. Active local connectors and references from other Workers prevent deletion.
-- **Status:** `flareway status [--account-id ID]` lists saved tunnels, whether a connector holds each one's lock,
+- **Status:** `flareway status [--account-id ID] [--json]` lists saved tunnels, whether a connector holds each one's lock, live runtime health (`phase`, connected/expected HA count, and active protocol) while running,
   the auth mode, quick hostname and whether the relay points at it, from local state alone.
+- **Health reporting:** `serve` and `quick` accept `--health-addr ADDR` (serving `GET`/`HEAD` `/ready`, `/health`, `/`) and `--health-file PATH` (atomic JSON snapshots flushing `phase: "stopped"` on shutdown, also configurable under `[health]` in `serve --config`) exposing phase, readiness, connection counts, per-connection state, and active protocol (`quic`, `http2`, `mixed`) without credentials.
 - **Token files:** `serve` and `cleanup` accept `--api-token-file` as an alternative to argv/environment tokens.
-- **Configuration file:** `flareway serve --config PATH` (`-c PATH`) loads a TOML service profile (Worker name, account/token file, multi-HTTP/SSH/TCP routes, E2E, auth policies, transport and logging), rejecting unknown keys and inline secrets, resolving relative paths from the config directory, and letting CLI flags or environment variables override config fields cleanly.
+- **Configuration file:** `flareway serve --config PATH` (`-c PATH`) loads a TOML service profile (Worker name, account/token file, multi-HTTP/SSH/TCP routes, E2E, auth policies, transport, logging and health reporting), rejecting unknown keys and inline secrets, resolving relative paths from the config directory, and letting CLI flags or environment variables override config fields cleanly.
 - **HTTP reverse proxy:**
   - multiple path-prefix origins via `--http [PREFIX=]ADDR` (preserving request paths) and `--http-strip PREFIX=ADDR`
     (stripping prefixes, setting `X-Forwarded-Prefix`, and rejecting dot-segments with `400`);
@@ -75,4 +76,4 @@
 
 See [ROADMAP.md](ROADMAP.md) for the full list. Highlights:
 - Execute the workflows, verify platform release builds and publish a first release.
-- Health reporting and running as a background service.
+- Running as a background service (`flareway service install|uninstall`).
