@@ -49,6 +49,7 @@ mod tests {
                 && bash.contains("cleanup")
                 && bash.contains("forward")
                 && bash.contains("--http-strip")
+                && bash.contains("--config")
                 && bash.contains("--tcp")
                 && bash.contains("keygen")
                 && bash.contains("token")

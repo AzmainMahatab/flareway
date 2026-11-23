@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,34 +19,96 @@ use tracing::{info, warn};
 // Why: 1 s polling propagates local revocations promptly across all OSes without platform watcher quirks.
 const POLICY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-use crate::account::AccountArgs;
+use crate::account::{AccountArgs, ServeAccountArgs};
 use crate::auth_options::{AuthArgs, AuthConfig};
+use crate::config::{self, ServeConfig};
 use crate::expose::ExposeArgs;
+use crate::logging::LoggingArgs;
 use crate::ready::{Lookup, READY_DEADLINE, wait_until_ready};
 use crate::session::SessionError;
 use crate::state::{ServeState, StateStore};
+use crate::transport::{EdgeTransport, TransportArgs};
 use crate::{http_client, platform, retry, session};
 
 #[derive(Args)]
 pub struct ServeArgs {
+    /// Path to a TOML configuration file supplying `serve` options (CLI flags and env vars take precedence).
+    #[arg(short = 'c', long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
     /// Relay Worker name; the fixed URL becomes `https://NAME.<account-subdomain>.workers.dev`.
     #[arg(long)]
-    name: WorkerName,
+    name: Option<WorkerName>,
     #[command(flatten)]
     expose: ExposeArgs,
     #[command(flatten)]
-    account: AccountArgs,
+    account: ServeAccountArgs,
     #[command(flatten)]
     auth: AuthArgs,
     #[command(flatten)]
-    transport: crate::transport::TransportArgs,
+    transport: TransportArgs,
 }
 
-pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
+pub struct ResolvedServe {
+    name: WorkerName,
+    expose: ExposeArgs,
+    account: AccountArgs,
+    auth: AuthArgs,
+    transport: EdgeTransport,
+}
+
+pub fn resolve(args: ServeArgs, cli_logging: &LoggingArgs) -> anyhow::Result<(ResolvedServe, LoggingArgs)> {
+    let config = args.config.as_deref().map(config::load_serve_config).transpose()?;
+    resolve_with_config(args, config, cli_logging)
+}
+
+fn resolve_with_config(
+    args: ServeArgs,
+    config: Option<ServeConfig>,
+    cli_logging: &LoggingArgs,
+) -> anyhow::Result<(ResolvedServe, LoggingArgs)> {
+    let cfg = config.unwrap_or_default();
+    let name = args.name.or(cfg.name).context("provide --name on the command line or name in config")?;
+    let account = args.account.resolve(cfg.account_id, cfg.api_token_file)?;
+
+    let (http, http_strip) =
+        if args.expose.has_http() { (args.expose.http, args.expose.http_strip) } else { (cfg.http, cfg.http_strip) };
+    let ssh = args.expose.ssh.or(cfg.ssh);
+    let tcp = if args.expose.tcp.is_empty() { cfg.tcp } else { args.expose.tcp };
+    let (e2e, e2e_key_file) = if args.expose.e2e {
+        (true, None)
+    } else if args.expose.e2e_key_file.is_some() {
+        (false, args.expose.e2e_key_file)
+    } else {
+        (cfg.e2e, cfg.e2e_key_file)
+    };
+    let expose = ExposeArgs { http, http_strip, ssh, tcp, e2e, e2e_key_file };
+    expose.validate()?;
+
+    let auth = AuthArgs {
+        allow_email: if args.auth.allow_email.is_empty() { cfg.auth.allow_email } else { args.auth.allow_email },
+        allow_tcp_email: if args.auth.allow_tcp_email.is_empty() {
+            cfg.auth.allow_tcp_email
+        } else {
+            args.auth.allow_tcp_email
+        },
+        tcp_secret_file: args.auth.tcp_secret_file.or(cfg.auth.tcp_secret_file),
+        ssh_secret_file: args.auth.ssh_secret_file.or(cfg.auth.ssh_secret_file),
+        access_policy: args.auth.access_policy.or(cfg.auth.access_policy),
+    };
+    let transport = EdgeTransport::from(&TransportArgs {
+        protocol: args.transport.protocol.or(cfg.transport.protocol),
+        edge_ip_version: args.transport.edge_ip_version.or(cfg.transport.edge_ip_version),
+    });
+    let logging = cli_logging.with_fallback(&cfg.logging);
+
+    Ok((ResolvedServe { name, expose, account, auth, transport }, logging))
+}
+
+pub async fn run(args: ResolvedServe) -> anyhow::Result<()> {
     session::until_interrupt(|shutdown| run_command(args, shutdown)).await
 }
 
-async fn run_command(args: ServeArgs, shutdown: CancellationToken) -> anyhow::Result<()> {
+async fn run_command(args: ResolvedServe, shutdown: CancellationToken) -> anyhow::Result<()> {
     args.expose.validate()?;
     let explicit_e2e_key =
         args.expose.e2e_key_file.as_deref().map(crate::auth_options::read_noise_private_key).transpose()?.map(Arc::new);
@@ -74,7 +136,7 @@ async fn run_command(args: ServeArgs, shutdown: CancellationToken) -> anyhow::Re
         public_url,
         auth,
         explicit_e2e_key,
-        transport: (&args.transport).into(),
+        transport: args.transport,
     };
     supervise(&runtime, shutdown).await
 }
@@ -779,5 +841,181 @@ mod tests {
         assert!(!changed3);
         assert_eq!(chosen.expect("key").public_key(), explicit_pub);
         assert_eq!(state.e2e_key.as_ref().map(NoisePrivateKey::public_key), Some(first_pub));
+    }
+
+    const SAMPLE_SERVE_TOML: &str = r#"
+name = "cfgbox"
+account_id = "0123456789abcdef0123456789abcdef"
+api_token_file = "./cf-token"
+ssh = 22
+e2e = true
+
+[[http]]
+origin = 3000
+
+[[http]]
+prefix = "/api"
+origin = 8080
+
+[tcp]
+pg = 5432
+
+[auth]
+allow_email = ["*@example.com"]
+tcp_secret_file = "./tcp-secret"
+
+[transport]
+protocol = "quic"
+edge_ip_version = 6
+
+[logging]
+log = "debug"
+file_log = "warn"
+log_dir = "./logs"
+log_retain = 9
+"#;
+
+    #[test]
+    fn resolve_applies_config_defaults() {
+        use crate::config::parse_serve_config;
+        use clap::Parser;
+        use flareway_edge::discovery::IpVersion;
+        use flareway_edge::tunnel::ProtocolMode;
+
+        #[derive(Parser)]
+        struct FullCli {
+            #[command(flatten)]
+            logging: LoggingArgs,
+            #[command(flatten)]
+            serve: ServeArgs,
+        }
+
+        let dir = tempfile::tempdir().expect("dir");
+        let parsed_only = FullCli::try_parse_from(["serve"]).expect("parse");
+        let (resolved, log) = resolve_with_config(
+            parsed_only.serve,
+            Some(parse_serve_config(SAMPLE_SERVE_TOML, dir.path()).expect("cfg")),
+            &parsed_only.logging,
+        )
+        .expect("config-only resolves");
+        assert_eq!(resolved.name.as_str(), "cfgbox");
+        assert_eq!(resolved.expose.http.len(), 2);
+        assert_eq!(
+            resolved.expose.ssh.as_ref().map(crate::origin::OriginAddr::socket_address).as_deref(),
+            Some("127.0.0.1:22")
+        );
+        assert_eq!(resolved.expose.tcp.len(), 1);
+        assert!(resolved.expose.e2e);
+        assert_eq!(resolved.transport, EdgeTransport { protocol: ProtocolMode::Quic, ip_version: IpVersion::V6 });
+        assert_eq!(log.log.as_deref(), Some("debug"));
+        assert_eq!(log.file_log.as_deref(), Some("warn"));
+        assert_eq!(log.log_dir, Some(dir.path().join("./logs")));
+        assert_eq!(log.log_retain, Some(9));
+    }
+
+    #[test]
+    fn resolve_cli_overrides_replace_config_fields_and_collections() {
+        use crate::config::parse_serve_config;
+        use clap::Parser;
+        use flareway_edge::discovery::IpVersion;
+        use flareway_edge::tunnel::ProtocolMode;
+
+        #[derive(Parser)]
+        struct FullCli {
+            #[command(flatten)]
+            logging: LoggingArgs,
+            #[command(flatten)]
+            serve: ServeArgs,
+        }
+
+        let dir = tempfile::tempdir().expect("dir");
+        let key_path = dir.path().join("override-e2e.pem");
+        let cli_override = FullCli::try_parse_from([
+            "serve",
+            "--log",
+            "trace",
+            "--log-retain",
+            "3",
+            "--name",
+            "clibox",
+            "--api-token",
+            "cli-token-value",
+            "--http-strip",
+            "/v2=9000",
+            "--tcp",
+            "redis=6379",
+            "--e2e-key-file",
+            key_path.to_str().expect("utf8"),
+            "--allow-email",
+            "admin@example.com",
+            "--protocol",
+            "http2",
+            "--edge-ip-version",
+            "4",
+        ])
+        .expect("parse");
+        let (overridden, over_log) = resolve_with_config(
+            cli_override.serve,
+            Some(parse_serve_config(SAMPLE_SERVE_TOML, dir.path()).expect("cfg")),
+            &cli_override.logging,
+        )
+        .expect("override resolves");
+        assert_eq!(overridden.name.as_str(), "clibox");
+        assert_eq!(overridden.account.load().expect("creds").api_token, "cli-token-value");
+        assert_eq!(overridden.expose.http, Vec::<crate::expose::HttpRoute>::new());
+        assert_eq!(overridden.expose.http_strip.len(), 1);
+        assert_eq!(overridden.expose.tcp.len(), 1);
+        assert_eq!(overridden.expose.tcp[0].name.as_str(), "redis");
+        assert!(!overridden.expose.e2e);
+        assert_eq!(overridden.expose.e2e_key_file, Some(key_path));
+        assert_eq!(overridden.auth.allow_email.len(), 1);
+        assert_eq!(overridden.auth.allow_email[0], "admin@example.com".parse().expect("rule"));
+        assert_eq!(overridden.transport, EdgeTransport { protocol: ProtocolMode::Http2, ip_version: IpVersion::V4 });
+        assert_eq!(over_log.log.as_deref(), Some("trace"));
+        assert_eq!(over_log.file_log.as_deref(), Some("warn"));
+        assert_eq!(over_log.log_retain, Some(3));
+    }
+
+    #[test]
+    fn resolve_handles_e2e_override_and_rejects_incomplete_configs() {
+        use crate::config::parse_serve_config;
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct FullCli {
+            #[command(flatten)]
+            logging: LoggingArgs,
+            #[command(flatten)]
+            serve: ServeArgs,
+        }
+
+        let dir = tempfile::tempdir().expect("dir");
+        let key_cfg = "name = \"k\"\naccount_id = \"0123456789abcdef0123456789abcdef\"\napi_token_file = \"tok\"\ne2e_key_file = \"e2e.pem\"\n[tcp]\npg = 5432\n";
+        let cli_e2e = FullCli::try_parse_from(["serve", "--e2e"]).expect("parse");
+        let (e2e_resolved, _) = resolve_with_config(
+            cli_e2e.serve,
+            Some(parse_serve_config(key_cfg, dir.path()).expect("cfg")),
+            &cli_e2e.logging,
+        )
+        .expect("e2e override");
+        assert!(e2e_resolved.expose.e2e);
+        assert!(e2e_resolved.expose.e2e_key_file.is_none());
+
+        for incomplete in [
+            "account_id = \"0123456789abcdef0123456789abcdef\"\napi_token_file = \"t\"\n[[http]]\norigin = 80",
+            "name = \"a\"\napi_token_file = \"t\"\n[[http]]\norigin = 80",
+            "name = \"a\"\naccount_id = \"0123456789abcdef0123456789abcdef\"\n[[http]]\norigin = 80",
+            "name = \"a\"\naccount_id = \"0123456789abcdef0123456789abcdef\"\napi_token_file = \"t\"\n",
+        ] {
+            let empty_cli = FullCli::try_parse_from(["serve"]).expect("parse");
+            assert!(
+                resolve_with_config(
+                    empty_cli.serve,
+                    Some(parse_serve_config(incomplete, dir.path()).expect("cfg")),
+                    &empty_cli.logging
+                )
+                .is_err()
+            );
+        }
     }
 }

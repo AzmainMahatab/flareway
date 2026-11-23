@@ -49,6 +49,41 @@ flareway serve --name app --http 3000 --http /api=8080 --http-strip /docs=4000
 Instead of the token environment variable, `--api-token-file PATH` reads a file containing only the token and an
 optional final newline. Use exactly one token source; the dashboard-format file used by the live test is separate.
 
+## Configuration file
+
+For services or multi-route setups, pass a TOML profile explicitly via `flareway serve --config ./flareway.toml` (`-c`):
+
+```toml
+name = "mybox"
+account_id = "0123456789abcdef0123456789abcdef"
+api_token_file = "./secrets/cf-token"
+ssh = 22
+e2e = true
+
+[[http]]
+origin = 3000
+
+[[http]]
+prefix = "/api"
+origin = "127.0.0.1:8080"
+
+[[http]]
+prefix = "/docs"
+origin = 4000
+strip_prefix = true
+
+[tcp]
+pg = 5432
+
+[auth]
+allow_email = ["*@example.com"]
+allow_tcp_email = ["ops@example.com"]
+```
+
+Relative file paths inside the config (`api_token_file`, `e2e_key_file`, `[auth]` files, `logging.log_dir`) resolve
+against the config file's parent directory. Inline plaintext secrets are rejected, and any CLI flag or environment
+variable (`CLOUDFLARE_*`, `FLAREWAY_*`) overrides the config file cleanly.
+
 ## Optional protection
 
 Both HTTP and carrier routes (`--ssh`, `--tcp`) are public by default. To require Cloudflare email OTP at the fixed URL:

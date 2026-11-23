@@ -39,7 +39,7 @@ pub struct AuthArgs {
     #[arg(long, value_name = "PATH")]
     pub tcp_secret_file: Option<PathBuf>,
     /// Override the shared secret for `/.flareway/ssh` only; file contains 32-256 visible ASCII bytes.
-    #[arg(long, value_name = "PATH", requires = "ssh")]
+    #[arg(long, value_name = "PATH")]
     pub ssh_secret_file: Option<PathBuf>,
     /// Gate SSH and `--tcp` carrier routes with an Ed25519 capability-token and public-key policy file.
     #[arg(long, value_name = "PATH")]
@@ -127,6 +127,9 @@ impl AuthConfig {
         }
         if args.access_policy.is_some() {
             anyhow::ensure!(expose.has_carrier(), "--access-policy requires --ssh or --tcp");
+        }
+        if args.ssh_secret_file.is_some() {
+            anyhow::ensure!(expose.ssh.is_some(), "--ssh-secret-file requires --ssh");
         }
         if !args.allow_email.is_empty() && !args.allow_tcp_email.is_empty() && !expose.has_http() {
             tracing::warn!("--allow-tcp-email overrides --allow-email for all exposed routes when --http is absent");
@@ -330,7 +333,7 @@ pub fn read_access_policy(path: &Path) -> anyhow::Result<AccessPolicy> {
     Ok(policy)
 }
 
-fn read_bounded(path: &Path, limit: u64, open_msg: &str, label: &str) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn read_bounded(path: &Path, limit: u64, open_msg: &str, label: &str) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)
         .with_context(|| format!("{open_msg} {}", path.display()))?
@@ -397,6 +400,13 @@ mod tests {
         );
 
         let tcp_only = ExposeArgs { tcp: vec!["pg=5432".parse().expect("route")], ..ExposeArgs::default() };
+        assert!(
+            AuthConfig::load(
+                AuthArgs { ssh_secret_file: Some(ssh_file.path().to_path_buf()), ..AuthArgs::default() },
+                &tcp_only
+            )
+            .is_err()
+        );
         let cfg = AuthConfig::load(
             AuthArgs { tcp_secret_file: Some(tcp_file.path().to_path_buf()), ..AuthArgs::default() },
             &tcp_only,

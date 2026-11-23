@@ -31,6 +31,7 @@
 - **Status:** `flareway status [--account-id ID]` lists saved tunnels, whether a connector holds each one's lock,
   the auth mode, quick hostname and whether the relay points at it, from local state alone.
 - **Token files:** `serve` and `cleanup` accept `--api-token-file` as an alternative to argv/environment tokens.
+- **Configuration file:** `flareway serve --config PATH` (`-c PATH`) loads a TOML service profile (Worker name, account/token file, multi-HTTP/SSH/TCP routes, E2E, auth policies, transport and logging), rejecting unknown keys and inline secrets, resolving relative paths from the config directory, and letting CLI flags or environment variables override config fields cleanly.
 - **HTTP reverse proxy:**
   - multiple path-prefix origins via `--http [PREFIX=]ADDR` (preserving request paths) and `--http-strip PREFIX=ADDR`
     (stripping prefixes, setting `X-Forwarded-Prefix`, and rejecting dot-segments with `400`);
@@ -74,4 +75,4 @@
 
 See [ROADMAP.md](ROADMAP.md) for the full list. Highlights:
 - Execute the workflows, verify platform release builds and publish a first release.
-- A configuration file, health reporting and running as a background service.
+- Health reporting and running as a background service.

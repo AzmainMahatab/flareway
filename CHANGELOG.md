@@ -13,6 +13,8 @@ First release candidate (0.1.0).
 - Repeatable HTTP path-prefix routing on `serve` and `quick`: `--http [PREFIX=]ADDR` (preserving request paths) and
   `--http-strip PREFIX=ADDR` (stripping `PREFIX`, setting `X-Forwarded-Prefix` and rejecting dot-segments with `400`),
   with longest-prefix matching, reserved `/.flareway`/`/.cloudflared` isolation, and `404` when no `/` route is configured.
+- TOML configuration file support on `flareway serve --config PATH` (`-c PATH`) reproducing all `serve` routes, auth,
+  transport and logging options with config-parent path resolution, strict rejection of inline secrets, and CLI/env precedence.
 - `flareway serve`: a fixed `https://NAME.<account>.workers.dev` URL through a relay Worker, with saved-credential
   reuse, automatic replacement of expired tunnels and an offline page.
 - `flareway quick`: an account-free temporary `trycloudflare.com` URL.

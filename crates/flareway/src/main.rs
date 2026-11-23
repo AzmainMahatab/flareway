@@ -2,6 +2,7 @@ mod account;
 mod auth_options;
 mod cleanup_cmd;
 mod cli_login;
+mod config;
 mod expose;
 mod forward_cmd;
 mod generate;
@@ -90,9 +91,20 @@ async fn main() -> anyhow::Result<ExitCode> {
 }
 
 async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Result<ExitCode> {
+    if let RunCommand::Serve(args) = command {
+        // Why: read serve's config once before initializing logging so [logging] applies to startup diagnostics.
+        let (resolved, effective_logging) = serve_cmd::resolve(args, logging)?;
+        logging::init(&effective_logging, "serve", "info", true)?;
+        if let Err(err) = serve_cmd::run(resolved).await {
+            tracing::error!("{err:#}");
+            return Ok(ExitCode::FAILURE);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
     // Why: ssh shows a ProxyCommand's stderr in the user's terminal; its console defaults to warnings only.
     let (name, default_filter, audit) = match &command {
-        RunCommand::Serve(_) => ("serve", "info", true),
+        RunCommand::Serve(_) => unreachable!("invariant: serve initializes after config resolution"),
         RunCommand::Quick(_) => ("quick", "info", true),
         RunCommand::Proxy(_) => ("proxy", "warn", false),
         RunCommand::Forward(_) => ("forward", "info", false),
@@ -108,7 +120,7 @@ async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Res
     // Why: initialization failures are raised before a logger exists, so the runtime reports them to stderr.
     logging::init(logging, name, default_filter, audit)?;
     let result = match command {
-        RunCommand::Serve(args) => serve_cmd::run(args).await,
+        RunCommand::Serve(_) => unreachable!("invariant: serve runs above"),
         RunCommand::Quick(args) => quick_cmd::run(args).await,
         RunCommand::Proxy(args) => proxy_cmd::run(args).await,
         RunCommand::Forward(args) => forward_cmd::run(args).await,

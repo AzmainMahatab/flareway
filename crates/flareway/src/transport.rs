@@ -1,8 +1,12 @@
+use std::fmt;
+
 use clap::{Args, ValueEnum};
 use flareway_edge::discovery::IpVersion;
 use flareway_edge::tunnel::ProtocolMode;
+use serde::de::{self, Deserializer, Visitor};
 
-#[derive(Debug, Clone, Copy, ValueEnum, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ProtocolArg {
     /// Start with QUIC; fall back to HTTP/2 if a QUIC connection fails.
     #[default]
@@ -23,7 +27,7 @@ impl From<ProtocolArg> for ProtocolMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
 pub enum IpVersionArg {
     /// Discover both IPv6 and IPv4 edge addresses, preferring IPv6 with automatic fallback.
     #[default]
@@ -34,6 +38,49 @@ pub enum IpVersionArg {
     /// Dial only the edge's IPv6 addresses.
     #[value(name = "6")]
     V6,
+}
+
+impl<'de> serde::Deserialize<'de> for IpVersionArg {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IpVisitor;
+
+        impl Visitor<'_> for IpVisitor {
+            type Value = IpVersionArg;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("\"auto\", \"4\", \"6\", 4 or 6")
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                match value {
+                    4 => Ok(IpVersionArg::V4),
+                    6 => Ok(IpVersionArg::V6),
+                    other => Err(E::custom(format!("expected 4 or 6 for edge_ip_version, got {other}"))),
+                }
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                match value {
+                    4 => Ok(IpVersionArg::V4),
+                    6 => Ok(IpVersionArg::V6),
+                    other => Err(E::custom(format!("expected 4 or 6 for edge_ip_version, got {other}"))),
+                }
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "auto" => Ok(IpVersionArg::Auto),
+                    "4" => Ok(IpVersionArg::V4),
+                    "6" => Ok(IpVersionArg::V6),
+                    other => {
+                        Err(E::custom(format!("expected \"auto\", \"4\" or \"6\" for edge_ip_version, got {other:?}")))
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_any(IpVisitor)
+    }
 }
 
 impl From<IpVersionArg> for IpVersion {
@@ -48,12 +95,12 @@ impl From<IpVersionArg> for IpVersion {
 
 #[derive(Args, Default)]
 pub struct TransportArgs {
-    /// Transport to Cloudflare's tunnel edge (both use port 7844).
-    #[arg(long, value_enum, default_value_t = ProtocolArg::Auto)]
-    pub protocol: ProtocolArg,
-    /// IP family used to reach Cloudflare's tunnel edge.
-    #[arg(long, value_enum, default_value_t = IpVersionArg::Auto)]
-    pub edge_ip_version: IpVersionArg,
+    /// Transport to Cloudflare's tunnel edge (both use port 7844; default: auto).
+    #[arg(long, value_enum)]
+    pub protocol: Option<ProtocolArg>,
+    /// IP family used to reach Cloudflare's tunnel edge (default: auto).
+    #[arg(long, value_enum)]
+    pub edge_ip_version: Option<IpVersionArg>,
 }
 
 /// How the connector reaches the edge, independent of the command-line syntax.
@@ -65,7 +112,10 @@ pub struct EdgeTransport {
 
 impl From<&TransportArgs> for EdgeTransport {
     fn from(args: &TransportArgs) -> Self {
-        Self { protocol: args.protocol.into(), ip_version: args.edge_ip_version.into() }
+        Self {
+            protocol: args.protocol.unwrap_or_default().into(),
+            ip_version: args.edge_ip_version.unwrap_or_default().into(),
+        }
     }
 }
 
@@ -95,6 +145,29 @@ mod tests {
         }
         for invalid in [["--protocol", "http3"], ["--edge-ip-version", "5"]] {
             assert!(Options::try_parse_from(["test", invalid[0], invalid[1]]).is_err());
+        }
+    }
+
+    #[test]
+    fn deserializes_transport_options_from_toml() {
+        #[derive(serde::Deserialize)]
+        struct Doc {
+            protocol: Option<ProtocolArg>,
+            edge_ip_version: Option<IpVersionArg>,
+        }
+        let parsed: Doc = toml::from_str("protocol = \"quic\"\nedge_ip_version = 4\n").expect("toml");
+        assert_eq!(parsed.protocol, Some(ProtocolArg::Quic));
+        assert_eq!(parsed.edge_ip_version, Some(IpVersionArg::V4));
+        for (doc, expected) in [
+            ("edge_ip_version = \"auto\"", IpVersionArg::Auto),
+            ("edge_ip_version = \"4\"", IpVersionArg::V4),
+            ("edge_ip_version = \"6\"", IpVersionArg::V6),
+            ("edge_ip_version = 6", IpVersionArg::V6),
+        ] {
+            assert_eq!(toml::from_str::<Doc>(doc).expect(doc).edge_ip_version, Some(expected));
+        }
+        for bad in ["edge_ip_version = 5", "edge_ip_version = \"5\"", "protocol = \"http3\""] {
+            assert!(toml::from_str::<Doc>(bad).is_err(), "{bad}");
         }
     }
 }

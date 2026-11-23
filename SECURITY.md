@@ -56,8 +56,9 @@ Origins never receive flareway's authentication headers (`x-flareway-relay-*`, `
 
 ## Credentials and local state
 
-- The **Cloudflare API token** needs only **Workers Scripts: Edit**. Prefer `--api-token-file` or the environment
-  over `--api-token`, which other local users may see in the process list. flareway never stores the token.
+- The **Cloudflare API token** needs only **Workers Scripts: Edit**. Prefer `--api-token-file`, `api_token_file` in `serve --config`, or the environment
+  over `--api-token`, which other local users may see in the process list. `serve --config` rejects unknown fields (so inline
+  plaintext tokens or secrets fail to load) and resolves relative paths against the configuration file's parent directory. flareway never stores the token.
 - **Tunnel state and cached logins** (quick-tunnel credentials, the relay proof, `<state-root>/tokens/*`) are
   written atomically to files readable only by the user: mode `0600` on Unix, and on Windows an ACL without
   inheritance granting the user, SYSTEM and Administrators.

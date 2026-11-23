@@ -609,3 +609,68 @@ async fn x25519_keygen_public_key_and_forward_e2e_pubkey_file_cli() {
     .await;
     assert!(!missing.status.success());
 }
+
+#[tokio::test]
+async fn serve_config_rejects_inline_secrets_and_resolves_relative_log_dir_from_config_parent() {
+    let cfg_dir = tempfile::tempdir().expect("cfg dir");
+    let cwd_dir = tempfile::tempdir().expect("cwd dir");
+
+    let bad_cfg = cfg_dir.path().join("bad.toml");
+    std::fs::write(
+        &bad_cfg,
+        "name = \"mybox\"\naccount_id = \"0123456789abcdef0123456789abcdef\"\napi_token = \"plaintext\"\n[[http]]\norigin = 8080\n",
+    )
+    .expect("write bad cfg");
+    let mut bad_cmd = Command::new(env!("CARGO_BIN_EXE_flareway"));
+    bad_cmd
+        .kill_on_drop(true)
+        .current_dir(cwd_dir.path())
+        .env_remove("FLAREWAY_LOG")
+        .env_remove("FLAREWAY_FILE_LOG")
+        .env_remove("FLAREWAY_LOG_DIR")
+        .env_remove("FLAREWAY_LOG_RETAIN")
+        .env_remove("CLOUDFLARE_ACCOUNT_ID")
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .arg("serve")
+        .arg("--config")
+        .arg(&bad_cfg);
+    let bad_out = tokio::time::timeout(PROCESS_DEADLINE, bad_cmd.output()).await.expect("deadline").expect("output");
+    assert!(!bad_out.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(bad_stderr.contains("api_token"), "{bad_stderr}");
+
+    let good_cfg = cfg_dir.path().join("serve.toml");
+    std::fs::write(
+        &good_cfg,
+        "name = \"mybox\"\naccount_id = \"0123456789abcdef0123456789abcdef\"\napi_token_file = \"./missing-token\"\n[[http]]\norigin = 8080\n[logging]\nlog_dir = \"./custom-logs\"\n",
+    )
+    .expect("write good cfg");
+    let mut good_cmd = Command::new(env!("CARGO_BIN_EXE_flareway"));
+    good_cmd
+        .kill_on_drop(true)
+        .current_dir(cwd_dir.path())
+        .env_remove("FLAREWAY_LOG")
+        .env_remove("FLAREWAY_FILE_LOG")
+        .env_remove("FLAREWAY_LOG_DIR")
+        .env_remove("FLAREWAY_LOG_RETAIN")
+        .env_remove("CLOUDFLARE_ACCOUNT_ID")
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .arg("serve")
+        .arg("-c")
+        .arg(&good_cfg);
+    let good_out = tokio::time::timeout(PROCESS_DEADLINE, good_cmd.output()).await.expect("deadline").expect("output");
+    assert!(!good_out.status.success());
+    let good_stderr = String::from_utf8_lossy(&good_out.stderr);
+    assert!(good_stderr.contains("missing-token"), "{good_stderr}");
+    assert!(!cwd_dir.path().join("custom-logs").exists(), "relative log_dir must not resolve against CWD");
+
+    let cfg_logs = cfg_dir.path().join("custom-logs");
+    let log_files: Vec<_> = std::fs::read_dir(&cfg_logs)
+        .expect("cfg custom-logs")
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("serve.log.")))
+        .collect();
+    assert!(!log_files.is_empty(), "expected serve.log.* inside config-relative custom-logs");
+    let log_text = log_files.iter().map(|p| std::fs::read_to_string(p).expect("log")).collect::<Vec<_>>().join("\n");
+    assert!(log_text.contains("missing-token"), "{log_text}");
+}

@@ -26,20 +26,64 @@ pub struct AccountArgs {
 
 impl AccountArgs {
     pub fn load(self) -> anyhow::Result<Credentials> {
-        let token = match (self.api_token, self.api_token_file) {
-            (Some(token), None) => token,
-            (None, Some(path)) => {
-                std::fs::read_to_string(&path).with_context(|| format!("reading API token file {}", path.display()))?
-            }
-            _ => anyhow::bail!("provide exactly one API token source"),
-        };
-        let token = token.trim_end_matches(['\r', '\n']);
-        anyhow::ensure!(
-            !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
-            "API token must be nonempty ASCII without whitespace"
-        );
-        Ok(Credentials { account_id: self.account_id.simple().to_string(), api_token: token.to_owned() })
+        load_credentials(self.account_id, self.api_token, self.api_token_file)
     }
+}
+
+#[derive(Args, Default)]
+pub struct ServeAccountArgs {
+    /// Cloudflare account ID (32 hexadecimal digits).
+    #[arg(long, env = "CLOUDFLARE_ACCOUNT_ID", hide_env_values = true, value_parser = parse_account)]
+    pub account_id: Option<Uuid>,
+    /// Account API token with Workers Scripts: Edit permission; prefer environment or --api-token-file.
+    #[arg(long, env = "CLOUDFLARE_API_TOKEN", hide_env_values = true, conflicts_with = "api_token_file")]
+    pub api_token: Option<String>,
+    /// File containing only the API token, with an optional final newline.
+    #[arg(long)]
+    pub api_token_file: Option<PathBuf>,
+}
+
+impl ServeAccountArgs {
+    pub fn resolve(
+        self,
+        config_account_id: Option<Uuid>,
+        config_token_file: Option<PathBuf>,
+    ) -> anyhow::Result<AccountArgs> {
+        let account_id = self
+            .account_id
+            .or(config_account_id)
+            .context("provide --account-id (or CLOUDFLARE_ACCOUNT_ID) or account_id in config")?;
+        let (api_token, api_token_file) = if self.api_token.is_some() || self.api_token_file.is_some() {
+            (self.api_token, self.api_token_file)
+        } else {
+            anyhow::ensure!(
+                config_token_file.is_some(),
+                "provide --api-token (or CLOUDFLARE_API_TOKEN), --api-token-file, or api_token_file in config"
+            );
+            (None, config_token_file)
+        };
+        Ok(AccountArgs { account_id, api_token, api_token_file })
+    }
+}
+
+pub fn load_credentials(
+    account_id: Uuid,
+    api_token: Option<String>,
+    api_token_file: Option<PathBuf>,
+) -> anyhow::Result<Credentials> {
+    let token = match (api_token, api_token_file) {
+        (Some(token), None) => token,
+        (None, Some(path)) => {
+            std::fs::read_to_string(&path).with_context(|| format!("reading API token file {}", path.display()))?
+        }
+        _ => anyhow::bail!("provide exactly one API token source"),
+    };
+    let token = token.trim_end_matches(['\r', '\n']);
+    anyhow::ensure!(
+        !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
+        "API token must be nonempty ASCII without whitespace"
+    );
+    Ok(Credentials { account_id: account_id.simple().to_string(), api_token: token.to_owned() })
 }
 
 pub fn parse_account(input: &str) -> anyhow::Result<Uuid> {

@@ -64,7 +64,7 @@ fn parse_prefixed_http_route(raw_prefix: &str, raw_addr: &str, strip_prefix: boo
     Ok(HttpRoute { prefix, origin, strip_prefix })
 }
 
-fn validate_http_prefix(prefix: &PathPrefix) -> anyhow::Result<()> {
+pub(crate) fn validate_http_prefix(prefix: &PathPrefix) -> anyhow::Result<()> {
     for reserved in ["/.flareway", "/.cloudflared"] {
         let reserved_prefix = PathPrefix::new(reserved).expect("invariant: reserved prefix is valid");
         anyhow::ensure!(
@@ -153,7 +153,6 @@ pub struct AnnouncementSecrets {
 }
 
 #[derive(Args, Default)]
-#[group(required = true, multiple = true)]
 pub struct ExposeArgs {
     /// Local HTTP server to expose as [PREFIX=]ADDR (port or host:port); repeat for multiple path-prefix routes.
     #[arg(long, value_name = "[PREFIX=]ADDR")]
@@ -168,10 +167,10 @@ pub struct ExposeArgs {
     #[arg(long, value_name = "NAME=ADDR")]
     pub tcp: Vec<TcpRoute>,
     /// Encrypt `--tcp` carrier payloads end to end with Noise NK (X25519), hiding plaintext from Cloudflare TLS termination.
-    #[arg(long, requires = "tcp", conflicts_with = "e2e_key_file")]
+    #[arg(long, conflicts_with = "e2e_key_file")]
     pub e2e: bool,
     /// PKCS#8 X25519 private key PEM file for `--tcp` Noise E2E encryption.
-    #[arg(long = "e2e-key-file", value_name = "PATH", requires = "tcp", conflicts_with = "e2e")]
+    #[arg(long = "e2e-key-file", value_name = "PATH", conflicts_with = "e2e")]
     pub e2e_key_file: Option<PathBuf>,
 }
 
@@ -195,6 +194,10 @@ impl ExposeArgs {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.has_http() || self.has_carrier(),
+            "expose at least one service with --http, --http-strip, --ssh or --tcp"
+        );
         if self.e2e || self.e2e_key_file.is_some() {
             anyhow::ensure!(!self.tcp.is_empty(), "--e2e and --e2e-key-file require at least one --tcp route");
             anyhow::ensure!(!(self.e2e && self.e2e_key_file.is_some()), "--e2e and --e2e-key-file cannot be combined");
@@ -343,7 +346,10 @@ mod tests {
         assert_eq!(parsed.expose.tcp[0].origin.socket_address(), "127.0.0.1:5432");
         assert_eq!(parsed.expose.tcp[1].origin.socket_address(), "10.0.0.2:5900");
         assert!(parsed.expose.has_carrier());
-        assert!(Options::try_parse_from(["test"]).is_err(), "empty expose must be rejected");
+        let empty = Options::try_parse_from(["test"]).expect("clap defers service validation");
+        assert!(empty.expose.validate().is_err(), "empty expose must be rejected");
+        let stray_e2e = Options::try_parse_from(["test", "--ssh", "22", "--e2e"]).expect("clap defers e2e validation");
+        assert!(stray_e2e.expose.validate().is_err(), "--e2e without --tcp must be rejected");
 
         for bad in ["", "-pg", "pg-", "PG", "a/b", "a.b", "pg=localhost", "pg5432", &format!("{}=1", "a".repeat(64))] {
             assert!(bad.parse::<TcpRoute>().is_err(), "{bad:?}");

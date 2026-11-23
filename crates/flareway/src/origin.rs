@@ -1,8 +1,10 @@
 //! Command-line origin addresses: `8080` means `127.0.0.1:8080`, otherwise `host:port`.
 
+use std::fmt;
 use std::str::FromStr;
 
 use http::uri::Authority;
+use serde::de::{self, Deserializer, Visitor};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OriginAddr(Authority);
@@ -51,6 +53,42 @@ impl OriginAddr {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for OriginAddr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OriginVisitor;
+
+        impl Visitor<'_> for OriginVisitor {
+            type Value = OriginAddr;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a TCP port (0-65535) or host:port string")
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                let port =
+                    u16::try_from(value).map_err(|_| E::custom(format!("port {value} out of range 0..=65535")))?;
+                let local = Authority::try_from(format!("127.0.0.1:{port}"))
+                    .expect("invariant: a loopback address with a u16 port is a valid authority");
+                Ok(OriginAddr(local))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                let port =
+                    u16::try_from(value).map_err(|_| E::custom(format!("port {value} out of range 0..=65535")))?;
+                let local = Authority::try_from(format!("127.0.0.1:{port}"))
+                    .expect("invariant: a loopback address with a u16 port is a valid authority");
+                Ok(OriginAddr(local))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                value.parse().map_err(de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_any(OriginVisitor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,5 +116,27 @@ mod tests {
     #[test]
     fn drops_user_info() {
         assert_eq!("user@host:22".parse::<OriginAddr>().expect("valid").socket_address(), "host:22");
+    }
+
+    #[test]
+    fn deserializes_from_toml_and_json_ports_or_addresses() {
+        #[derive(serde::Deserialize)]
+        struct Wrapper {
+            addr: OriginAddr,
+        }
+        for (doc, expected) in [
+            ("addr = 8080", "127.0.0.1:8080"),
+            ("addr = \"8080\"", "127.0.0.1:8080"),
+            ("addr = \"localhost:3000\"", "localhost:3000"),
+            ("addr = \"[::1]:8080\"", "[::1]:8080"),
+        ] {
+            let parsed: Wrapper = toml::from_str(doc).expect(doc);
+            assert_eq!(parsed.addr.socket_address(), expected);
+        }
+        for bad in ["addr = -1", "addr = 65536", "addr = \"\"", "addr = \"localhost\""] {
+            assert!(toml::from_str::<Wrapper>(bad).is_err(), "{bad}");
+        }
+        let json: OriginAddr = serde_json::from_str("8080").expect("json port");
+        assert_eq!(json.socket_address(), "127.0.0.1:8080");
     }
 }

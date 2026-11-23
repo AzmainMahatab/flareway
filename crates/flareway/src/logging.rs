@@ -13,20 +13,32 @@ use tracing_subscriber::{EnvFilter, Layer};
 // Why: a week of daily logs covers restart diagnosis; --log-retain can change the retention window.
 const DEFAULT_RETENTION: usize = 7;
 
-#[derive(Args)]
+#[derive(Args, Clone, Default)]
 pub struct LoggingArgs {
     /// Console tracing filter (info for connectors, warn for proxy).
     #[arg(long, global = true, env = "FLAREWAY_LOG")]
-    log: Option<String>,
-    /// File tracing filter, independent of the console filter.
-    #[arg(long, global = true, env = "FLAREWAY_FILE_LOG", default_value = "info")]
-    file_log: String,
+    pub log: Option<String>,
+    /// File tracing filter, independent of the console filter (default: info).
+    #[arg(long, global = true, env = "FLAREWAY_FILE_LOG")]
+    pub file_log: Option<String>,
     /// Log directory (default: logs under the platform state directory).
     #[arg(long, global = true, env = "FLAREWAY_LOG_DIR")]
-    log_dir: Option<PathBuf>,
-    /// Maximum daily log files retained, per command.
-    #[arg(long, global = true, env = "FLAREWAY_LOG_RETAIN", default_value_t = DEFAULT_RETENTION, value_parser = positive_count)]
-    log_retain: usize,
+    pub log_dir: Option<PathBuf>,
+    /// Maximum daily log files retained, per command (default: 7).
+    #[arg(long, global = true, env = "FLAREWAY_LOG_RETAIN", value_parser = positive_count)]
+    pub log_retain: Option<usize>,
+}
+
+impl LoggingArgs {
+    #[must_use]
+    pub fn with_fallback(&self, fallback: &LoggingArgs) -> Self {
+        Self {
+            log: self.log.clone().or_else(|| fallback.log.clone()),
+            file_log: self.file_log.clone().or_else(|| fallback.file_log.clone()),
+            log_dir: self.log_dir.clone().or_else(|| fallback.log_dir.clone()),
+            log_retain: self.log_retain.or(fallback.log_retain),
+        }
+    }
 }
 
 fn positive_count(input: &str) -> anyhow::Result<usize> {
@@ -37,7 +49,7 @@ fn positive_count(input: &str) -> anyhow::Result<usize> {
 
 pub fn init(args: &LoggingArgs, command: &str, default_console: &str, audit: bool) -> anyhow::Result<()> {
     let console = EnvFilter::try_new(args.log.as_deref().unwrap_or(default_console)).context("console log filter")?;
-    let file = EnvFilter::try_new(&args.file_log).context("file log filter")?;
+    let file = EnvFilter::try_new(args.file_log.as_deref().unwrap_or("info")).context("file log filter")?;
     let directory = match &args.log_dir {
         Some(path) => {
             anyhow::ensure!(!path.as_os_str().is_empty(), "log directory must not be empty");
@@ -45,8 +57,9 @@ pub fn init(args: &LoggingArgs, command: &str, default_console: &str, audit: boo
         }
         None => crate::platform::state_root()?.join("logs"),
     };
-    let writer = appender(&directory, command, args.log_retain)?;
-    let audit_writer = audit.then(|| appender(&directory, "audit", args.log_retain)).transpose()?;
+    let retain = args.log_retain.unwrap_or(DEFAULT_RETENTION);
+    let writer = appender(&directory, command, retain)?;
+    let audit_writer = audit.then(|| appender(&directory, "audit", retain)).transpose()?;
     subscriber(console, file, writer, audit_writer).try_init().context("initializing logging")?;
     Ok(())
 }
