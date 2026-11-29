@@ -87,6 +87,10 @@ impl ServiceArgs {
 }
 
 /// Runs `flareway service run` (Windows SCM dispatcher); must be invoked before default CLI logging init.
+#[cfg_attr(
+    not(windows),
+    expect(clippy::unused_async, reason = "Windows awaits spawn_blocking around the blocking SCM dispatcher")
+)]
 pub async fn run_scm(args: ServiceArgs) -> anyhow::Result<()> {
     let ServiceCommand::Run(run_args) = args.command else {
         unreachable!("invariant: run_scm is only called when is_scm_run() holds");

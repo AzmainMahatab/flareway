@@ -1,5 +1,6 @@
 //! Pure background-service manifest renderers and naming helpers (Linux systemd, macOS launchd, Windows SCM and Task Scheduler).
 
+#[cfg(any(windows, test))]
 use std::ffi::OsString;
 use std::fmt::Write;
 use std::time::Duration;
