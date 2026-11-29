@@ -281,7 +281,9 @@ non-blockingly and releases it at once.
 
 ## Edge reconnect and shutdown
 
-Each connection resolves the edge addresses before its first dial. A discovery failure at startup is retried with
+Each connection resolves the edge addresses before its first dial, querying `_v2-origintunneld._tcp.argotunnel.com`
+through the system resolver and automatically falling back to Cloudflare DNS-over-TLS (`cloudflare-dns.com:853`, 15 s
+timeout) if system DNS fails. A discovery failure at startup is retried with
 reconnect backoff exactly like later rediscovery, so a connector started before the network is up waits for it
 instead of exiting. Each connection rotates through its assigned region's addresses. After one full cycle of failed registrations,
 it re-runs SRV and address discovery before its next dial. A successful registration resets this failure cycle.

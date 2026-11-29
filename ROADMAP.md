@@ -34,6 +34,8 @@ Each item is one line saying what done means; decisions, notes and verification 
 - [x] R19 Configuration file — an optional profile file reproduces `serve` options for services and long command lines [details](docs/roadmap/R19.md#r19-configuration-file)
 - [x] R22 Health reporting — a local status endpoint or status file exposes connection count, protocol and readiness for monitoring [details](docs/roadmap/R22.md#r22-health-reporting)
 - [x] R15 Background service — `flareway service install|uninstall` for a systemd user unit, a launchd agent and Windows, with restart on failure [details](docs/roadmap/R15.md#r15-background-service)
+- [ ] R34 HTTPS local origins and Host header override — `--http` / `--http-strip` and `[[http]]` accept `https://` origins (verified TLS by default, opt-in `no_tls_verify`, custom CA and SNI) and optional `Host` header override [details](docs/roadmap/R34.md#r34-https-local-origins-and-host-header-override)
+- [ ] R35 Unix domain socket HTTP origins — `--http` / `--http-strip` and `[[http]]` accept `unix:/path` (and `unix+tls:/path`) origins on Linux and macOS, with an explicit error on Windows [details](docs/roadmap/R35.md#r35-unix-domain-socket-http-origins)
 
 ## Reliability
 
@@ -42,6 +44,8 @@ Each item is one line saying what done means; decisions, notes and verification 
 - [x] R9 Reconnect jitter — match `github.com/cloudflare/backoff`'s jitter distribution in `tunnel::retry_delay` so HA connections and connectors do not reconnect in lockstep [details](docs/roadmap/R9.md#r9-reconnect-jitter)
 - [x] R27 Rotate edge address on EDUPCONN registration refusal — treat the edge's `EDUPCONN` response as a retryable address-rotation error rather than a terminal refusal [details](docs/roadmap/R27.md#r27-rotate-edge-address-on-edupconn-registration-refusal)
 - [x] R11 Measure QUIC against HTTP/2 — throughput/CPU numbers and a UDP packet-drop fallback test recorded in ADR 010 [details](docs/roadmap/R11.md#r11-measure-quic-against-http2)
+- [x] R32 DNS-over-TLS SRV fallback — `flareway-edge::discovery` falls back to DNS-over-TLS (`1.1.1.1:853`, `cloudflare-dns.com`) when the OS resolver fails to resolve `_v2-origintunneld._tcp.argotunnel.com` [details](docs/roadmap/R32.md#r32-dns-over-tls-srv-fallback)
+- [ ] R33 QUIC zero-copy streaming, UDP port reuse and fallback guard — zero-copy `RecvStream::read_chunk` in `QuicBody`, per-`conn_index` UDP port reuse across reconnects, `1232`/`1252` initial MTU, and an active-QUIC guard so one transient dial error does not downgrade a healthy QUIC tunnel [details](docs/roadmap/R33.md#r33-quic-zero-copy-streaming-udp-port-reuse-and-fallback-guard)
 - [ ] R10 Linux and macOS runtime verification — live `serve`/`quick`/`proxy`, SSH aliases and QUIC run on both platforms [details](docs/roadmap/R10.md#r10-linux-and-macos-runtime-verification)
 - [?] R8 Resolve the relay 502 colo anomaly — reproduce with `x-flareway-offline-reason`, then fix or document the cause [details](docs/roadmap/R8.md#r8-resolve-the-relay-502-colo-anomaly)
 

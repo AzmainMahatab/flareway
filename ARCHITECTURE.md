@@ -26,7 +26,7 @@
 | Module | Responsibility | cloudflared counterpart |
 |---|---|---|
 | `quick` | `POST api.trycloudflare.com/tunnel` returns a hostname and credentials | `cmd/cloudflared/tunnel/quick_tunnel.go` |
-| `discovery` | SRV `_v2-origintunneld._tcp.argotunnel.com`, then region addresses (IPv6 first, then IPv4 per RFC 6724/8305); picks one address per HA connection and family and rotates on retry | `edgediscovery/` |
+| `discovery` | SRV `_v2-origintunneld._tcp.argotunnel.com` via system DNS with automatic DNS-over-TLS (`1.1.1.1:853` / `cloudflare-dns.com`) fallback on failure, then region addresses (IPv6 first, then IPv4 per RFC 6724/8305); picks one address per HA connection and family and rotates on retry | `edgediscovery/` |
 | `tls` | Cloudflare Origin CA plus Mozilla roots; HTTP/2 SNI `h2.cftunnel.com`; QUIC TLS 1.3, SNI `quic.cftunnel.com`, ALPN `argotunnel` | `tlsconfig/`, `connection/protocol.go` |
 | `connection` | One edge connection: dial, TLS, HTTP/2 **server** handshake, stream dispatch, registration and graceful drain | `connection/http2.go`, `connection/control.go` |
 | `rpc` | Sequential registration RPC and a bounded-lifetime QUIC configuration RPC server exporting capability 0; unsupported interfaces are refused. Frame decoding is cancel-safe. | go-capnp `rpc`, `tunnelrpc/quic/cloudflared_server.go` |

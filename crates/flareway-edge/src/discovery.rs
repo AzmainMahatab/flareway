@@ -1,14 +1,19 @@
-//! Edge address discovery: the same SRV record `cloudflared` resolves.
+//! Edge address discovery: the same SRV record `cloudflared` resolves, with DNS-over-TLS fallback.
 
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
-use hickory_resolver::config::LookupIpStrategy;
+use hickory_resolver::config::{CLOUDFLARE, LookupIpStrategy, ResolverConfig};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::RData;
+use tracing::warn;
 
 use crate::EdgeError;
 
 pub const EDGE_SRV_NAME: &str = "_v2-origintunneld._tcp.argotunnel.com.";
+// Why: matches cloudflared's `dotTimeout` (`edgediscovery/allregions/discovery.go`).
+const DOT_FALLBACK_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IpVersion {
@@ -157,11 +162,53 @@ impl EdgeAddresses {
     }
 }
 
-/// Resolves the edge SRV record with the system resolver.
+/// Resolves the edge SRV record with the system resolver, falling back to Cloudflare DNS-over-TLS (`1.1.1.1:853`)
+/// when system DNS fails (for example, resolvers that drop or mangle SRV responses).
 pub async fn discover(ip_version: IpVersion) -> Result<EdgeAddresses, EdgeError> {
+    discover_with(|| discover_via_system(ip_version), || discover_via_dot(ip_version)).await
+}
+
+async fn discover_with<F, Fut, G, Gut>(primary: F, fallback: G) -> Result<EdgeAddresses, EdgeError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<EdgeAddresses, EdgeError>>,
+    G: FnOnce() -> Gut,
+    Gut: Future<Output = Result<EdgeAddresses, EdgeError>>,
+{
+    match primary().await {
+        Ok(edges) => Ok(edges),
+        Err(primary_err) => {
+            warn!(%primary_err, "system DNS edge discovery failed; falling back to DNS-over-TLS (cloudflare-dns.com:853)");
+            match fallback().await {
+                Ok(edges) => Ok(edges),
+                Err(fallback_err) => {
+                    warn!(%fallback_err, "DNS-over-TLS fallback edge discovery also failed");
+                    // Why: preserve the original system DNS error like cloudflared so local resolver misconfiguration stays obvious.
+                    Err(primary_err)
+                }
+            }
+        }
+    }
+}
+
+async fn discover_via_system(ip_version: IpVersion) -> Result<EdgeAddresses, EdgeError> {
     let mut builder = TokioResolver::builder_tokio()?;
     builder.options_mut().ip_strategy = ip_version.lookup_strategy();
     let resolver = builder.build()?;
+    lookup_edges(&resolver, ip_version).await
+}
+
+async fn discover_via_dot(ip_version: IpVersion) -> Result<EdgeAddresses, EdgeError> {
+    let mut builder =
+        TokioResolver::builder_with_config(ResolverConfig::tls(&CLOUDFLARE), TokioRuntimeProvider::default());
+    let options = builder.options_mut();
+    options.ip_strategy = ip_version.lookup_strategy();
+    options.timeout = DOT_FALLBACK_TIMEOUT;
+    let resolver = builder.build()?;
+    lookup_edges(&resolver, ip_version).await
+}
+
+async fn lookup_edges(resolver: &TokioResolver, ip_version: IpVersion) -> Result<EdgeAddresses, EdgeError> {
     let srv = resolver.srv_lookup(EDGE_SRV_NAME).await?;
     let mut targets: Vec<(u16, u16, String, u16)> = srv
         .answers()
@@ -310,6 +357,44 @@ mod tests {
     fn rejects_an_empty_address_set() {
         let empty = EdgeAddresses::new(vec![region_v4("r1", &[])]);
         assert!(matches!(empty, Err(EdgeError::NoEdgeAddresses)));
+    }
+
+    #[tokio::test]
+    async fn discover_with_uses_fallback_only_on_primary_failure_and_preserves_primary_error() {
+        let primary_edges = EdgeAddresses::new(vec![region_v4("r1", &[1])]).expect("primary");
+        let fallback_edges = EdgeAddresses::new(vec![region_v4("r2", &[2])]).expect("fallback");
+
+        let ok = discover_with(
+            || async { Ok(primary_edges.clone()) },
+            || async { panic!("fallback must not run when system DNS succeeds") },
+        )
+        .await
+        .expect("primary succeeds");
+        assert_eq!(ok, primary_edges);
+
+        let recovered =
+            discover_with(|| async { Err(EdgeError::NoEdgeAddresses) }, || async { Ok(fallback_edges.clone()) })
+                .await
+                .expect("fallback recovers");
+        assert_eq!(recovered, fallback_edges);
+
+        let both_failed = discover_with(
+            || async { Err(EdgeError::NoEdgeAddresses) },
+            || async { Err(EdgeError::Timeout("DoT unreachable")) },
+        )
+        .await;
+        assert!(matches!(both_failed, Err(EdgeError::NoEdgeAddresses)));
+    }
+
+    #[tokio::test]
+    #[ignore = "queries Cloudflare DNS-over-TLS (cloudflare-dns.com:853) directly"]
+    async fn live_dot_fallback_discovers_real_edge_regions() {
+        let edges = discover_via_dot(IpVersion::Auto).await.expect("DoT edge discovery");
+        assert!(edges.regions().len() >= 2, "expected multiple edge regions, got {:?}", edges.regions());
+        for region in edges.regions() {
+            assert!(!region.addrs.is_empty(), "region {} had no addresses", region.name);
+            assert!(region.addrs.iter().all(|addr| addr.port() == 7844), "unexpected port in {:?}", region.addrs);
+        }
     }
 
     fn last_octet(addr: SocketAddr) -> u8 {

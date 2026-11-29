@@ -28,5 +28,5 @@ First release candidate (0.1.0).
 - Optional `Noise_NK_25519_ChaChaPoly_SHA256` end-to-end encryption for `--tcp` carrier streams (`--e2e` / `--e2e-key-file` on `serve`/`quick`, `--e2e-pubkey` / `--e2e-pubkey-file` on `forward`, and `flareway keygen --type x25519`).
 - `--protocol auto|quic|http2` and `--edge-ip-version auto|4|6`.
 - `flareway completions SHELL`, `flareway man` and `flareway status`.
-- Retries for edge discovery at startup and for transient Cloudflare API and provisioning failures; reconnect
+- Retries for edge discovery at startup (with automatic DNS-over-TLS `1.1.1.1:853` fallback when the system resolver fails SRV lookup) and for transient Cloudflare API and provisioning failures; reconnect
   delays use full jitter.

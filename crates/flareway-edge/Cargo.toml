@@ -19,7 +19,7 @@ flareway-auth = { path = "../flareway-auth" }
 fastrand = "2.5.0"
 futures-util = "0.3.34"
 h2 = "0.4.20"
-hickory-resolver = "0.26.3"
+hickory-resolver = { version = "0.26.3", features = ["tls-aws-lc-rs", "webpki-roots"] }
 http = "1.5.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
