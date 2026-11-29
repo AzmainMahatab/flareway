@@ -41,7 +41,7 @@ Each item is one line saying what done means; decisions, notes and verification 
 - [x] R7 Retry transient provisioning and API failures — quick-tunnel provisioning and Cloudflare API 5xx/transport errors retry with bounded backoff; 4xx refusals stay fatal [details](docs/roadmap/R7.md#r7-retry-transient-provisioning-and-api-failures)
 - [x] R9 Reconnect jitter — match `github.com/cloudflare/backoff`'s jitter distribution in `tunnel::retry_delay` so HA connections and connectors do not reconnect in lockstep [details](docs/roadmap/R9.md#r9-reconnect-jitter)
 - [x] R27 Rotate edge address on EDUPCONN registration refusal — treat the edge's `EDUPCONN` response as a retryable address-rotation error rather than a terminal refusal [details](docs/roadmap/R27.md#r27-rotate-edge-address-on-edupconn-registration-refusal)
-- [ ] R11 Measure QUIC against HTTP/2 — throughput/CPU numbers and a UDP packet-drop fallback test recorded in ADR 010 [details](docs/roadmap/R11.md#r11-measure-quic-against-http2)
+- [x] R11 Measure QUIC against HTTP/2 — throughput/CPU numbers and a UDP packet-drop fallback test recorded in ADR 010 [details](docs/roadmap/R11.md#r11-measure-quic-against-http2)
 - [ ] R10 Linux and macOS runtime verification — live `serve`/`quick`/`proxy`, SSH aliases and QUIC run on both platforms [details](docs/roadmap/R10.md#r10-linux-and-macos-runtime-verification)
 - [?] R8 Resolve the relay 502 colo anomaly — reproduce with `x-flareway-offline-reason`, then fix or document the cause [details](docs/roadmap/R8.md#r8-resolve-the-relay-502-colo-anomaly)
 

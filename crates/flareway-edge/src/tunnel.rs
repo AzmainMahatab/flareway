@@ -486,6 +486,54 @@ mod tests {
         ))));
     }
 
+    async fn assert_live_fallback_to_http2(
+        edges: EdgeAddresses,
+        connector: Arc<Connector>,
+        fallback: Arc<Connector>,
+        deadline: Duration,
+    ) -> String {
+        let stop = CancellationToken::new();
+        let _cancel_on_exit = stop.clone().drop_guard();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let keeper = Keeper {
+            connector,
+            fallback: Some(fallback),
+            policy: DialPolicy::with_edges(edges, 0, ProtocolMode::Auto),
+            ip_version: IpVersion::V4,
+            conn_index: 0,
+            events: tx,
+            stop: stop.clone(),
+        };
+        let running = keeper.run();
+        tokio::pin!(running);
+        let (connected, location) = tokio::time::timeout(deadline, async {
+            loop {
+                tokio::select! {
+                    result = &mut running => panic!("connector ended before fallback registration: {result:?}"),
+                    event = events.recv() => {
+                        if let Some(TunnelEvent::Connected { protocol, location, .. }) = event {
+                            break (protocol, location);
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("fallback deadline");
+        assert_eq!(connected, Protocol::Http2);
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(45), running)
+            .await
+            .expect("shutdown deadline")
+            .expect("clean shutdown");
+        let mut unregistered = false;
+        while let Ok(event) = events.try_recv() {
+            unregistered |= matches!(event, TunnelEvent::Unregistered { .. });
+        }
+        assert!(unregistered);
+        location
+    }
+
     #[tokio::test]
     #[ignore = "uses real Cloudflare quick tunnel; injects an incompatible QUIC ALPN to verify HTTP/2 fallback"]
     async fn live_auto_fallback_after_quic_handshake_rejection() {
@@ -512,43 +560,122 @@ mod tests {
             identity,
             ingress,
         });
-        let stop = CancellationToken::new();
-        let _cancel_on_exit = stop.clone().drop_guard();
-        let (tx, mut events) = mpsc::unbounded_channel();
-        let keeper = Keeper {
-            connector,
-            fallback: Some(fallback),
-            policy: DialPolicy::with_edges(edges, 0, ProtocolMode::Auto),
-            ip_version: IpVersion::V4,
-            conn_index: 0,
-            events: tx,
-            stop: stop.clone(),
-        };
-        let running = keeper.run();
-        tokio::pin!(running);
-        let connected = tokio::time::timeout(deadline, async {
+        let _location = assert_live_fallback_to_http2(edges, connector, fallback, deadline).await;
+    }
+
+    async fn bind_udp_drop_tcp_relay_pair() -> (tokio::net::UdpSocket, tokio::net::TcpListener, SocketAddr) {
+        for _ in 0..32 {
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind UDP blackhole");
+            let addr = udp.local_addr().expect("UDP local addr");
+            if let Ok(tcp) = tokio::net::TcpListener::bind(addr).await {
+                return (udp, tcp, addr);
+            }
+        }
+        panic!("could not bind matching loopback UDP and TCP port");
+    }
+
+    #[tokio::test]
+    #[ignore = "uses real Cloudflare quick tunnel; silently drops all UDP packets to verify HTTP/2 fallback"]
+    async fn live_auto_fallback_after_udp_packet_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        let deadline = Duration::from_secs(120);
+        let http = reqwest::Client::builder().timeout(deadline).build().expect("HTTP client");
+        let quick = crate::quick::provision(&http, crate::quick::AuthMode::Public).await.expect("quick tunnel");
+        let discovered = discover(IpVersion::V4).await.expect("edge discovery");
+        let real_edge = discovered.pick_family(0, IpFamily::V4, 0).expect("IPv4 edge address");
+
+        let (udp_blackhole, tcp_listener, proxy_addr) = bind_udp_drop_tcp_relay_pair().await;
+        let relay_stop = CancellationToken::new();
+        let _relay_guard = relay_stop.clone().drop_guard();
+        let dropped_packets = Arc::new(AtomicUsize::new(0));
+
+        // Why: receive and silently discard every QUIC Initial UDP datagram (no ICMP or TLS alert)
+        // to reproduce a firewall dropping UDP 7844, while forwarding TCP on the same address to the real edge.
+        let udp_stop = relay_stop.clone();
+        let udp_counter = Arc::clone(&dropped_packets);
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
             loop {
                 tokio::select! {
-                    result = &mut running => panic!("connector ended before fallback registration: {result:?}"),
-                    event = events.recv() => {
-                        if let Some(TunnelEvent::Connected { protocol, .. }) = event { break protocol }
+                    () = udp_stop.cancelled() => break,
+                    received = udp_blackhole.recv_from(&mut buf) => {
+                        if let Ok((len, _)) = received && len >= 1200 {
+                            udp_counter.fetch_add(1, Ordering::Release);
+                        }
                     }
                 }
             }
-        })
-        .await
-        .expect("fallback deadline");
-        assert_eq!(connected, Protocol::Http2);
-        stop.cancel();
-        tokio::time::timeout(Duration::from_secs(45), running)
-            .await
-            .expect("shutdown deadline")
-            .expect("clean shutdown");
-        let mut unregistered = false;
-        while let Ok(event) = events.try_recv() {
-            unregistered |= matches!(event, TunnelEvent::Unregistered { .. });
+        });
+
+        let tcp_stop = relay_stop.clone();
+        let tcp_task = tokio::spawn(async move {
+            let mut relays = JoinSet::new();
+            loop {
+                tokio::select! {
+                    () = tcp_stop.cancelled() => break,
+                    accepted = tcp_listener.accept() => {
+                        let Ok((mut inbound, _)) = accepted else { break };
+                        relays.spawn(async move {
+                            if let Ok(mut outbound) = tokio::net::TcpStream::connect(real_edge).await {
+                                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                            }
+                        });
+                    }
+                }
+            }
+            relays.abort_all();
+            while relays.join_next().await.is_some() {}
+        });
+
+        let proxy_edges = EdgeAddresses::new(vec![crate::discovery::Region {
+            name: "udp-drop-relay".into(),
+            addrs: vec![proxy_addr],
+        }])
+        .expect("proxy edges");
+        let credentials = Arc::new(quick.credentials);
+        let ingress = Arc::new(Ingress::default());
+        let identity = Arc::new(ClientIdentity::for_this_process());
+        let connector = Arc::new(Connector {
+            tls: edge_client_config(Protocol::Quic),
+            protocol: Protocol::Quic,
+            credentials: Arc::clone(&credentials),
+            identity: Arc::clone(&identity),
+            ingress: Arc::clone(&ingress),
+        });
+        let fallback = Arc::new(Connector {
+            tls: edge_client_config(Protocol::Http2),
+            protocol: Protocol::Http2,
+            credentials,
+            identity,
+            ingress,
+        });
+
+        let started = Instant::now();
+        let location = assert_live_fallback_to_http2(proxy_edges, connector, fallback, deadline).await;
+        let elapsed = started.elapsed();
+
+        relay_stop.cancel();
+        udp_task.await.expect("udp task joined");
+        tcp_task.await.expect("tcp task joined");
+
+        let dropped = dropped_packets.load(Ordering::Acquire);
+        assert!(dropped >= 1, "expected at least one dropped QUIC Initial packet, got {dropped}");
+        assert!(
+            elapsed >= Duration::from_secs(4),
+            "expected silent UDP timeout before HTTP/2 fallback, elapsed={elapsed:?}"
+        );
+        if let Ok(report_path) = std::env::var("FLAREWAY_UDP_DROP_REPORT") {
+            let report = serde_json::json!({
+                "dropped_udp_packets": dropped,
+                "fallback_elapsed_ms": elapsed.as_millis(),
+                "location": location,
+                "real_edge": real_edge.to_string(),
+            });
+            std::fs::write(&report_path, serde_json::to_string_pretty(&report).expect("json"))
+                .expect("write UDP drop report");
         }
-        assert!(unregistered);
     }
 
     #[test]

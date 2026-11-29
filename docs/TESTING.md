@@ -24,10 +24,21 @@ all four connections, then repeats with the same credentials:
 cargo test -p flareway-edge --test live_edge -- --ignored --exact live_graceful_shutdown_and_credential_reuse
 cargo test -p flareway-edge --test live_edge -- --ignored --exact live_quic_graceful_shutdown_and_credential_reuse
 cargo test -p flareway-edge --lib -- --ignored --exact tunnel::tests::live_auto_fallback_after_quic_handshake_rejection
+cargo test -p flareway-edge --lib -- --ignored --exact tunnel::tests::live_auto_fallback_after_udp_packet_drop
 ```
 
-These tests use Cloudflare's real edge. The fallback test deliberately offers an incompatible QUIC ALPN, then
-requires a real HTTP/2 registration and unregister. They remain ignored by the ordinary suite.
+These tests use Cloudflare's real edge. The ALPN fallback test deliberately offers an incompatible QUIC ALPN; the UDP
+packet-drop test silently discards all QUIC Initial UDP datagrams locally while forwarding TCP on the same address to
+the real edge, requiring an automatic HTTP/2 registration and unregister after the QUIC timeout. They remain ignored by
+the ordinary suite.
+
+To reproduce the QUIC vs HTTP/2 comparative throughput and connector CPU benchmark recorded in
+[ADR 010](adr/010-quic-first-transport.md) against account-free quick tunnels, build a release binary and run:
+
+```sh
+cargo build --release --locked --bin flareway
+uv run tools/bench_transport.py --rounds 3
+```
 
 An account-level recovery test starts isolated HTTP and SSH servers, creates one uniquely named
 `flareway-test-` Worker, checks saved-credential reuse without another deployment, injects an unused tunnel UUID

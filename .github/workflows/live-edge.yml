@@ -37,11 +37,14 @@ jobs:
           mkdir -p scratch/ci
           cargo test --locked -p flareway-edge --test live_edge -- \
             --ignored --nocapture --test-threads=1 2>&1 | tee scratch/ci/live-edge.log
-      - name: Verify QUIC-to-HTTP/2 fallback
+      - name: Verify QUIC-to-HTTP/2 fallback (ALPN rejection and silent UDP drop)
         run: |
           cargo test --locked -p flareway-edge --lib -- \
             --ignored --exact tunnel::tests::live_auto_fallback_after_quic_handshake_rejection \
-            --nocapture 2>&1 | tee scratch/ci/fallback.log
+            --nocapture 2>&1 | tee scratch/ci/fallback-alpn.log
+          cargo test --locked -p flareway-edge --lib -- \
+            --ignored --exact tunnel::tests::live_auto_fallback_after_udp_packet_drop \
+            --nocapture 2>&1 | tee scratch/ci/fallback-udp-drop.log
       - name: Retain edge diagnostics
         if: always()
         uses: actions/upload-artifact@v7

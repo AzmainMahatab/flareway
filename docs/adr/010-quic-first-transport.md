@@ -4,6 +4,8 @@
 
 Amended 2026-11-23 (R25): `--edge-ip-version auto` resolves both AAAA and A records with IPv6 first per region and switches to the alternate IP family on a pre-registration transport failure before downgrading a connection from QUIC to HTTP/2; once registered, reconnections keep the working family until a fresh dial fails.
 
+Amended 2026-11-29 (R11): recorded comparative QUIC vs HTTP/2 throughput and connector CPU measurements (`tools/bench_transport.py`) and verified real-edge automatic fallback under silent UDP packet drop (`live_auto_fallback_after_udp_packet_drop`).
+
 ## Decision
 
 `serve`, `quick` and `TunnelConfig::new` default to auto: native QUIC through quinn 0.11.12, with HTTP/2 fallback.
@@ -39,10 +41,9 @@ runtime ClientHooks, while this server owns and dispatches export 0 directly. De
   the control future happen in one poll. Losing that result hid permanent refusals and prevented credential recovery.
 - Endpoint and request-task ownership make cancellation release all resources. Shutdown waits for unregister and
   admitted handlers, with the existing 30 s maximum grace period.
-- QUIC recovers loss independently per stream. Throughput and CPU advantages have not been benchmarked.
+- QUIC recovers loss independently per stream at higher per-MiB connector CPU (~2.2–3.6× HTTP/2 in user space, still ~2.5–3.2% of one logical core at ~3 MiB/s) and ~2 MiB higher RSS; see the R11 measurements below. Use `--protocol http2` when lowest connector CPU, HTTP trailers, or tighter WAN variance on UDP-shaped networks is preferred.
 - Cloudflare's QUIC metadata protocol does not support HTTP trailers. Select HTTP/2 when trailers are required.
-- Automatic fallback handles a failing QUIC path; a silent path waits for the bounded handshake/idle timeout.
-  The CLI's 120 s readiness deadline is unchanged. A process/tunnel restart tries QUIC again.
+- Automatic fallback handles a failing QUIC path; a silent UDP packet-drop path waits for Quinn's 5 s idle timeout and falls back to HTTP/2 in ~5.7 s total, well inside the CLI's 120 s readiness deadline. A process/tunnel restart tries QUIC again.
 
 ## Sources and validation
 
@@ -55,6 +56,29 @@ Loopback QUIC tests use quinn with generated, trusted test certificates and real
 read cancellation, abnormal/normal control closure and response resets. Pure wire tests cover bounds, invalid
 metadata, duplicate fields, repeated headers, binary header values and configuration acknowledgements.
 
-Real-edge verification and remaining limits are recorded in [docs/roadmap/phases.md](../roadmap/phases.md) (phase 7). The fallback experiment
-offers an incompatible ALPN to the real edge; it does not claim to reproduce a firewall dropping UDP packets.
-The phase-6 real browser OTP login is retained as prior evidence; this phase's auth-mode test sends no mail.
+Real-edge verification history is recorded in [docs/roadmap/phases.md](../roadmap/phases.md) (phase 7). The phase-6
+real browser OTP login is retained as prior evidence; phase-7's auth-mode test sends no mail.
+
+### R11 measurements (2026-11-29)
+
+**Silent UDP packet-drop fallback:** `flareway_edge::tunnel::tests::live_auto_fallback_after_udp_packet_drop` binds a
+loopback UDP blackhole and a transparent TCP relay to a discovered real Cloudflare edge on the same address, then runs
+`ProtocolMode::Auto` without altering ALPN. Against `198.41.192.7:7844` (`dac02`), the UDP blackhole received and
+silently dropped **6** QUIC Initial packets (≥ 1200 bytes each, no ICMP or TLS alert); Quinn timed out after its 5 s
+idle timeout and `Keeper` automatically registered over HTTP/2 in **5.70 s** total wall time, then unregistered
+cleanly on shutdown. Both ALPN-rejection (`live_auto_fallback_after_quic_handshake_rejection`) and silent UDP-drop
+(`live_auto_fallback_after_udp_packet_drop`) fallback checks run in `.github/workflows/live-edge.yml`.
+
+**Comparative throughput and connector CPU:** measured with `uv run tools/bench_transport.py --rounds 3 --download-mib 16 --upload-mib 8 --concurrent-streams 8 --concurrent-mib 2` using the optimized release binary (`flareway` release profile) on Windows 11 x64 (`Windows-11-10.0.26100-SP0`, 20 logical CPUs) over real account-free Cloudflare quick tunnels (4/4 HA connections each; QUIC colos `dac02, sin07, sin11`, HTTP/2 colos `dac02, sin14, sin22`). Both tunnels warmed up in parallel and ran 3 interleaved rounds (`Q→H, H→Q, Q→H`) strictly one protocol at a time, with SHA-256 verification on every transfer (240 MiB total across 18 transfers; process user+system CPU and RSS sampled via `psutil` on the `flareway quick` connector process):
+
+| Workload (per round, SHA-256 verified) | QUIC median (min–max) | HTTP/2 median (min–max) | QUIC CPU ms/MiB (median, % core) | HTTP/2 CPU ms/MiB (median, % core) | Peak RSS (QUIC / H2) |
+|---|---:|---:|---:|---:|---:|
+| Single-stream download (16 MiB) | 2.99 MiB/s (2.39–3.29) | 3.19 MiB/s (3.19–3.28) | 10.74 ms/MiB (3.2%) | 4.88 ms/MiB (1.6%) | 24.1 / 21.8 MiB |
+| Single-stream upload (8 MiB) | 2.59 MiB/s (1.16–2.79) | 1.83 MiB/s (1.80–2.63) | 11.72 ms/MiB (2.5%) | 3.91 ms/MiB (0.7%) | 24.2 / 22.2 MiB |
+| Concurrent download (8 × 2 MiB = 16 MiB) | 1.59 MiB/s (1.49–1.75) | 2.04 MiB/s (1.94–2.04) | 17.58 ms/MiB (2.6%) | 4.88 ms/MiB (1.0%) | 24.0 / 21.8 MiB |
+
+Observations:
+
+- Over this WAN path (~3.2 MiB/s ceiling), single-stream download throughput is comparable (2.99 vs 3.19 MiB/s median; both peaked near 3.29 MiB/s), QUIC achieved higher median single-stream upload throughput (2.59 vs 1.83 MiB/s, with wider variance), and HTTP/2 achieved tighter variance and higher aggregate throughput on 8-way concurrent 2 MiB downloads (2.04 vs 1.59 MiB/s).
+- QUIC uses ~2.2–3.6× more connector CPU per MiB (10.7–17.6 vs 3.9–4.9 ms/MiB) and ~2 MiB higher RSS (24.2 vs 22.2 MiB) because `quinn` handles packetization, congestion control, loss recovery, and UDP datagram I/O in user space rather than offloading TCP segmentation and congestion control to the OS kernel. Absolute connector CPU remains small (2.5–3.2% of one logical core).
+- Keeping `auto` (QUIC first with ~5.7 s silent-UDP-drop fallback to HTTP/2) remains sound; `--protocol http2` stays available when minimizing connector CPU or avoiding UDP-shaped WAN paths matters most.
