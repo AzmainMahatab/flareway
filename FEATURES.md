@@ -79,5 +79,4 @@
 
 ## Planned
 
-See [ROADMAP.md](ROADMAP.md) for the full list. Highlights:
-- Publish `v0.1.0` with attested release archives and complete release-archive install documentation.
+See [ROADMAP.md](ROADMAP.md) for the full list. All planned v0.1.0 items are complete; `[?] R8` remains parked pending reproduction evidence.
