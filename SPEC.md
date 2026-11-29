@@ -303,7 +303,7 @@ the cancellation path used by Ctrl-C; it does not inject a Windows console signa
 
 ## Wire contract with the edge
 
-The connector follows `cloudflared` 2026.11.1 (commit `518d7f7969b764df628bb4b1088f0f154901dc4e`).
+The connector follows `cloudflared` 2026.11.2 (commit `ead8b814f22d9014581c8de40be8b175426d5e86`).
 See ARCHITECTURE.md, ADR 010 and docs/research/feasibility.md §4.
 
 **Deviations, all deliberate:**

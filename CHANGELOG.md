@@ -9,7 +9,7 @@ First release candidate (0.1.0).
 
 ### Added
 
-- Native Cloudflare Tunnel connector (QUIC first with HTTP/2 fallback) without `cloudflared`.
+- Native Cloudflare Tunnel connector (QUIC first with HTTP/2 fallback, per-connection UDP port reuse, `1232`/`1252` initial MTU, zero-copy QUIC response writes, and active-QUIC sibling fallback guard) without `cloudflared`.
 - Repeatable HTTP path-prefix routing on `serve` and `quick`: `--http [PREFIX=]ADDR` (preserving request paths) and
   `--http-strip PREFIX=ADDR` (stripping `PREFIX`, setting `X-Forwarded-Prefix` and rejecting dot-segments with `400`),
   with longest-prefix matching, reserved `/.flareway`/`/.cloudflared` isolation, and `404` when no `/` route is configured.

@@ -4,13 +4,18 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio_util::io::poll_read_buf;
 
 use crate::h2io::{H2Reader, H2Writer};
 use crate::{h2io, headers, quic_wire};
+
+// Why: matches 64 KiB socket/proxy streaming chunks so Quinn can coalesce ready frames directly into
+// BytesMut spare capacity without zero-initializing stack buffers or copying slices on every poll.
+const QUIC_BODY_READ_CHUNK: usize = 64 * 1024;
 
 pub enum EdgeBody {
     Http2(h2io::EdgeBody),
@@ -19,6 +24,7 @@ pub enum EdgeBody {
 
 pub struct QuicBody {
     recv: quinn::RecvStream,
+    buf: BytesMut,
     finished: bool,
 }
 
@@ -30,7 +36,7 @@ impl EdgeBody {
 
     #[must_use]
     pub fn quic(recv: quinn::RecvStream) -> Self {
-        Self::Quic(QuicBody { recv, finished: false })
+        Self::Quic(QuicBody { recv, buf: BytesMut::new(), finished: false })
     }
 
     #[must_use]
@@ -55,19 +61,17 @@ impl Body for EdgeBody {
                 if body.finished {
                     return Poll::Ready(None);
                 }
-                // Why: bounds each origin body frame to Tokio's conventional copy buffer size.
-                let mut bytes = [0; 8 * 1024];
-                let mut buf = ReadBuf::new(&mut bytes);
-                match std::task::ready!(Pin::new(&mut body.recv).poll_read(cx, &mut buf)) {
+                body.buf.reserve(QUIC_BODY_READ_CHUNK);
+                match std::task::ready!(poll_read_buf(Pin::new(&mut body.recv), cx, &mut body.buf)) {
                     Err(err) => {
                         body.finished = true;
                         Poll::Ready(Some(Err(err)))
                     }
-                    Ok(()) if buf.filled().is_empty() => {
+                    Ok(0) => {
                         body.finished = true;
                         Poll::Ready(None)
                     }
-                    Ok(()) => Poll::Ready(Some(Ok(Frame::data(Bytes::copy_from_slice(buf.filled()))))),
+                    Ok(_) => Poll::Ready(Some(Ok(Frame::data(body.buf.split().freeze())))),
                 }
             }
         }
@@ -113,6 +117,11 @@ impl QuicWriter {
     pub(crate) fn new(send: quinn::SendStream) -> Self {
         Self { send, finished: false }
     }
+
+    async fn send_bytes(&mut self, data: Bytes) -> io::Result<()> {
+        // Why: `write_chunk` transfers `Bytes` ownership straight to Quinn without copying into a fresh buffer.
+        self.send.write_chunk(data).await.map_err(io::Error::from)
+    }
 }
 
 impl Drop for QuicWriter {
@@ -149,7 +158,7 @@ impl EdgeWriter {
     pub async fn send_bytes(&mut self, data: Bytes) -> io::Result<()> {
         match self {
             Self::Http2(writer) => writer.send_bytes(data).await,
-            Self::Quic(writer) => AsyncWriteExt::write_all(writer, &data).await,
+            Self::Quic(writer) => writer.send_bytes(data).await,
         }
     }
 

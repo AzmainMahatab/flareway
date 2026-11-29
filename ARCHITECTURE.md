@@ -30,7 +30,7 @@
 | `tls` | Cloudflare Origin CA plus Mozilla roots; HTTP/2 SNI `h2.cftunnel.com`; QUIC TLS 1.3, SNI `quic.cftunnel.com`, ALPN `argotunnel` | `tlsconfig/`, `connection/protocol.go` |
 | `connection` | One edge connection: dial, TLS, HTTP/2 **server** handshake, stream dispatch, registration and graceful drain | `connection/http2.go`, `connection/control.go` |
 | `rpc` | Sequential registration RPC and a bounded-lifetime QUIC configuration RPC server exporting capability 0; unsupported interfaces are refused. Frame decoding is cancel-safe. | go-capnp `rpc`, `tunnelrpc/quic/cloudflared_server.go` |
-| `quic_connection` | UDP endpoint ownership, registration on the first outbound stream, edge stream admission and graceful drain | `connection/quic_connection.go` |
+| `quic_connection` | UDP endpoint ownership (with per-keeper ephemeral port reuse and `1232`/`1252` initial MTU), registration on the first outbound stream, edge stream admission, RAII active-QUIC tracking and graceful drain | `connection/quic_connection.go` |
 | `quic_wire` | Pure request parsing/response encoding plus bounded stream framing for signatures, version and metadata | `tunnelrpc/quic/`, `connection/quic_connection.go` |
 | `transport` | Typed body/reader/writer/responder variants shared by origin services; QUIC abort resets and independent half-close | `httpResponseAdapter`, `quic/safe_stream.go` |
 | `registration` | `RegistrationServer.registerConnection` and `unregisterConnection` | `tunnelrpc/registration_client.go` |

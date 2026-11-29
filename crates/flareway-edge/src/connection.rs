@@ -5,6 +5,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -55,6 +56,7 @@ pub(crate) struct Connector {
     pub credentials: Arc<TunnelCredentials>,
     pub identity: Arc<ClientIdentity>,
     pub ingress: Arc<Ingress>,
+    pub active_quic: Arc<AtomicUsize>,
 }
 
 pub(crate) struct Dial {
@@ -90,13 +92,16 @@ impl Connector {
     pub(crate) async fn run(
         &self,
         dial: &Dial,
+        quic_endpoint: &mut crate::quic_connection::EndpointSlot,
         events: &mpsc::UnboundedSender<TunnelEvent>,
         shutdown: &CancellationToken,
     ) -> ConnectionEnd {
         let mut registered = false;
         let result = match self.protocol {
             Protocol::Http2 => self.serve(dial, &mut registered, events, shutdown).await,
-            Protocol::Quic => crate::quic_connection::serve(self, dial, &mut registered, events, shutdown).await,
+            Protocol::Quic => {
+                crate::quic_connection::serve(self, dial, quic_endpoint, &mut registered, events, shutdown).await
+            }
         };
         ConnectionEnd { registered, result }
     }
@@ -392,11 +397,13 @@ mod tests {
             }),
             identity: Arc::new(ClientIdentity::for_this_process()),
             ingress: Arc::new(Ingress::default()),
+            active_quic: Arc::new(AtomicUsize::new(0)),
         };
         let shutdown = CancellationToken::new();
         let (events, _) = mpsc::unbounded_channel();
         let dial = Dial { conn_index: 0, edge, previous_attempts: 0 };
-        let running = connector.run(&dial, &events, &shutdown);
+        let mut quic_endpoint = crate::quic_connection::EndpointSlot::default();
+        let running = connector.run(&dial, &mut quic_endpoint, &events, &shutdown);
         tokio::pin!(running);
         let (mut tcp, _) = tokio::select! {
             accepted = listener.accept() => accepted.expect("connector connected"),

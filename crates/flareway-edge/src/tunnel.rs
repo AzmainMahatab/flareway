@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -89,12 +90,14 @@ pub async fn run(
         return Err(EdgeError::InvalidConfig("at least one HA connection is required"));
     }
     let protocol = config.protocol.initial();
+    let active_quic = Arc::new(AtomicUsize::new(0));
     let connector = Arc::new(Connector {
         tls: edge_client_config(protocol),
         protocol,
         credentials: Arc::new(config.credentials),
         identity: Arc::new(ClientIdentity::for_this_process()),
         ingress: Arc::new(config.ingress),
+        active_quic: Arc::clone(&active_quic),
     });
     let fallback = (config.protocol == ProtocolMode::Auto).then(|| {
         Arc::new(Connector {
@@ -103,6 +106,7 @@ pub async fn run(
             credentials: Arc::clone(&connector.credentials),
             identity: Arc::clone(&connector.identity),
             ingress: Arc::clone(&connector.ingress),
+            active_quic: Arc::clone(&active_quic),
         })
     });
     let stop = shutdown.child_token();
@@ -111,6 +115,8 @@ pub async fn run(
         let keeper = Keeper {
             connector: Arc::clone(&connector),
             fallback: fallback.clone(),
+            active_quic: Arc::clone(&active_quic),
+            quic_endpoint: crate::quic_connection::EndpointSlot::default(),
             policy: DialPolicy::undiscovered(conn_index, config.protocol),
             ip_version: config.ip_version,
             conn_index,
@@ -140,6 +146,8 @@ pub async fn run(
 struct Keeper {
     connector: Arc<Connector>,
     fallback: Option<Arc<Connector>>,
+    active_quic: Arc<AtomicUsize>,
+    quic_endpoint: crate::quic_connection::EndpointSlot,
     policy: DialPolicy,
     ip_version: IpVersion,
     conn_index: u8,
@@ -173,7 +181,7 @@ impl Keeper {
                 edge: self.policy.current(),
                 previous_attempts: self.policy.previous_attempts(),
             };
-            let end = self.connector.run(&dial, &self.events, &self.stop).await;
+            let end = self.connector.run(&dial, &mut self.quic_endpoint, &self.events, &self.stop).await;
             if self.stop.is_cancelled() {
                 return Ok(());
             }
@@ -182,7 +190,8 @@ impl Keeper {
                 Err(err) if !err.is_retryable() => return Err(err),
                 Err(err) => err,
             };
-            match self.policy.on_connection_end(end.registered, &err) {
+            let other_quic_active = self.active_quic.load(Ordering::Acquire) > 0;
+            match self.policy.on_connection_end(end.registered, &err, other_quic_active) {
                 NextAction::SwitchFamily { from, to } => {
                     info!(
                         conn_index = self.conn_index,
@@ -194,6 +203,7 @@ impl Keeper {
                 }
                 NextAction::SwitchToHttp2 => {
                     warn!(conn_index = self.conn_index, %err, "QUIC unavailable; switching this connection to HTTP/2");
+                    self.quic_endpoint.clear();
                     self.connector =
                         self.fallback.take().expect("invariant: SwitchToHttp2 only fires when fallback exists");
                     // Why: retry the same edge over TCP before changing addresses; the UDP path may be blocked.
@@ -289,7 +299,7 @@ impl DialPolicy {
         self.failures
     }
 
-    fn on_connection_end(&mut self, registered: bool, err: &EdgeError) -> NextAction {
+    fn on_connection_end(&mut self, registered: bool, err: &EdgeError, other_quic_active: bool) -> NextAction {
         if registered {
             // Why: once a connection has registered, keep its working family on reconnect until a fresh dial fails.
             self.failures = 1;
@@ -304,7 +314,9 @@ impl DialPolicy {
                 self.stage = FallbackStage::AlternateFamilyTried;
                 return NextAction::SwitchFamily { from, to };
             }
-            if self.has_protocol_fallback {
+            // Why: when sibling HA connections are currently active on QUIC, keep this keeper on QUIC and rotate
+            // edge addresses rather than permanently downgrading one connection on a single-IP glitch.
+            if self.has_protocol_fallback && !other_quic_active {
                 self.has_protocol_fallback = false;
                 self.addresses.reset_for_protocol_fallback();
                 self.stage = FallbackStage::TryAlternateFamily;
@@ -498,6 +510,8 @@ mod tests {
         let keeper = Keeper {
             connector,
             fallback: Some(fallback),
+            active_quic: Arc::new(AtomicUsize::new(0)),
+            quic_endpoint: crate::quic_connection::EndpointSlot::default(),
             policy: DialPolicy::with_edges(edges, 0, ProtocolMode::Auto),
             ip_version: IpVersion::V4,
             conn_index: 0,
@@ -546,12 +560,14 @@ mod tests {
         let identity = Arc::new(ClientIdentity::for_this_process());
         let mut tls = (*edge_client_config(Protocol::Quic)).clone();
         tls.alpn_protocols = vec![b"flareway-test-incompatible".to_vec()];
+        let active_quic = Arc::new(AtomicUsize::new(0));
         let connector = Arc::new(Connector {
             tls: Arc::new(tls),
             protocol: Protocol::Quic,
             credentials: Arc::clone(&credentials),
             identity: Arc::clone(&identity),
             ingress: Arc::clone(&ingress),
+            active_quic: Arc::clone(&active_quic),
         });
         let fallback = Arc::new(Connector {
             tls: edge_client_config(Protocol::Http2),
@@ -559,6 +575,7 @@ mod tests {
             credentials,
             identity,
             ingress,
+            active_quic,
         });
         let _location = assert_live_fallback_to_http2(edges, connector, fallback, deadline).await;
     }
@@ -637,12 +654,14 @@ mod tests {
         let credentials = Arc::new(quick.credentials);
         let ingress = Arc::new(Ingress::default());
         let identity = Arc::new(ClientIdentity::for_this_process());
+        let active_quic = Arc::new(AtomicUsize::new(0));
         let connector = Arc::new(Connector {
             tls: edge_client_config(Protocol::Quic),
             protocol: Protocol::Quic,
             credentials: Arc::clone(&credentials),
             identity: Arc::clone(&identity),
             ingress: Arc::clone(&ingress),
+            active_quic: Arc::clone(&active_quic),
         });
         let fallback = Arc::new(Connector {
             tls: edge_client_config(Protocol::Http2),
@@ -650,6 +669,7 @@ mod tests {
             credentials,
             identity,
             ingress,
+            active_quic,
         });
 
         let started = Instant::now();
@@ -779,14 +799,17 @@ mod tests {
         assert_eq!(policy.current(), "[2606:4700::1]:7844".parse().expect("v6_0"));
 
         assert_eq!(
-            policy.on_connection_end(false, &unreachable()),
+            policy.on_connection_end(false, &unreachable(), false),
             NextAction::SwitchFamily { from: IpFamily::V6, to: IpFamily::V4 }
         );
         assert_eq!(policy.current(), "198.41.192.10:7844".parse().expect("v4_0"));
         assert!(!policy.exhausted());
 
         // After IPv4 registers, a later disconnect reconnects on IPv4 rather than retrying unreachable IPv6.
-        assert_eq!(policy.on_connection_end(true, &EdgeError::Timeout("idle")), NextAction::WaitRetry { failures: 1 });
+        assert_eq!(
+            policy.on_connection_end(true, &EdgeError::Timeout("idle"), false),
+            NextAction::WaitRetry { failures: 1 }
+        );
         assert_eq!(policy.current(), "198.41.192.20:7844".parse().expect("v4_1"));
     }
 
@@ -794,12 +817,15 @@ mod tests {
     fn dual_stack_ipv4_host_with_blocked_udp_switches_family_then_falls_back_to_http2_on_ipv4() {
         let mut policy = DialPolicy::with_edges(dual_edges(&[1], &[10]), 0, ProtocolMode::Auto);
         assert_eq!(
-            policy.on_connection_end(false, &unreachable()),
+            policy.on_connection_end(false, &unreachable(), false),
             NextAction::SwitchFamily { from: IpFamily::V6, to: IpFamily::V4 }
         );
         assert_eq!(policy.current(), "198.41.192.10:7844".parse().expect("v4_0"));
 
-        assert_eq!(policy.on_connection_end(false, &EdgeError::Timeout("QUIC blocked")), NextAction::SwitchToHttp2);
+        assert_eq!(
+            policy.on_connection_end(false, &EdgeError::Timeout("QUIC blocked"), false),
+            NextAction::SwitchToHttp2
+        );
         assert_eq!(policy.current(), "198.41.192.10:7844".parse().expect("same v4 edge over TCP"));
     }
 
@@ -809,18 +835,18 @@ mod tests {
         assert_eq!(policy.current(), "[2606:4700::1]:7844".parse().expect("v6_0"));
 
         assert_eq!(
-            policy.on_connection_end(false, &EdgeError::Timeout("QUIC blocked")),
+            policy.on_connection_end(false, &EdgeError::Timeout("QUIC blocked"), false),
             NextAction::SwitchFamily { from: IpFamily::V6, to: IpFamily::V4 }
         );
         assert_eq!(policy.current(), "198.41.192.10:7844".parse().expect("v4_0"));
         assert!(!policy.exhausted());
 
-        assert_eq!(policy.on_connection_end(false, &unreachable()), NextAction::SwitchToHttp2);
+        assert_eq!(policy.on_connection_end(false, &unreachable(), false), NextAction::SwitchToHttp2);
         assert_eq!(policy.current(), "198.41.192.10:7844".parse().expect("v4_0"));
         assert!(!policy.exhausted());
 
         assert_eq!(
-            policy.on_connection_end(false, &unreachable()),
+            policy.on_connection_end(false, &unreachable(), false),
             NextAction::SwitchFamily { from: IpFamily::V4, to: IpFamily::V6 }
         );
         assert_eq!(policy.current(), "[2606:4700::1]:7844".parse().expect("v6_0 over HTTP/2"));
@@ -830,26 +856,47 @@ mod tests {
     #[test]
     fn single_family_auto_switches_directly_to_http2_on_first_transport_error() {
         let mut policy = DialPolicy::with_edges(edges(&[1, 2]), 0, ProtocolMode::Auto);
-        assert_eq!(policy.on_connection_end(false, &EdgeError::Timeout("QUIC blocked")), NextAction::SwitchToHttp2);
+        assert_eq!(
+            policy.on_connection_end(false, &EdgeError::Timeout("QUIC blocked"), false),
+            NextAction::SwitchToHttp2
+        );
         assert_eq!(policy.current(), "127.0.0.1:7844".parse().expect("same address"));
+    }
+
+    #[test]
+    fn active_quic_sibling_prevents_single_connection_downgrade_until_all_quic_drop() {
+        let mut policy = DialPolicy::with_edges(edges(&[1, 2]), 0, ProtocolMode::Auto);
+        // While another HA connection is active on QUIC, a single-edge timeout rotates IP on QUIC instead of downgrading.
+        assert_eq!(
+            policy.on_connection_end(false, &EdgeError::Timeout("transient edge drop"), true),
+            NextAction::WaitRetry { failures: 1 }
+        );
+        assert_eq!(policy.current(), "127.0.0.2:7844".parse().expect("rotated on QUIC"));
+
+        // Once no sibling is active on QUIC (e.g. network roamed behind a UDP firewall), HTTP/2 fallback fires.
+        assert_eq!(
+            policy.on_connection_end(false, &EdgeError::Timeout("UDP blocked"), false),
+            NextAction::SwitchToHttp2
+        );
+        assert_eq!(policy.current(), "127.0.0.2:7844".parse().expect("same edge over HTTP/2"));
     }
 
     #[test]
     fn network_roam_after_registration_switches_to_alternate_family_on_pre_registration_failure() {
         let mut policy = DialPolicy::with_edges(dual_edges(&[1, 2], &[10, 20]), 0, ProtocolMode::Quic);
         assert_eq!(
-            policy.on_connection_end(false, &unreachable()),
+            policy.on_connection_end(false, &unreachable(), false),
             NextAction::SwitchFamily { from: IpFamily::V6, to: IpFamily::V4 }
         );
         assert_eq!(
-            policy.on_connection_end(true, &EdgeError::Timeout("dropped")),
+            policy.on_connection_end(true, &EdgeError::Timeout("dropped"), false),
             NextAction::WaitRetry { failures: 1 }
         );
         assert_eq!(policy.current(), "198.41.192.20:7844".parse().expect("v4_1"));
 
         // Host roamed off IPv4: pre-registration dial fails and switches straight back to IPv6.
         assert_eq!(
-            policy.on_connection_end(false, &unreachable()),
+            policy.on_connection_end(false, &unreachable(), false),
             NextAction::SwitchFamily { from: IpFamily::V4, to: IpFamily::V6 }
         );
         assert_eq!(policy.current(), "[2606:4700::2]:7844".parse().expect("v6_1"));
@@ -859,15 +906,15 @@ mod tests {
     fn non_transport_errors_never_switch_protocol_and_rotate_across_families_after_exhausting_one() {
         let mut policy = DialPolicy::with_edges(dual_edges(&[1, 2], &[10]), 0, ProtocolMode::Auto);
         assert_eq!(
-            policy.on_connection_end(false, &EdgeError::DuplicateConnection),
+            policy.on_connection_end(false, &EdgeError::DuplicateConnection, false),
             NextAction::WaitRetry { failures: 1 }
         );
         assert_eq!(policy.current(), "[2606:4700::2]:7844".parse().expect("v6_1"));
         let refusal = EdgeError::Registration { cause: "busy".into(), retry_after: None, should_retry: true };
-        assert_eq!(policy.on_connection_end(false, &refusal), NextAction::WaitRetry { failures: 2 });
+        assert_eq!(policy.on_connection_end(false, &refusal, false), NextAction::WaitRetry { failures: 2 });
         assert_eq!(policy.current(), "198.41.192.10:7844".parse().expect("v4_0 after v6 exhausted"));
         assert!(!policy.exhausted());
-        assert_eq!(policy.on_connection_end(false, &refusal), NextAction::WaitRetry { failures: 3 });
+        assert_eq!(policy.on_connection_end(false, &refusal, false), NextAction::WaitRetry { failures: 3 });
         assert!(policy.exhausted());
     }
 
@@ -875,11 +922,11 @@ mod tests {
     fn all_addresses_failing_advances_backoff_alternates_families_and_exhausts_without_spinning() {
         let mut policy = DialPolicy::with_edges(dual_edges(&[1], &[10]), 0, ProtocolMode::Quic);
         assert_eq!(
-            policy.on_connection_end(false, &unreachable()),
+            policy.on_connection_end(false, &unreachable(), false),
             NextAction::SwitchFamily { from: IpFamily::V6, to: IpFamily::V4 }
         );
         assert!(!policy.exhausted());
-        assert_eq!(policy.on_connection_end(false, &unreachable()), NextAction::WaitRetry { failures: 1 });
+        assert_eq!(policy.on_connection_end(false, &unreachable(), false), NextAction::WaitRetry { failures: 1 });
         assert!(policy.exhausted());
     }
 

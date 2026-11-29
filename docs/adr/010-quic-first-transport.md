@@ -6,6 +6,8 @@ Amended 2026-11-23 (R25): `--edge-ip-version auto` resolves both AAAA and A reco
 
 Amended 2026-11-29 (R11): recorded comparative QUIC vs HTTP/2 throughput and connector CPU measurements (`tools/bench_transport.py`) and verified real-edge automatic fallback under silent UDP packet drop (`live_auto_fallback_after_udp_packet_drop`).
 
+Amended 2026-11-29 (R33): switched `QuicBody` to 64 KiB `BytesMut` coalescing via `tokio_util::io::poll_read_buf` and `QuicWriter::send_bytes` to zero-copy `quinn::SendStream::write_chunk`, aligned initial QUIC MTU to `1232` (IPv4) / `1252` (IPv6), added per-keeper UDP ephemeral port reuse across reconnects, and guarded single-connection HTTP/2 downgrade while sibling HA connections are active on QUIC.
+
 ## Decision
 
 `serve`, `quick` and `TunnelConfig::new` default to auto: native QUIC through quinn 0.11.12, with HTTP/2 fallback.
