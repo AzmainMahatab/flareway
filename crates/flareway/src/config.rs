@@ -209,17 +209,18 @@ fn parse_http_routes(
     let mut seen = HashSet::with_capacity(raw_routes.len());
     let mut http = Vec::new();
     let mut http_strip = Vec::new();
-    for route in raw_routes {
+    for mut route in raw_routes {
         let prefix: PathPrefix = route.prefix.as_deref().unwrap_or("/").parse()?;
         validate_http_prefix(&prefix)?;
         ensure!(seen.insert(prefix.as_str().to_owned()), "duplicate HTTP route prefix {:?}", prefix.as_str());
+        route.origin.resolve_relative_to(base_dir);
         let host_header = route.host_header.as_deref().map(parse_host_header).transpose()?;
         let ca_file = resolve_opt_path(route.ca_file, base_dir, "http.ca_file")?;
         let origin_server_name = route.origin_server_name.as_deref().map(parse_origin_server_name).transpose()?;
-        if !route.origin.is_https() {
+        if !route.origin.is_tls() {
             ensure!(
                 !route.no_tls_verify && ca_file.is_none() && origin_server_name.is_none(),
-                "HTTP route {:?} sets TLS options (no_tls_verify/ca_file/origin_server_name) on a non-HTTPS origin",
+                "HTTP route {:?} sets TLS options (no_tls_verify/ca_file/origin_server_name) on a non-TLS origin",
                 prefix.as_str()
             );
         }
@@ -368,19 +369,38 @@ prefix = "/alt"
 origin = "https://localhost:9443"
 strip_prefix = true
 no_tls_verify = true
+
+[[http]]
+prefix = "/sock"
+origin = "unix:/run/app.sock"
+
+[[http]]
+prefix = "/sock-tls"
+origin = "unix+tls:./run/tls.sock"
+no_tls_verify = true
 "#;
-        let parsed = parse_serve_config(ok_doc, dir.path()).expect("valid https routes");
-        assert_eq!(parsed.http.len(), 1);
-        assert!(parsed.http[0].origin.is_https());
+        let parsed = parse_serve_config(ok_doc, dir.path()).expect("valid https/unix routes");
+        assert_eq!(parsed.http.len(), 3);
+        assert!(parsed.http[0].origin.is_tls());
         assert_eq!(parsed.http[0].host_header.as_ref().map(http::HeaderValue::as_bytes), Some(&b"app.local:8443"[..]));
         assert_eq!(parsed.http[0].ca_file, Some(dir.path().join("./certs/dev-ca.pem")));
         assert_eq!(parsed.http[0].origin_server_name.as_deref(), Some("app.local"));
+        assert_eq!(parsed.http[1].origin.display_address(), "unix:/run/app.sock");
+        assert!(parsed.http[1].origin.is_unix());
+        assert!(!parsed.http[1].origin.is_tls());
+        assert!(parsed.http[2].origin.is_unix());
+        assert!(parsed.http[2].origin.is_tls());
+        assert_eq!(
+            parsed.http[2].origin.display_address(),
+            format!("unix+tls:{}", dir.path().join("./run/tls.sock").display())
+        );
         assert_eq!(parsed.http_strip.len(), 1);
         assert!(parsed.http_strip[0].0.no_tls_verify);
 
         for bad in [
             "[[http]]\norigin = 8080\nno_tls_verify = true\n",
             "[[http]]\norigin = \"http://127.0.0.1:8080\"\nca_file = \"./ca.pem\"\n",
+            "[[http]]\norigin = \"unix:/run/app.sock\"\nno_tls_verify = true\n",
             "[[http]]\norigin = 8080\norigin_server_name = \"app.local\"\n",
             "[[http]]\norigin = \"https://127.0.0.1:8443\"\nno_tls_verify = true\nca_file = \"./ca.pem\"\n",
             "[[http]]\norigin = 8080\nhost_header = \"bad host\"\n",

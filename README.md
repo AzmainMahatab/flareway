@@ -41,6 +41,9 @@ flareway serve --name app --http 3000 --http /api=https://127.0.0.1:8443 --http-
 
 # Override the Host header for dev servers enforcing Host allowlists (Vite, Django, Rails)
 flareway quick --http 5173 --http-host-header localhost:5173
+
+# Expose a Unix domain socket HTTP service directly on Linux/macOS (also supports `unix+tls:/path`)
+flareway serve --name app --http unix:/run/gunicorn.sock
 ```
 
 - The first run deploys a tiny relay Worker at `https://mybox.<your-subdomain>.workers.dev`.

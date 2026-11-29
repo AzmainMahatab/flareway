@@ -37,7 +37,8 @@
 - **HTTP reverse proxy:**
   - multiple path-prefix origins via `--http [PREFIX=]ADDR` (preserving request paths) and `--http-strip PREFIX=ADDR`
     (stripping prefixes, setting `X-Forwarded-Prefix`, and rejecting dot-segments with `400`);
-  - `http://` and `https://` local origins (verified against OS trust roots by default, with opt-in
+  - `http://`, `https://`, `unix:/path`, and `unix+tls:/path` local origins (Unix domain sockets on Linux/macOS with
+    explicit unsupported-platform errors on Windows; TLS verified against OS trust roots by default, with opt-in
     `--http-no-tls-verify`, `--http-ca-file PATH`, and `--http-origin-server-name NAME`, or per-route equivalents in
     `[[http]]`);
   - streaming bodies both ways; HTTP trailers with `--protocol http2`;

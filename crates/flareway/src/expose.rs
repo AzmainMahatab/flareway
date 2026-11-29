@@ -195,22 +195,22 @@ pub struct AnnouncementSecrets {
 
 #[derive(Args, Default)]
 pub struct ExposeArgs {
-    /// Local HTTP/HTTPS server to expose as [PREFIX=]TARGET (port, host:port, http://..., or https://...); repeat for multiple routes.
+    /// Local HTTP/HTTPS/Unix origin to expose as [PREFIX=]TARGET (port, host:port, `http://...`, `https://...`, `unix:/path`, or `unix+tls:/path`); repeat for multiple routes.
     #[arg(long, value_name = "[PREFIX=]TARGET")]
     pub http: Vec<HttpRoute>,
-    /// Local HTTP/HTTPS server to expose as PREFIX=TARGET, stripping PREFIX before forwarding and setting X-Forwarded-Prefix.
+    /// Local HTTP/HTTPS/Unix origin to expose as PREFIX=TARGET, stripping PREFIX before forwarding and setting X-Forwarded-Prefix.
     #[arg(long = "http-strip", value_name = "PREFIX=TARGET")]
     pub http_strip: Vec<StrippedHttpRoute>,
-    /// Override the HTTP `Host` header sent to local HTTP/HTTPS origins (e.g. `localhost:3000`).
+    /// Override the HTTP `Host` header sent to local HTTP/HTTPS/Unix origins (e.g. `localhost:3000`).
     #[arg(long = "http-host-header", value_name = "HOST", value_parser = parse_host_header)]
     pub http_host_header: Option<HeaderValue>,
-    /// Disable TLS certificate verification for local `https://` origins (for self-signed local dev certs).
+    /// Disable TLS certificate verification for local `https://` or `unix+tls:` origins (for self-signed local dev certs).
     #[arg(long = "http-no-tls-verify", conflicts_with = "http_ca_file")]
     pub http_no_tls_verify: bool,
-    /// PEM CA certificate bundle to trust for local `https://` origins.
+    /// PEM CA certificate bundle to trust for local `https://` or `unix+tls:` origins.
     #[arg(long = "http-ca-file", value_name = "PATH", conflicts_with = "http_no_tls_verify")]
     pub http_ca_file: Option<PathBuf>,
-    /// Override TLS SNI server name for local `https://` origins.
+    /// Override TLS SNI server name for local `https://` or `unix+tls:` origins.
     #[arg(long = "http-origin-server-name", value_name = "HOST", value_parser = parse_origin_server_name)]
     pub http_origin_server_name: Option<String>,
     /// Local SSH server to expose, as a port or host:port.
@@ -249,7 +249,7 @@ impl ExposeArgs {
                 if let Some(host) = &self.http_host_header {
                     route.host_header = Some(host.clone());
                 }
-                if route.origin.is_https() {
+                if route.origin.is_tls() {
                     if self.http_no_tls_verify {
                         route.no_tls_verify = true;
                         route.ca_file = None;
@@ -290,12 +290,11 @@ impl ExposeArgs {
         if let Some(sni) = &self.http_origin_server_name {
             validate_origin_server_name(sni)?;
         }
-        let has_https =
-            self.http.iter().chain(self.http_strip.iter().map(|s| &s.0)).any(|route| route.origin.is_https());
+        let has_tls = self.http.iter().chain(self.http_strip.iter().map(|s| &s.0)).any(|route| route.origin.is_tls());
         if self.http_no_tls_verify || self.http_ca_file.is_some() || self.http_origin_server_name.is_some() {
             anyhow::ensure!(
-                has_https,
-                "--http-no-tls-verify, --http-ca-file and --http-origin-server-name require at least one https:// origin"
+                has_tls,
+                "--http-no-tls-verify, --http-ca-file and --http-origin-server-name require at least one https:// or unix+tls: origin"
             );
         }
         let mut seen_http = HashSet::with_capacity(self.http.len() + self.http_strip.len());
@@ -307,10 +306,18 @@ impl ExposeArgs {
                     "--http-strip requires a non-root path prefix (use --http for \"/\")"
                 );
             }
-            if !route.origin.is_https() {
+            #[cfg(not(unix))]
+            if route.origin.is_unix() {
+                anyhow::bail!(
+                    "HTTP route {:?} uses Unix domain socket origin {:?}, which is only supported on Unix (Linux/macOS)",
+                    route.prefix.as_str(),
+                    route.origin.display_address()
+                );
+            }
+            if !route.origin.is_tls() {
                 anyhow::ensure!(
                     !route.no_tls_verify && route.ca_file.is_none() && route.origin_server_name.is_none(),
-                    "HTTP route {:?} uses TLS options (no_tls_verify/ca_file/origin_server_name) on a non-HTTPS origin",
+                    "HTTP route {:?} uses TLS options (no_tls_verify/ca_file/origin_server_name) on a non-TLS origin",
                     route.prefix.as_str()
                 );
             }
@@ -369,7 +376,7 @@ impl ExposeArgs {
                 ingress.route(path, tcp_service(route.origin.socket_address(), tcp_route, sessions, e2e_key.cloned()));
         }
         for route in self.http_routes() {
-            let tls = if route.origin.is_https() {
+            let tls = if route.origin.is_tls() {
                 let ca_pem = match &route.ca_file {
                     Some(path) => {
                         let bytes = read_bounded(
@@ -400,7 +407,14 @@ impl ExposeArgs {
                 host_header: route.host_header,
                 tls,
             };
-            let origin = HttpOrigin::with_options(route.origin.authority().clone(), options)?;
+            let origin = match &route.origin {
+                HttpOriginTarget::Http(addr) | HttpOriginTarget::Https(addr) => {
+                    HttpOrigin::with_options(addr.authority().clone(), options)?
+                }
+                HttpOriginTarget::Unix(path) | HttpOriginTarget::UnixTls(path) => {
+                    HttpOrigin::with_unix_options(path.clone(), options)?
+                }
+            };
             if route.prefix.is_root() {
                 ingress = ingress.fallback(Service::Http(origin));
             } else {
@@ -514,6 +528,8 @@ mod tests {
             ("/api=8080", "/api", "127.0.0.1:8080", false),
             ("/api=https://127.0.0.1:8443", "/api", "https://127.0.0.1:8443", false),
             ("/api/v2=localhost:9000", "/api/v2", "localhost:9000", false),
+            ("unix:/run/app.sock", "/", "unix:/run/app.sock", false),
+            ("/sock=unix+tls:/run/tls.sock", "/sock", "unix+tls:/run/tls.sock", false),
         ] {
             let route: HttpRoute = input.parse().expect("valid http route");
             assert_eq!(route.prefix.as_str(), expected_prefix, "{input}");
@@ -539,12 +555,12 @@ mod tests {
         .expect("https cli flags");
         https_cli.expose.validate().expect("valid https cli flags");
         let routes = https_cli.expose.http_routes();
-        assert!(routes[0].origin.is_https());
+        assert!(routes[0].origin.is_tls());
         assert!(routes[0].no_tls_verify);
         assert_eq!(routes[0].host_header.as_ref().map(HeaderValue::as_bytes), Some(&b"dev.local:8443"[..]));
         assert_eq!(routes[0].origin_server_name.as_deref(), Some("dev.local"));
 
-        // TLS flags require at least one https:// route; --http-host-header requires an HTTP route.
+        // TLS flags require at least one https:// or unix+tls: route; --http-host-header requires an HTTP route.
         for bad_argv in [
             ["test", "--http", "8080", "--http-no-tls-verify"].as_slice(),
             ["test", "--http", "8080", "--http-origin-server-name", "dev.local"].as_slice(),
@@ -580,6 +596,32 @@ mod tests {
         // Non-reserved prefixes starting with similarly named dot folders stay allowed.
         assert!("/.well-known=8080".parse::<HttpRoute>().is_ok());
         assert!("/.flareway-demo=8080".parse::<HttpRoute>().is_ok());
+    }
+
+    #[test]
+    fn unix_socket_routes_validate_by_platform_and_tls_rules() {
+        let unix_cli =
+            Options::try_parse_from(["test", "--http", "/sock=unix+tls:/run/app.sock", "--http-no-tls-verify"])
+                .expect("unix cli syntax");
+        #[cfg(unix)]
+        {
+            unix_cli.expose.validate().expect("unix socket route valid on unix");
+            let ingress = unix_cli.expose.ingress_with_options(None, None).expect("unix ingress");
+            assert!(matches!(
+                ingress.resolve("/sock/ping"),
+                Service::Http(o) if o.unix_path() == Some(std::path::Path::new("/run/app.sock")) && o.is_https()
+            ));
+        }
+        #[cfg(not(unix))]
+        {
+            let err = unix_cli.expose.validate().expect_err("unix socket route refused on non-unix");
+            assert!(err.to_string().contains("Unix"), "{err}");
+        }
+
+        let plain_unix_with_tls_flag =
+            Options::try_parse_from(["test", "--http", "unix:/run/app.sock", "--http-no-tls-verify"])
+                .expect("syntax ok");
+        assert!(plain_unix_with_tls_flag.expose.validate().is_err());
     }
 
     #[test]

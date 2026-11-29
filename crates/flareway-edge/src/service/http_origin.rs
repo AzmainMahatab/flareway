@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -66,10 +67,11 @@ pub struct HttpOriginOptions {
     pub tls: Option<OriginTlsConfig>,
 }
 
-/// A local HTTP or HTTPS server, reached over HTTP/1.1 (with WebSocket upgrade pass-through).
+/// A local HTTP, HTTPS, or Unix domain socket server, reached over HTTP/1.1 (with WebSocket upgrade pass-through).
 #[derive(Clone)]
 pub struct HttpOrigin {
     authority: Authority,
+    unix_path: Option<PathBuf>,
     is_https: bool,
     strip_prefix: Option<PathPrefix>,
     host_header: Option<HeaderValue>,
@@ -80,6 +82,7 @@ impl std::fmt::Debug for HttpOrigin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpOrigin")
             .field("authority", &self.authority)
+            .field("unix_path", &self.unix_path)
             .field("is_https", &self.is_https)
             .field("strip_prefix", &self.strip_prefix)
             .field("host_header", &self.host_header)
@@ -90,18 +93,50 @@ impl std::fmt::Debug for HttpOrigin {
 impl HttpOrigin {
     #[must_use]
     pub fn new(authority: Authority) -> Self {
-        let client = Client::builder(TokioExecutor::new()).build(OriginConnector::plain());
-        Self { authority, is_https: false, strip_prefix: None, host_header: None, client }
+        let client = Client::builder(TokioExecutor::new()).build(OriginConnector::tcp_plain());
+        Self { authority, unix_path: None, is_https: false, strip_prefix: None, host_header: None, client }
     }
 
     pub fn with_options(authority: Authority, options: HttpOriginOptions) -> Result<Self, EdgeError> {
         let strip_prefix = options.strip_prefix.filter(|prefix| !prefix.is_root());
         let (is_https, connector) = match options.tls {
-            None => (false, OriginConnector::plain()),
-            Some(tls) => (true, OriginConnector::https(&authority, &tls)?),
+            None => (false, OriginConnector::tcp_plain()),
+            Some(tls) => (true, OriginConnector::tcp_https(&authority, &tls)?),
         };
         let client = Client::builder(TokioExecutor::new()).build(connector);
-        Ok(Self { authority, is_https, strip_prefix, host_header: options.host_header, client })
+        Ok(Self { authority, unix_path: None, is_https, strip_prefix, host_header: options.host_header, client })
+    }
+
+    // Why: the Unix implementation consumes both arguments by value; non-Unix builds return an unsupported-platform error.
+    #[cfg_attr(not(unix), allow(clippy::needless_pass_by_value))]
+    pub fn with_unix_options(socket_path: PathBuf, options: HttpOriginOptions) -> Result<Self, EdgeError> {
+        if socket_path.as_os_str().is_empty() {
+            return Err(EdgeError::InvalidConfig("Unix domain socket origin path must not be empty"));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = options;
+            Err(EdgeError::InvalidConfig("Unix domain socket origins are only supported on Unix (Linux/macOS)"))
+        }
+        #[cfg(unix)]
+        {
+            let strip_prefix = options.strip_prefix.filter(|prefix| !prefix.is_root());
+            let (is_https, connector) = match options.tls {
+                None => (false, OriginConnector::unix_plain(socket_path.clone())),
+                Some(tls) => (true, OriginConnector::unix_tls(socket_path.clone(), &tls)?),
+            };
+            let client = Client::builder(TokioExecutor::new()).build(connector);
+            Ok(Self {
+                // Why: Hyper requires a syntactically valid URI authority for its internal pool; each HttpOrigin
+                // owns a dedicated Client, and origin_request sets the wire Host header from the eyeball or host_header.
+                authority: Authority::from_static("localhost"),
+                unix_path: Some(socket_path),
+                is_https,
+                strip_prefix,
+                host_header: options.host_header,
+                client,
+            })
+        }
     }
 
     #[must_use]
@@ -121,6 +156,11 @@ impl HttpOrigin {
     }
 
     #[must_use]
+    pub fn unix_path(&self) -> Option<&Path> {
+        self.unix_path.as_deref()
+    }
+
+    #[must_use]
     pub fn is_https(&self) -> bool {
         self.is_https
     }
@@ -128,6 +168,14 @@ impl HttpOrigin {
     #[must_use]
     pub fn host_header(&self) -> Option<&HeaderValue> {
         self.host_header.as_ref()
+    }
+
+    fn display_target(&self) -> String {
+        if let Some(path) = &self.unix_path {
+            let scheme = if self.is_https { "unix+tls" } else { "unix" };
+            return format!("{scheme}:{}", path.display());
+        }
+        if self.is_https { format!("https://{}", self.authority) } else { self.authority.to_string() }
     }
 
     pub(super) async fn serve(&self, req: EdgeRequest) {
@@ -167,7 +215,7 @@ impl HttpOrigin {
         let upgraded = match hyper::upgrade::on(&mut response).await {
             Ok(upgraded) => upgraded,
             Err(err) => {
-                return warn!(%err, origin = %self.authority, "origin WebSocket upgrade failed");
+                return warn!(%err, origin = %self.display_target(), "origin WebSocket upgrade failed");
             }
         };
         let mut origin = TokioIo::new(upgraded);
@@ -181,7 +229,7 @@ impl HttpOrigin {
         match self.client.request(request).await {
             Ok(response) => Some(response),
             Err(err) => {
-                warn!(%err, origin = %self.authority, "origin unreachable");
+                warn!(%err, origin = %self.display_target(), "origin unreachable");
                 None
             }
         }
@@ -322,8 +370,21 @@ fn log_send(result: std::io::Result<()>) {
 
 #[derive(Clone)]
 enum OriginDial {
-    Plain,
-    Tls { connector: TlsConnector, server_name: ServerName<'static> },
+    TcpPlain,
+    TcpTls {
+        connector: TlsConnector,
+        server_name: ServerName<'static>,
+    },
+    #[cfg(unix)]
+    UnixPlain {
+        path: Arc<PathBuf>,
+    },
+    #[cfg(unix)]
+    UnixTls {
+        path: Arc<PathBuf>,
+        connector: TlsConnector,
+        server_name: ServerName<'static>,
+    },
 }
 
 #[derive(Clone)]
@@ -332,30 +393,54 @@ struct OriginConnector {
 }
 
 impl OriginConnector {
-    fn plain() -> Self {
-        Self { dial: OriginDial::Plain }
+    fn tcp_plain() -> Self {
+        Self { dial: OriginDial::TcpPlain }
     }
 
-    fn https(authority: &Authority, tls: &OriginTlsConfig) -> Result<Self, EdgeError> {
-        if tls.no_tls_verify && tls.ca_pem.is_some() {
-            return Err(EdgeError::InvalidConfig("no_tls_verify and ca_pem cannot both be set for an HTTPS origin"));
-        }
-        let server_name = if let Some(name) = &tls.server_name {
-            let raw = name.trim_start_matches('[').trim_end_matches(']');
-            ServerName::try_from(raw.to_owned()).map_err(|_| {
-                EdgeError::InvalidConfig("HTTPS origin server name is not a valid DNS name or IP address")
-            })?
-        } else {
-            let raw_host = authority.host().trim_start_matches('[').trim_end_matches(']');
-            ServerName::try_from(raw_host.to_owned())
-                .map_err(|_| EdgeError::InvalidConfig("HTTPS origin host is not a valid TLS server name"))?
-        };
+    fn tcp_https(authority: &Authority, tls: &OriginTlsConfig) -> Result<Self, EdgeError> {
+        let server_name = resolve_origin_server_name(tls.server_name.as_deref(), authority.host())?;
         let config = build_origin_tls_config(tls)?;
-        Ok(Self { dial: OriginDial::Tls { connector: TlsConnector::from(Arc::new(config)), server_name } })
+        Ok(Self { dial: OriginDial::TcpTls { connector: TlsConnector::from(Arc::new(config)), server_name } })
+    }
+
+    #[cfg(unix)]
+    fn unix_plain(path: PathBuf) -> Self {
+        Self { dial: OriginDial::UnixPlain { path: Arc::new(path) } }
+    }
+
+    #[cfg(unix)]
+    fn unix_tls(path: PathBuf, tls: &OriginTlsConfig) -> Result<Self, EdgeError> {
+        let server_name = resolve_origin_server_name(tls.server_name.as_deref(), "localhost")?;
+        let config = build_origin_tls_config(tls)?;
+        Ok(Self {
+            dial: OriginDial::UnixTls {
+                path: Arc::new(path),
+                connector: TlsConnector::from(Arc::new(config)),
+                server_name,
+            },
+        })
+    }
+}
+
+fn resolve_origin_server_name(
+    override_name: Option<&str>,
+    fallback_host: &str,
+) -> Result<ServerName<'static>, EdgeError> {
+    if let Some(name) = override_name {
+        let raw = name.trim_start_matches('[').trim_end_matches(']');
+        ServerName::try_from(raw.to_owned())
+            .map_err(|_| EdgeError::InvalidConfig("HTTPS origin server name is not a valid DNS name or IP address"))
+    } else {
+        let raw_host = fallback_host.trim_start_matches('[').trim_end_matches(']');
+        ServerName::try_from(raw_host.to_owned())
+            .map_err(|_| EdgeError::InvalidConfig("HTTPS origin host is not a valid TLS server name"))
     }
 }
 
 fn build_origin_tls_config(tls: &OriginTlsConfig) -> Result<ClientConfig, EdgeError> {
+    if tls.no_tls_verify && tls.ca_pem.is_some() {
+        return Err(EdgeError::InvalidConfig("no_tls_verify and ca_pem cannot both be set for an HTTPS origin"));
+    }
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
@@ -437,15 +522,23 @@ impl ServerCertVerifier for InsecureOriginVerifier {
 }
 
 enum OriginStream {
-    Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    TcpPlain(TcpStream),
+    TcpTls(Box<TlsStream<TcpStream>>),
+    #[cfg(unix)]
+    UnixPlain(tokio::net::UnixStream),
+    #[cfg(unix)]
+    UnixTls(Box<TlsStream<tokio::net::UnixStream>>),
 }
 
 impl AsyncRead for OriginStream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-            Self::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::TcpPlain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::TcpTls(stream) => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::UnixPlain(stream) => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::UnixTls(stream) => Pin::new(stream).poll_read(cx, buf),
         }
     }
 }
@@ -453,22 +546,34 @@ impl AsyncRead for OriginStream {
 impl AsyncWrite for OriginStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
-            Self::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::TcpPlain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::TcpTls(stream) => Pin::new(stream).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::UnixPlain(stream) => Pin::new(stream).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::UnixTls(stream) => Pin::new(stream).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
-            Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
+            Self::TcpPlain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::TcpTls(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(unix)]
+            Self::UnixPlain(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(unix)]
+            Self::UnixTls(stream) => Pin::new(stream).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
-            Self::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::TcpPlain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::TcpTls(stream) => Pin::new(stream).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::UnixPlain(stream) => Pin::new(stream).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::UnixTls(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }
 }
@@ -476,6 +581,48 @@ impl AsyncWrite for OriginStream {
 impl Connection for OriginStream {
     fn connected(&self) -> Connected {
         Connected::new()
+    }
+}
+
+async fn connect_tcp_origin(uri: &Uri, tls: Option<(TlsConnector, ServerName<'static>)>) -> io::Result<OriginStream> {
+    let host = uri
+        .host()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "origin URI has no host"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let port = uri.port_u16().unwrap_or(if tls.is_some() { 443 } else { 80 });
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out connecting to origin"))??;
+    tcp.set_nodelay(true)?;
+    match tls {
+        None => Ok(OriginStream::TcpPlain(tcp)),
+        Some((connector, server_name)) => {
+            let stream = timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out during origin TLS handshake"))??;
+            Ok(OriginStream::TcpTls(Box::new(stream)))
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn connect_unix_origin(
+    path: &Path,
+    tls: Option<(TlsConnector, ServerName<'static>)>,
+) -> io::Result<OriginStream> {
+    let unix = timeout(CONNECT_TIMEOUT, tokio::net::UnixStream::connect(path))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out connecting to Unix socket origin"))??;
+    match tls {
+        None => Ok(OriginStream::UnixPlain(unix)),
+        Some((connector, server_name)) => {
+            let stream = timeout(CONNECT_TIMEOUT, connector.connect(server_name, unix))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out during origin TLS handshake"))??;
+            Ok(OriginStream::UnixTls(Box::new(stream)))
+        }
     }
 }
 
@@ -491,24 +638,16 @@ impl TowerService<Uri> for OriginConnector {
     fn call(&mut self, uri: Uri) -> Self::Future {
         let dial = self.dial.clone();
         Box::pin(async move {
-            let host = uri
-                .host()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "origin URI has no host"))?
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_owned();
-            let port = uri.port_u16().unwrap_or(if matches!(dial, OriginDial::Tls { .. }) { 443 } else { 80 });
-            let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out connecting to origin"))??;
-            tcp.set_nodelay(true)?;
             let stream = match dial {
-                OriginDial::Plain => OriginStream::Plain(tcp),
-                OriginDial::Tls { connector, server_name } => {
-                    let tls = timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp)).await.map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "timed out during origin TLS handshake")
-                    })??;
-                    OriginStream::Tls(Box::new(tls))
+                OriginDial::TcpPlain => connect_tcp_origin(&uri, None).await?,
+                OriginDial::TcpTls { connector, server_name } => {
+                    connect_tcp_origin(&uri, Some((connector, server_name))).await?
+                }
+                #[cfg(unix)]
+                OriginDial::UnixPlain { path } => connect_unix_origin(path.as_ref(), None).await?,
+                #[cfg(unix)]
+                OriginDial::UnixTls { path, connector, server_name } => {
+                    connect_unix_origin(path.as_ref(), Some((connector, server_name))).await?
                 }
             };
             Ok(TokioIo::new(stream))
@@ -853,5 +992,125 @@ mod tests {
             let opts = HttpOriginOptions { strip_prefix: None, host_header: None, tls: Some(bad_tls) };
             assert!(HttpOrigin::with_options(authority.clone(), opts).is_err());
         }
+    }
+
+    #[test]
+    fn unix_socket_origin_rejects_empty_path_and_unsupported_platforms() {
+        assert!(HttpOrigin::with_unix_options(PathBuf::new(), HttpOriginOptions::default()).is_err());
+        #[cfg(not(unix))]
+        {
+            let err = HttpOrigin::with_unix_options(PathBuf::from("/run/app.sock"), HttpOriginOptions::default())
+                .expect_err("non-unix platforms must refuse unix socket origins");
+            assert!(err.to_string().contains("Unix"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    struct TempSocketGuard(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for TempSocketGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_unix_test_req() -> Request<Bytes> {
+        Request::builder().uri("https://public.workers.dev/hello").method(Method::GET).body(Bytes::new()).expect("req")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_origin_proxies_plain_http_and_host_override() {
+        let plain_path = std::env::temp_dir().join(format!("fw-u-{:x}.sock", fastrand::u32(..)));
+        let _plain_guard = TempSocketGuard(plain_path.clone());
+        let plain_listener = tokio::net::UnixListener::bind(&plain_path).expect("bind unix plain");
+
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            while let Ok((stream, _)) = plain_listener.accept().await {
+                tokio::spawn(async move { serve_host_echo(stream, "unix-plain").await });
+            }
+        });
+
+        let plain =
+            HttpOrigin::with_unix_options(plain_path.clone(), HttpOriginOptions::default()).expect("plain unix");
+        assert_eq!(plain.unix_path(), Some(plain_path.as_path()));
+        assert!(!plain.is_https());
+        let plain_resp = call_service(&Service::Http(plain), make_unix_test_req(), Exchange::Http).await;
+        assert_eq!(plain_resp.status(), StatusCode::OK);
+        assert_eq!(plain_resp.body().as_ref(), b"unix-plain host=public.workers.dev");
+
+        let plain_override = HttpOrigin::with_unix_options(
+            plain_path,
+            HttpOriginOptions {
+                strip_prefix: None,
+                host_header: Some(HeaderValue::from_static("sock.internal")),
+                tls: None,
+            },
+        )
+        .expect("plain override");
+        let override_resp = call_service(&Service::Http(plain_override), make_unix_test_req(), Exchange::Http).await;
+        assert_eq!(override_resp.status(), StatusCode::OK);
+        assert_eq!(override_resp.body().as_ref(), b"unix-plain host=sock.internal");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_tls_socket_origin_verifies_ca_and_no_tls_verify() {
+        let tls_path = std::env::temp_dir().join(format!("fw-ut-{:x}.sock", fastrand::u32(..)));
+        let _tls_guard = TempSocketGuard(tls_path.clone());
+        let tls_listener = tokio::net::UnixListener::bind(&tls_path).expect("bind unix tls");
+        let (acceptor, cert_pem) = test_tls_acceptor("localhost");
+
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            while let Ok((stream, _)) = tls_listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor.accept(stream).await {
+                        serve_host_echo(tls, "unix-tls").await;
+                    }
+                });
+            }
+        });
+
+        let strict_tls = HttpOrigin::with_unix_options(
+            tls_path.clone(),
+            HttpOriginOptions { strip_prefix: None, host_header: None, tls: Some(OriginTlsConfig::default()) },
+        )
+        .expect("strict unix tls");
+        assert!(strict_tls.is_https());
+        assert_eq!(
+            call_service(&Service::Http(strict_tls), make_unix_test_req(), Exchange::Http).await.status(),
+            StatusCode::BAD_GATEWAY
+        );
+
+        let ca_tls = HttpOrigin::with_unix_options(
+            tls_path.clone(),
+            HttpOriginOptions {
+                strip_prefix: None,
+                host_header: Some(HeaderValue::from_static("tls.internal")),
+                tls: Some(OriginTlsConfig { no_tls_verify: false, server_name: None, ca_pem: Some(cert_pem) }),
+            },
+        )
+        .expect("ca unix tls");
+        let ca_resp = call_service(&Service::Http(ca_tls), make_unix_test_req(), Exchange::Http).await;
+        assert_eq!(ca_resp.status(), StatusCode::OK);
+        assert_eq!(ca_resp.body().as_ref(), b"unix-tls host=tls.internal");
+
+        let insecure_tls = HttpOrigin::with_unix_options(
+            tls_path,
+            HttpOriginOptions {
+                strip_prefix: None,
+                host_header: None,
+                tls: Some(OriginTlsConfig { no_tls_verify: true, server_name: None, ca_pem: None }),
+            },
+        )
+        .expect("insecure unix tls");
+        let insecure_resp = call_service(&Service::Http(insecure_tls), make_unix_test_req(), Exchange::Http).await;
+        assert_eq!(insecure_resp.status(), StatusCode::OK);
+        assert_eq!(insecure_resp.body().as_ref(), b"unix-tls host=public.workers.dev");
     }
 }

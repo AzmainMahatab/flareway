@@ -1,6 +1,7 @@
 //! Command-line origin addresses: `8080` means `127.0.0.1:8080`, otherwise `host:port`.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use http::Uri;
@@ -10,23 +11,37 @@ use serde::de::{self, Deserializer, Visitor};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OriginAddr(Authority);
 
-/// Local HTTP or HTTPS origin address: bare `PORT`, `HOST:PORT`, `http://HOST[:PORT]` or `https://HOST[:PORT]`.
+/// Local HTTP, HTTPS, or Unix domain socket origin target:
+/// bare `PORT`, `HOST:PORT`, `http://HOST[:PORT]`, `https://HOST[:PORT]`, `unix:/PATH`, or `unix+tls:/PATH`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpOriginTarget {
     Http(OriginAddr),
     Https(OriginAddr),
+    Unix(PathBuf),
+    UnixTls(PathBuf),
 }
 
 impl HttpOriginTarget {
     #[must_use]
-    pub fn is_https(&self) -> bool {
-        matches!(self, Self::Https(_))
+    pub fn is_tls(&self) -> bool {
+        matches!(self, Self::Https(_) | Self::UnixTls(_))
     }
 
     #[must_use]
-    pub fn authority(&self) -> &Authority {
-        match self {
-            Self::Http(addr) | Self::Https(addr) => addr.authority(),
+    pub fn is_unix(&self) -> bool {
+        matches!(self, Self::Unix(_) | Self::UnixTls(_))
+    }
+
+    /// Resolves a relative Unix socket path against `base_dir` (leaving absolute Unix paths and TCP targets unchanged).
+    pub fn resolve_relative_to(&mut self, base_dir: &Path) {
+        let path = match self {
+            Self::Unix(path) | Self::UnixTls(path) => path,
+            Self::Http(_) | Self::Https(_) => return,
+        };
+        // Why: on Windows a POSIX absolute path like `/run/app.sock` has `is_absolute() == false`; preserve leading `/`.
+        let already_abs = path.is_absolute() || path.to_str().is_some_and(|text| text.starts_with('/'));
+        if !already_abs {
+            *path = base_dir.join(&*path);
         }
     }
 
@@ -35,14 +50,40 @@ impl HttpOriginTarget {
         match self {
             Self::Http(addr) => addr.socket_address(),
             Self::Https(addr) => format!("https://{}", addr.socket_address()),
+            Self::Unix(path) => format!("unix:{}", path.display()),
+            Self::UnixTls(path) => format!("unix+tls:{}", path.display()),
         }
     }
+}
+
+fn parse_unix_socket_path(raw: &str, full_input: &str) -> Result<PathBuf, OriginAddrError> {
+    let normalized = if let Some(after_triple) = raw.strip_prefix("///") {
+        format!("/{after_triple}")
+    } else if raw.starts_with("//") {
+        // Why: `unix://host/path` looks like an authority-bearing URL rather than a local socket path.
+        return Err(OriginAddrError::Malformed(full_input.to_owned()));
+    } else {
+        raw.to_owned()
+    };
+    if normalized.trim().is_empty()
+        || normalized == "/"
+        || normalized.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+    {
+        return Err(OriginAddrError::Malformed(full_input.to_owned()));
+    }
+    Ok(PathBuf::from(normalized))
 }
 
 impl FromStr for HttpOriginTarget {
     type Err = OriginAddrError;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
+        if let Some(rest) = input.strip_prefix("unix+tls:") {
+            return Ok(Self::UnixTls(parse_unix_socket_path(rest, input)?));
+        }
+        if let Some(rest) = input.strip_prefix("unix:") {
+            return Ok(Self::Unix(parse_unix_socket_path(rest, input)?));
+        }
         if let Some((scheme, _)) = input.split_once("://") {
             let is_https = match scheme {
                 "http" => false,
@@ -76,7 +117,9 @@ impl<'de> serde::Deserialize<'de> for HttpOriginTarget {
             type Value = HttpOriginTarget;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a TCP port (0-65535), host:port, http://host[:port], or https://host[:port]")
+                f.write_str(
+                    "a TCP port (0-65535), host:port, http://host[:port], https://host[:port], unix:/path, or unix+tls:/path",
+                )
             }
 
             fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
@@ -236,18 +279,24 @@ mod tests {
     }
 
     #[test]
-    fn http_origin_target_parses_http_https_and_rejects_paths_userinfo_or_bad_schemes() {
-        for (input, expected_https, expected_display) in [
-            ("8080", false, "127.0.0.1:8080"),
-            ("localhost:3000", false, "localhost:3000"),
-            ("http://127.0.0.1:8080", false, "127.0.0.1:8080"),
-            ("http://localhost", false, "localhost:80"),
-            ("https://127.0.0.1:8443", true, "https://127.0.0.1:8443"),
-            ("https://localhost", true, "https://localhost:443"),
-            ("https://[::1]:8443/", true, "https://[::1]:8443"),
+    fn http_origin_target_parses_http_https_unix_and_rejects_invalid_inputs() {
+        for (input, expected_tls, expected_unix, expected_display) in [
+            ("8080", false, false, "127.0.0.1:8080"),
+            ("localhost:3000", false, false, "localhost:3000"),
+            ("http://127.0.0.1:8080", false, false, "127.0.0.1:8080"),
+            ("http://localhost", false, false, "localhost:80"),
+            ("https://127.0.0.1:8443", true, false, "https://127.0.0.1:8443"),
+            ("https://localhost", true, false, "https://localhost:443"),
+            ("https://[::1]:8443/", true, false, "https://[::1]:8443"),
+            ("unix:/run/app.sock", false, true, "unix:/run/app.sock"),
+            ("unix:///run/app.sock", false, true, "unix:/run/app.sock"),
+            ("unix:./app.sock", false, true, "unix:./app.sock"),
+            ("unix+tls:/run/app.sock", true, true, "unix+tls:/run/app.sock"),
+            ("unix+tls:///run/app.sock", true, true, "unix+tls:/run/app.sock"),
         ] {
             let parsed: HttpOriginTarget = input.parse().expect(input);
-            assert_eq!(parsed.is_https(), expected_https, "{input}");
+            assert_eq!(parsed.is_tls(), expected_tls, "{input}");
+            assert_eq!(parsed.is_unix(), expected_unix, "{input}");
             assert_eq!(parsed.display_address(), expected_display, "{input}");
         }
         for bad in [
@@ -256,6 +305,15 @@ mod tests {
             "https://127.0.0.1:8443?a=1",
             "https://user@127.0.0.1:8443",
             "https://",
+            "unix:",
+            "unix:   ",
+            "unix:/",
+            "unix:///",
+            "unix://host/app.sock",
+            "unix+tls:",
+            "unix+tls://host/app.sock",
+            "unix:/bad\npath.sock",
+            "unix:/bad\0path.sock",
         ] {
             assert!(bad.parse::<HttpOriginTarget>().is_err(), "{bad}");
         }

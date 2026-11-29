@@ -10,12 +10,13 @@ First release candidate (0.1.0).
 ### Added
 
 - Native Cloudflare Tunnel connector (QUIC first with HTTP/2 fallback, per-connection UDP port reuse, `1232`/`1252` initial MTU, zero-copy QUIC response writes, and active-QUIC sibling fallback guard) without `cloudflared`.
-- Repeatable HTTP/HTTPS path-prefix routing on `serve` and `quick`: `--http [PREFIX=]ADDR` (preserving request paths) and
+- Repeatable HTTP/HTTPS/Unix-socket path-prefix routing on `serve` and `quick`: `--http [PREFIX=]ADDR` (preserving request paths) and
   `--http-strip PREFIX=ADDR` (stripping `PREFIX`, setting `X-Forwarded-Prefix` and rejecting dot-segments with `400`),
-  supporting `https://` local origins (verified against OS trust roots by default, plus `--http-ca-file`,
-  `--http-origin-server-name`, `--http-no-tls-verify`, and per-route `[[http]]` equivalents), optional `Host` header
-  override (`--http-host-header` / `host_header`), longest-prefix matching, reserved `/.flareway`/`/.cloudflared`
-  isolation, and `404` when no `/` route is configured.
+  supporting `https://`, `unix:/path`, and `unix+tls:/path` local origins (Unix domain sockets on Linux/macOS, explicit
+  error on Windows; TLS verified against OS trust roots by default, plus `--http-ca-file`, `--http-origin-server-name`,
+  `--http-no-tls-verify`, and per-route `[[http]]` equivalents), optional `Host` header override (`--http-host-header`
+  / `host_header`), longest-prefix matching, reserved `/.flareway`/`/.cloudflared` isolation, and `404` when no `/`
+  route is configured.
 - TOML configuration file support on `flareway serve --config PATH` (`-c PATH`) reproducing all `serve` routes, auth,
   transport, logging and health options with config-parent path resolution, strict rejection of inline secrets, and CLI/env precedence.
 - Local health reporting (`--health-addr ADDR` serving `/ready`, `/health`, `/` and `--health-file PATH` atomic JSON snapshots, plus `[health]` in `serve --config`) and live runtime health snapshots integrated into `flareway status [--json]`.
