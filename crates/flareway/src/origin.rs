@@ -27,6 +27,7 @@ impl HttpOriginTarget {
         matches!(self, Self::Https(_) | Self::UnixTls(_))
     }
 
+    #[cfg(any(test, not(unix)))]
     #[must_use]
     pub fn is_unix(&self) -> bool {
         matches!(self, Self::Unix(_) | Self::UnixTls(_))
