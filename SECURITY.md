@@ -64,6 +64,7 @@ Origins never receive flareway's authentication headers (`x-flareway-relay-*`, `
   inheritance granting the user, SYSTEM and Administrators.
 - **SSH profiles** store the path of credential files or `--login`/`--no-auth` flags, never secrets or tokens.
 - **Health reporting** (`--health-addr`, `--health-file`, `<NAME>.health.json`, and `flareway status`) exposes only operational status (`pid`, public URL, phase, readiness, HA connection count, active protocol, and connection errors), never API tokens, tunnel secrets, relay proofs, or E2E private keys. `--health-addr` is off by default and warns if bound to a non-loopback address; internal `<NAME>.health.json` runtime snapshots inherit private owner-only file permissions.
+- **Background services** (`flareway service install`) require `api_token_file` in the TOML profile so API tokens never appear in systemd units, launchd plists, Task Scheduler XML, or Windows SCM command lines. macOS LaunchAgent plists are written with mode `0600`; Windows SCM services run under `LocalSystem` and share the installing user's private state directory via `R12`'s `SYSTEM`-inclusive DACL.
 - Logs contain hostnames, edge addresses and errors, not secrets.
 
 ## Trust boundaries and limits

@@ -33,7 +33,7 @@ Each item is one line saying what done means; decisions, notes and verification 
 - [x] R18 Multiple HTTP routes — path-prefix routes to several local HTTP origins on one tunnel [details](docs/roadmap/R18.md#r18-multiple-http-routes)
 - [x] R19 Configuration file — an optional profile file reproduces `serve` options for services and long command lines [details](docs/roadmap/R19.md#r19-configuration-file)
 - [x] R22 Health reporting — a local status endpoint or status file exposes connection count, protocol and readiness for monitoring [details](docs/roadmap/R22.md#r22-health-reporting)
-- [ ] R15 Background service — `flareway service install|uninstall` for a systemd user unit, a launchd agent and Windows, with restart on failure [details](docs/roadmap/R15.md#r15-background-service)
+- [x] R15 Background service — `flareway service install|uninstall` for a systemd user unit, a launchd agent and Windows, with restart on failure [details](docs/roadmap/R15.md#r15-background-service)
 
 ## Reliability
 

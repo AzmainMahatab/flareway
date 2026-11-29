@@ -58,7 +58,7 @@ Explicit `4` or `6` restricts discovery to one family.
   mode `0700`, and credential files use `0600`; Windows files grant only the owner, SYSTEM and Administrators.
   Deployment state assumes the Worker remains under flareway's control. If it is edited or deleted externally,
   remove this name's state file while flareway is stopped to force provisioning and deployment on the next run.
-- **Exit:** Ctrl-C cancels setup and publishing, unregisters the tunnel, and exits 0. Deploy and readiness failures
+- **Exit:** Ctrl-C (and `SIGTERM` on Unix, or `CTRL_BREAK`/`CTRL_CLOSE`/`CTRL_SHUTDOWN` on Windows console runs) cancels setup and publishing, unregisters the tunnel, and exits 0. Deploy and readiness failures
   stop the tunnel and exit non-zero. The Worker stays deployed after exit
   and serves the offline page.
 
@@ -254,6 +254,16 @@ their errors instead of hiding the others; `.health.json` files without a held `
 non-blockingly and releases it at once.
 
 `serve` and `quick` accept `--health-addr ADDR` (port binds `127.0.0.1:PORT`, or `host:port`; warns on non-loopback addresses and fails fast if in use) and `--health-file PATH` (also configurable via `[health]` `addr` and `file` in `serve --config`). When `--health-addr` is set, the local HTTP/1.1 server answers `GET` and `HEAD` (both with `Cache-Control: no-store`, `Content-Type: application/json`, and `Content-Length`): `/ready` returns `200` once published with at least one connected HA connection and `503` otherwise, `/health` and `/` return `200`, unknown paths return `404`, and unsupported methods return `405` (`Allow: GET, HEAD`). The JSON snapshot (`version: 1`) carries `pid`, `mode`, `name`, `public_url`, `ready`, `phase` (`starting`, `connecting`, `publishing`, `ready`, `degraded`, `stopping`, `stopped`), `configured_protocol`, `protocol` (`quic`, `http2`, or `mixed` when active), `configured_ip_version`, `expected_connections`, `connected_connections`, per-connection state (`connections`), `started_at_unix`, and `updated_at_unix`. `--health-file` replaces atomically on updates and flushes `phase: "stopped"` before exit; `serve` also writes `<state-root>/tunnels/<account-id>/<NAME>.health.json` with owner-only permissions and removes it on clean exit.
+
+### `flareway service`
+
+`flareway service install --config PATH [-c PATH] [--name NAME] [--program PATH] [--user] [--no-start]` and `flareway service uninstall (--name NAME | --config PATH) [--user]` register and remove background `serve` services with restart on failure:
+
+- **Validation:** `install` canonicalizes `--config` and `--program` (defaulting to the current executable), validates the full TOML profile, and requires `api_token_file` in the config (verified readable before touching the OS service manager) so services never rely on ephemeral shell environment tokens. Service instance names follow `WorkerName` rules and default to the config's `name`.
+- **Linux (`systemd --user`):** atomically writes `$XDG_CONFIG_HOME/systemd/user/flareway-<NAME>.service` (`Restart=on-failure`, `RestartSec=5`, `TimeoutStopSec=35`, `KillSignal=SIGTERM`, escaping `\`, `"` and `%`), runs `systemctl --user daemon-reload`, enables, and starts/restarts (unless `--no-start`). `uninstall` disables/stops, removes the unit, and reloads idempotently.
+- **macOS (`launchd`):** writes `~/Library/LaunchAgents/io.flareway.<NAME>.plist` (`0600`, `KeepAlive` on `SuccessfulExit=false`, `ThrottleInterval=5`, `ExitTimeOut=35`, `RunAtLoad=true`) and loads it via `launchctl bootstrap gui/<uid>` (unless `--no-start`). `uninstall` runs `launchctl bootout` and removes the plist idempotently.
+- **Windows (default SCM service):** registers Windows Service `flareway-<NAME>` via `windows-service` (`StartType::AutoStart`, 5 s `SC_ACTION_RESTART` recovery including non-crash failures, graceful `SERVICE_CONTROL_STOP`/`SHUTDOWN`) invoking hidden `flareway service run --service-name flareway-<NAME> --config PATH --state-dir STATE_DIR` under `LocalSystem` (sharing the installing user's state directory via `R12`'s `SYSTEM`-inclusive ACL so unprivileged `flareway status` reports live health). Requires an elevated Administrator terminal for `install`/`uninstall`.
+- **Windows (`--user` Scheduled Task):** renders a Task Scheduler 2.0 XML (`LogonTrigger`, `InteractiveToken`, `LeastPrivilege`, `RestartOnFailure` `PT1M` / 999, `ExecutionTimeLimit=PT0S`) and registers `\flareway\flareway-<NAME>` via `schtasks.exe` without Administrator elevation. Runs only while logged on, shows a console window for the console binary, and stops via `schtasks /End`. On Linux and macOS, `--user` is accepted as the default user-level behavior.
 
 ## Local state and logging configuration
 

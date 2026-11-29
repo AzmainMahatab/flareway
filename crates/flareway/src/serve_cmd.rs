@@ -31,11 +31,14 @@ use crate::state::{ServeState, StateStore};
 use crate::transport::{EdgeTransport, TransportArgs};
 use crate::{http_client, platform, retry, session};
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct ServeArgs {
     /// Path to a TOML configuration file supplying `serve` options (CLI flags and env vars take precedence).
     #[arg(short = 'c', long, value_name = "PATH")]
     pub config: Option<PathBuf>,
+    /// Override the state root directory (used by background service definitions).
+    #[arg(long, hide = true, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
     /// Relay Worker name; the fixed URL becomes `https://NAME.<account-subdomain>.workers.dev`.
     #[arg(long)]
     name: Option<WorkerName>,
@@ -58,11 +61,45 @@ pub struct ResolvedServe {
     auth: AuthArgs,
     transport: EdgeTransport,
     health: HealthArgs,
+    state_dir: Option<PathBuf>,
+}
+
+impl ResolvedServe {
+    #[must_use]
+    pub fn state_dir(&self) -> Option<&Path> {
+        self.state_dir.as_deref()
+    }
 }
 
 pub fn resolve(args: ServeArgs, cli_logging: &LoggingArgs) -> anyhow::Result<(ResolvedServe, LoggingArgs)> {
     let config = args.config.as_deref().map(config::load_serve_config).transpose()?;
     resolve_with_config(args, config, cli_logging)
+}
+
+/// Resolves a standalone TOML configuration file for background service execution (ignoring ambient CLI flags).
+pub fn resolve_config_file(
+    config_path: &Path,
+    state_dir: Option<PathBuf>,
+) -> anyhow::Result<(ResolvedServe, LoggingArgs)> {
+    let cfg = config::load_serve_config(config_path)?;
+    anyhow::ensure!(
+        cfg.api_token_file.is_some(),
+        "background service configuration {} must set api_token_file",
+        config_path.display()
+    );
+    let args = ServeArgs { state_dir, ..ServeArgs::default() };
+    resolve_with_config(args, Some(cfg), &LoggingArgs::default())
+}
+
+/// Validates a TOML profile for `flareway service install` (including credentials, E2E key, auth files and health).
+pub fn validate_service_config(config_path: &Path) -> anyhow::Result<WorkerName> {
+    let (resolved, _) = resolve_config_file(config_path, None)?;
+    resolved.expose.validate()?;
+    resolved.health.validate()?;
+    let _ = resolved.expose.e2e_key_file.as_deref().map(crate::auth_options::read_noise_private_key).transpose()?;
+    let _ = AuthConfig::load(resolved.auth, &resolved.expose)?;
+    let _ = resolved.account.load()?;
+    Ok(resolved.name)
 }
 
 fn resolve_with_config(
@@ -108,22 +145,29 @@ fn resolve_with_config(
         health_file: args.health.health_file.or(cfg.health.file),
     };
     health.validate()?;
+    if let Some(dir) = &args.state_dir {
+        anyhow::ensure!(!dir.as_os_str().is_empty(), "--state-dir must not be empty");
+    }
     let logging = cli_logging.with_fallback(&cfg.logging);
 
-    Ok((ResolvedServe { name, expose, account, auth, transport, health }, logging))
+    Ok((ResolvedServe { name, expose, account, auth, transport, health, state_dir: args.state_dir }, logging))
 }
 
 pub async fn run(args: ResolvedServe) -> anyhow::Result<()> {
-    session::until_interrupt(|shutdown| run_command(args, shutdown)).await
+    session::until_interrupt(|shutdown| run_with_shutdown(args, shutdown)).await
 }
 
-async fn run_command(args: ResolvedServe, shutdown: CancellationToken) -> anyhow::Result<()> {
+pub async fn run_with_shutdown(args: ResolvedServe, shutdown: CancellationToken) -> anyhow::Result<()> {
     args.expose.validate()?;
     args.health.validate()?;
     let explicit_e2e_key =
         args.expose.e2e_key_file.as_deref().map(crate::auth_options::read_noise_private_key).transpose()?.map(Arc::new);
     let auth = AuthConfig::load(args.auth, &args.expose)?;
-    let store = StateStore::open(&platform::state_root()?, args.account.account_id, &args.name)?;
+    let state_root = match args.state_dir {
+        Some(dir) => dir,
+        None => platform::state_root()?,
+    };
+    let store = StateStore::open(&state_root, args.account.account_id, &args.name)?;
     let reporter =
         HealthReporter::start(HealthMeta::serve(&args.name, args.transport), &args.health, Some(store.health_path()))
             .await?;

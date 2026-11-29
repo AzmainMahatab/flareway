@@ -18,6 +18,8 @@ mod quick_cmd;
 mod ready;
 mod retry;
 mod serve_cmd;
+mod service;
+mod service_cmd;
 mod session;
 mod ssh_cmd;
 mod ssh_config;
@@ -52,7 +54,7 @@ enum Command {
 #[derive(Subcommand)]
 enum RunCommand {
     /// Expose local services on a fixed `https://NAME.<account>.workers.dev` URL (needs a free Cloudflare account).
-    Serve(serve_cmd::ServeArgs),
+    Serve(Box<serve_cmd::ServeArgs>),
     /// Expose local services on a temporary, random trycloudflare.com URL (no account needed).
     Quick(quick_cmd::QuickArgs),
     /// Carry stdin/stdout over HTTPS to a flareway SSH endpoint (use as an SSH `ProxyCommand`).
@@ -75,6 +77,8 @@ enum RunCommand {
     Cleanup(cleanup_cmd::CleanupArgs),
     /// List the tunnels saved on this machine and whether a connector is running, without network access.
     Status(status_cmd::StatusArgs),
+    /// Install or remove a background `flareway serve` service (systemd user unit, launchd agent, or Windows).
+    Service(service_cmd::ServiceArgs),
 }
 
 #[tokio::main]
@@ -94,10 +98,22 @@ async fn main() -> anyhow::Result<ExitCode> {
 async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Result<ExitCode> {
     if let RunCommand::Serve(args) = command {
         // Why: read serve's config once before initializing logging so [logging] applies to startup diagnostics.
-        let (resolved, effective_logging) = serve_cmd::resolve(args, logging)?;
-        logging::init(&effective_logging, "serve", "info", true)?;
+        let (resolved, effective_logging) = serve_cmd::resolve(*args, logging)?;
+        logging::init_with_state_dir(&effective_logging, resolved.state_dir(), "serve", "info", true)?;
         if let Err(err) = serve_cmd::run(resolved).await {
             tracing::error!("{err:#}");
+            return Ok(ExitCode::FAILURE);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let RunCommand::Service(args) = &command
+        && args.is_scm_run()
+    {
+        let RunCommand::Service(args) = command else {
+            unreachable!("invariant: matched Service above");
+        };
+        if let Err(err) = service_cmd::run_scm(args).await {
+            eprintln!("error: {err:#}");
             return Ok(ExitCode::FAILURE);
         }
         return Ok(ExitCode::SUCCESS);
@@ -117,6 +133,7 @@ async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Res
         RunCommand::Logout(_) => ("logout", "warn", false),
         RunCommand::Cleanup(_) => ("cleanup", "info", false),
         RunCommand::Status(_) => ("status", "warn", false),
+        RunCommand::Service(_) => ("service", "info", false),
     };
     // Why: initialization failures are raised before a logger exists, so the runtime reports them to stderr.
     logging::init(logging, name, default_filter, audit)?;
@@ -133,6 +150,7 @@ async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Res
         RunCommand::Logout(args) => login_cmd::run_logout(&args),
         RunCommand::Cleanup(args) => cleanup_cmd::run(args).await,
         RunCommand::Status(args) => status_cmd::run(&args),
+        RunCommand::Service(args) => service_cmd::run(args),
     };
     if let Err(err) = result {
         tracing::error!("{err:#}");

@@ -842,3 +842,67 @@ async fn serve_config_resolves_relative_health_file_and_fails_fast_when_health_a
         state_dir.path().join("tunnels").join("0123456789abcdef0123456789abcdef").join("mybox.health.json");
     assert!(!internal_health.exists(), "internal state health snapshot must be cleaned up on exit");
 }
+
+#[tokio::test]
+async fn service_install_validates_config_before_touching_service_manager_and_uninstall_checks_args() {
+    use std::ffi::OsStr;
+    let dir = tempfile::tempdir().expect("dir");
+
+    // Config without api_token_file must be refused even when CLOUDFLARE_API_TOKEN is set in env.
+    let no_token_cfg = dir.path().join("no-token.toml");
+    std::fs::write(
+        &no_token_cfg,
+        "name = \"svcbox\"\naccount_id = \"0123456789abcdef0123456789abcdef\"\n[[http]]\norigin = 8080\n",
+    )
+    .expect("write cfg");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_flareway"));
+    cmd.kill_on_drop(true)
+        .env("CLOUDFLARE_API_TOKEN", "ephemeral-shell-token")
+        .arg("--log-dir")
+        .arg(dir.path().join("logs"))
+        .args(["service", "install", "--config"])
+        .arg(&no_token_cfg)
+        .arg("--no-start");
+    let out = tokio::time::timeout(PROCESS_DEADLINE, cmd.output()).await.expect("deadline").expect("output");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("api_token_file"), "{stderr}");
+
+    // Config referencing a missing api_token_file must fail fast before installing.
+    let missing_tok_cfg = dir.path().join("missing-tok.toml");
+    std::fs::write(
+        &missing_tok_cfg,
+        "name = \"svcbox\"\naccount_id = \"0123456789abcdef0123456789abcdef\"\napi_token_file = \"./missing\"\n[[http]]\norigin = 8080\n",
+    )
+    .expect("write cfg");
+    let missing = run_cli(
+        dir.path(),
+        &[
+            OsStr::new("service"),
+            OsStr::new("install"),
+            OsStr::new("--config"),
+            missing_tok_cfg.as_os_str(),
+            OsStr::new("--no-start"),
+        ],
+    )
+    .await;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("missing"));
+
+    // Uninstall requires exactly one of --name or --config.
+    let neither = run_cli(dir.path(), &[OsStr::new("service"), OsStr::new("uninstall")]).await;
+    assert!(!neither.status.success());
+    let both = run_cli(
+        dir.path(),
+        &[
+            OsStr::new("service"),
+            OsStr::new("uninstall"),
+            OsStr::new("--name"),
+            OsStr::new("svcbox"),
+            OsStr::new("--config"),
+            no_token_cfg.as_os_str(),
+        ],
+    )
+    .await;
+    assert!(!both.status.success());
+}

@@ -1,6 +1,6 @@
 //! Independently filtered console, rotating diagnostic file and structured JSONL audit logs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use clap::Args;
@@ -48,6 +48,16 @@ fn positive_count(input: &str) -> anyhow::Result<usize> {
 }
 
 pub fn init(args: &LoggingArgs, command: &str, default_console: &str, audit: bool) -> anyhow::Result<()> {
+    init_with_state_dir(args, None, command, default_console, audit)
+}
+
+pub fn init_with_state_dir(
+    args: &LoggingArgs,
+    state_dir: Option<&Path>,
+    command: &str,
+    default_console: &str,
+    audit: bool,
+) -> anyhow::Result<()> {
     let console = EnvFilter::try_new(args.log.as_deref().unwrap_or(default_console)).context("console log filter")?;
     let file = EnvFilter::try_new(args.file_log.as_deref().unwrap_or("info")).context("file log filter")?;
     let directory = match &args.log_dir {
@@ -55,7 +65,10 @@ pub fn init(args: &LoggingArgs, command: &str, default_console: &str, audit: boo
             anyhow::ensure!(!path.as_os_str().is_empty(), "log directory must not be empty");
             path.clone()
         }
-        None => crate::platform::state_root()?.join("logs"),
+        None => match state_dir {
+            Some(root) => root.join("logs"),
+            None => crate::platform::state_root()?.join("logs"),
+        },
     };
     let retain = args.log_retain.unwrap_or(DEFAULT_RETENTION);
     let writer = appender(&directory, command, retain)?;

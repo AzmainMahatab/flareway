@@ -49,6 +49,11 @@ mod tests {
                 && bash.contains("--health-addr")
                 && bash.contains("--health-file")
                 && bash.contains("--json")
+                && bash.contains("service")
+                && bash.contains("install")
+                && bash.contains("uninstall")
+                && bash.contains("--user")
+                && bash.contains("--no-start")
                 && bash.contains("cleanup")
                 && bash.contains("forward")
                 && bash.contains("--http-strip")
@@ -83,7 +88,8 @@ mod tests {
                 && page.contains("token")
                 && page.contains("policy")
                 && page.contains("login")
-                && page.contains("logout"),
+                && page.contains("logout")
+                && page.contains("service"),
             "{page}"
         );
     }

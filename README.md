@@ -92,6 +92,22 @@ For service monitoring, `--health-addr ADDR` serves local JSON `GET`/`HEAD` endp
 ready else `503`, plus `/health` and `/` returning `200` with connection count, protocol and phase), and `--health-file PATH`
 writes atomic JSON snapshots (flushing `phase: "stopped"` on exit).
 
+## Background service
+
+Install a `serve` TOML profile (requiring `api_token_file`) to run automatically in the background with restart on failure:
+
+```sh
+# Linux (systemd --user), macOS (launchd LaunchAgent), Windows (native SCM service — elevated terminal)
+flareway service install --config ./flareway.toml
+flareway service uninstall --name mybox   # or --config ./flareway.toml
+
+# Windows without Administrator privileges (Task Scheduler logon task)
+flareway service install --user --config ./flareway.toml
+flareway service uninstall --user --name mybox
+```
+
+Pass `--no-start` to register and enable without starting immediately, or `--name NAME` to override the service instance name. Use `flareway status [--json]` to inspect running service health.
+
 ## Optional protection
 
 Both HTTP and carrier routes (`--ssh`, `--tcp`) are public by default. To require Cloudflare email OTP at the fixed URL:

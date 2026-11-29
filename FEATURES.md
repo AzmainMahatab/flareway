@@ -33,6 +33,7 @@
 - **Health reporting:** `serve` and `quick` accept `--health-addr ADDR` (serving `GET`/`HEAD` `/ready`, `/health`, `/`) and `--health-file PATH` (atomic JSON snapshots flushing `phase: "stopped"` on shutdown, also configurable under `[health]` in `serve --config`) exposing phase, readiness, connection counts, per-connection state, and active protocol (`quic`, `http2`, `mixed`) without credentials.
 - **Token files:** `serve` and `cleanup` accept `--api-token-file` as an alternative to argv/environment tokens.
 - **Configuration file:** `flareway serve --config PATH` (`-c PATH`) loads a TOML service profile (Worker name, account/token file, multi-HTTP/SSH/TCP routes, E2E, auth policies, transport, logging and health reporting), rejecting unknown keys and inline secrets, resolving relative paths from the config directory, and letting CLI flags or environment variables override config fields cleanly.
+- **Background service:** `flareway service install --config PATH [--name NAME] [--program PATH] [--user] [--no-start]` and `flareway service uninstall (--name NAME | --config PATH) [--user]` manage `systemd --user` units on Linux, `launchd` user agents on macOS, and Windows SCM services (default, boot-before-logon, headless, 5 s restart, graceful stop) or non-admin `--user` Task Scheduler logon tasks on Windows.
 - **HTTP reverse proxy:**
   - multiple path-prefix origins via `--http [PREFIX=]ADDR` (preserving request paths) and `--http-strip PREFIX=ADDR`
     (stripping prefixes, setting `X-Forwarded-Prefix`, and rejecting dot-segments with `400`);
@@ -76,4 +77,4 @@
 
 See [ROADMAP.md](ROADMAP.md) for the full list. Highlights:
 - Execute the workflows, verify platform release builds and publish a first release.
-- Running as a background service (`flareway service install|uninstall`).
+- Measure QUIC against HTTP/2 and complete Linux/macOS live runtime verification.

@@ -33,14 +33,54 @@ where
     tokio::pin!(running);
     tokio::select! {
         result = &mut running => result,
-        signal = tokio::signal::ctrl_c() => {
+        signal = wait_for_shutdown_signal() => {
             shutdown.cancel();
-            info!("interrupted; unregistering the tunnel");
+            if let Ok(kind) = &signal {
+                info!(signal = kind, "received shutdown signal; unregistering the tunnel");
+            } else {
+                info!("interrupted; unregistering the tunnel");
+            }
             let result = running.await;
-            signal.context("listening for Ctrl-C")?;
+            let _ = signal?;
             result
         }
     }
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() -> anyhow::Result<&'static str> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).context("listening for SIGTERM")?;
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => {
+            res.context("listening for SIGINT")?;
+            Ok("SIGINT")
+        }
+        _ = term.recv() => Ok("SIGTERM"),
+    }
+}
+
+#[cfg(windows)]
+async fn wait_for_shutdown_signal() -> anyhow::Result<&'static str> {
+    use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
+    let mut brk = ctrl_break().context("listening for Ctrl-Break")?;
+    let mut close = ctrl_close().context("listening for console close")?;
+    let mut shutdown = ctrl_shutdown().context("listening for system shutdown")?;
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => {
+            res.context("listening for Ctrl-C")?;
+            Ok("CTRL_C")
+        }
+        _ = brk.recv() => Ok("CTRL_BREAK"),
+        _ = close.recv() => Ok("CTRL_CLOSE"),
+        _ = shutdown.recv() => Ok("CTRL_SHUTDOWN"),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn wait_for_shutdown_signal() -> anyhow::Result<&'static str> {
+    tokio::signal::ctrl_c().await.context("listening for Ctrl-C")?;
+    Ok("CTRL_C")
 }
 
 /// Cancels setup IO immediately when the command stops; tunnel draining is handled separately by `run`.

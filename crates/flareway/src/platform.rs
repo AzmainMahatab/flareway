@@ -43,17 +43,27 @@ pub fn ssh_config_path() -> anyhow::Result<PathBuf> {
 }
 
 pub fn ssh_path_text(path: &std::path::Path) -> anyhow::Result<String> {
+    let text = native_path_text(path)?;
+    // Why: forward slashes work across both Windows OpenSSH and Git for Windows (MSYS) OpenSSH while
+    // eliminating backslashes that MSYS `/bin/sh -c` would interpret as escapes in ProxyCommand.
+    #[cfg(windows)]
+    let text = text.replace('\\', "/");
+    Ok(text)
+}
+
+/// Canonical filesystem path as UTF-8, stripping Windows verbatim (`\\?\`) prefixes while keeping native separators.
+pub fn native_path_text(path: &std::path::Path) -> anyhow::Result<String> {
     #[cfg(windows)]
     let path = {
         use std::path::{Component, Prefix};
         let mut components = path.components();
-        let first = components.next().context("SSH path is empty")?;
+        let first = components.next().context("path is empty")?;
         let mut normalized = match first {
             Component::Prefix(prefix) => match prefix.kind() {
-                // Why: canonicalize returns verbatim paths; OpenSSH Include uses normal filesystem paths.
+                // Why: canonicalize returns verbatim prefixes that OpenSSH, SCM and Task Scheduler reject or mishandle.
                 Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:", char::from(drive))),
                 Prefix::VerbatimUNC(server, share) => PathBuf::from("\\\\").join(server).join(share),
-                Prefix::Verbatim(_) | Prefix::DeviceNS(_) => anyhow::bail!("OpenSSH does not support device paths"),
+                Prefix::Verbatim(_) | Prefix::DeviceNS(_) => anyhow::bail!("device paths are not supported"),
                 _ => PathBuf::from(first.as_os_str()),
             },
             _ => PathBuf::from(first.as_os_str()),
@@ -61,12 +71,25 @@ pub fn ssh_path_text(path: &std::path::Path) -> anyhow::Result<String> {
         normalized.extend(components);
         normalized
     };
-    let text = path.to_str().map(str::to_owned).context("SSH paths must be UTF-8")?;
-    // Why: forward slashes work across both Windows OpenSSH and Git for Windows (MSYS) OpenSSH while
-    // eliminating backslashes that MSYS `/bin/sh -c` would interpret as escapes in ProxyCommand.
-    #[cfg(windows)]
-    let text = text.replace('\\', "/");
+    let text = path.to_str().map(str::to_owned).context("paths must be valid UTF-8")?;
+    anyhow::ensure!(!text.bytes().any(|b| b < 0x20 || b == 0x7f), "path must not contain control characters");
     Ok(text)
+}
+
+#[cfg(target_os = "linux")]
+pub fn systemd_user_unit_dir() -> anyhow::Result<PathBuf> {
+    Ok(dirs::config_dir()
+        .context("cannot locate the user's XDG config directory for systemd user units")?
+        .join("systemd")
+        .join("user"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn launchd_agents_dir() -> anyhow::Result<PathBuf> {
+    Ok(dirs::home_dir()
+        .context("cannot locate the user's home directory for LaunchAgents")?
+        .join("Library")
+        .join("LaunchAgents"))
 }
 
 pub fn command_syntax() -> crate::ssh_config::CommandSyntax {
