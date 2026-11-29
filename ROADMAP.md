@@ -46,7 +46,7 @@ Each item is one line saying what done means; decisions, notes and verification 
 - [x] R11 Measure QUIC against HTTP/2 — throughput/CPU numbers and a UDP packet-drop fallback test recorded in ADR 010 [details](docs/roadmap/R11.md#r11-measure-quic-against-http2)
 - [x] R32 DNS-over-TLS SRV fallback — `flareway-edge::discovery` falls back to DNS-over-TLS (`1.1.1.1:853`, `cloudflare-dns.com`) when the OS resolver fails to resolve `_v2-origintunneld._tcp.argotunnel.com` [details](docs/roadmap/R32.md#r32-dns-over-tls-srv-fallback)
 - [x] R33 QUIC zero-copy streaming, UDP port reuse and fallback guard — zero-copy `RecvStream::read_chunk` in `QuicBody`, per-`conn_index` UDP port reuse across reconnects, `1232`/`1252` initial MTU, and an active-QUIC guard so one transient dial error does not downgrade a healthy QUIC tunnel [details](docs/roadmap/R33.md#r33-quic-zero-copy-streaming-udp-port-reuse-and-fallback-guard)
-- [ ] R10 Linux and macOS runtime verification — live `serve`/`quick`/`proxy`, SSH aliases and QUIC run on both platforms [details](docs/roadmap/R10.md#r10-linux-and-macos-runtime-verification)
+- [x] R10 Linux and macOS runtime verification — live `serve`/`quick`/`proxy`, SSH aliases and QUIC run on both platforms [details](docs/roadmap/R10.md#r10-linux-and-macos-runtime-verification)
 - [?] R8 Resolve the relay 502 colo anomaly — reproduce with `x-flareway-offline-reason`, then fix or document the cause [details](docs/roadmap/R8.md#r8-resolve-the-relay-502-colo-anomaly)
 
 ## Documentation

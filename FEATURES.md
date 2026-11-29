@@ -75,10 +75,9 @@
 - **Shell completions and manual page:** `flareway completions SHELL` and `flareway man`, generated from the CLI.
 - **Post-quantum TLS** to the edge (X25519MLKEM768 is preferred).
 - **Automation definitions:** CI, weekly upstream drift/live-edge checks, and release archives/checksums are supplied
-  in `.github/workflows/`. Workflow execution and platform build verification are pending; see [docs/CI.md](docs/CI.md).
+  in `.github/workflows/`, with Linux, macOS and Windows CI plus Linux and macOS live runtime verification proven; see [docs/CI.md](docs/CI.md).
 
 ## Planned
 
 See [ROADMAP.md](ROADMAP.md) for the full list. Highlights:
-- Execute the workflows, verify platform release builds and publish a first release.
-- Measure QUIC against HTTP/2 and complete Linux/macOS live runtime verification.
+- Publish `v0.1.0` with attested release archives and complete release-archive install documentation.
