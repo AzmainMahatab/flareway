@@ -34,7 +34,7 @@ Each item is one line saying what done means; decisions, notes and verification 
 - [x] R19 Configuration file — an optional profile file reproduces `serve` options for services and long command lines [details](docs/roadmap/R19.md#r19-configuration-file)
 - [x] R22 Health reporting — a local status endpoint or status file exposes connection count, protocol and readiness for monitoring [details](docs/roadmap/R22.md#r22-health-reporting)
 - [x] R15 Background service — `flareway service install|uninstall` for a systemd user unit, a launchd agent and Windows, with restart on failure [details](docs/roadmap/R15.md#r15-background-service)
-- [ ] R34 HTTPS local origins and Host header override — `--http` / `--http-strip` and `[[http]]` accept `https://` origins (verified TLS by default, opt-in `no_tls_verify`, custom CA and SNI) and optional `Host` header override [details](docs/roadmap/R34.md#r34-https-local-origins-and-host-header-override)
+- [x] R34 HTTPS local origins and Host header override — `--http` / `--http-strip` and `[[http]]` accept `https://` origins (verified TLS by default, opt-in `no_tls_verify`, custom CA and SNI) and optional `Host` header override [details](docs/roadmap/R34.md#r34-https-local-origins-and-host-header-override)
 - [ ] R35 Unix domain socket HTTP origins — `--http` / `--http-strip` and `[[http]]` accept `unix:/path` (and `unix+tls:/path`) origins on Linux and macOS, with an explicit error on Windows [details](docs/roadmap/R35.md#r35-unix-domain-socket-http-origins)
 
 ## Reliability

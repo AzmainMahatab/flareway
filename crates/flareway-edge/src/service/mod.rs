@@ -11,7 +11,7 @@ use http::{Request, StatusCode};
 use tracing::debug;
 
 pub use guarded_ingress::{CarrierGuardConfig, EmailOtp, GuardedIngress};
-pub use http_origin::HttpOrigin;
+pub use http_origin::{HttpOrigin, HttpOriginOptions, OriginTlsConfig, validate_origin_server_name};
 pub use sessions::{AUDIT_TARGET, SessionRegistry};
 pub use tcp_origin::TcpOrigin;
 

@@ -12,9 +12,11 @@ use uuid::Uuid;
 
 use crate::account::parse_account;
 use crate::auth_options::read_bounded;
-use crate::expose::{HttpRoute, StrippedHttpRoute, TcpRoute, validate_http_prefix};
+use crate::expose::{
+    HttpRoute, StrippedHttpRoute, TcpRoute, parse_host_header, parse_origin_server_name, validate_http_prefix,
+};
 use crate::logging::LoggingArgs;
-use crate::origin::OriginAddr;
+use crate::origin::{HttpOriginTarget, OriginAddr};
 use crate::transport::{IpVersionArg, ProtocolArg};
 
 // Why: bounds arbitrary config files cleanly without restricting multi-route service profiles.
@@ -93,9 +95,14 @@ struct RawHealthConfig {
 #[serde(deny_unknown_fields)]
 struct RawHttpRoute {
     prefix: Option<String>,
-    origin: OriginAddr,
+    origin: HttpOriginTarget,
     #[serde(default)]
     strip_prefix: bool,
+    host_header: Option<String>,
+    #[serde(default)]
+    no_tls_verify: bool,
+    ca_file: Option<PathBuf>,
+    origin_server_name: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -146,7 +153,7 @@ pub fn parse_serve_config(text: &str, base_dir: &Path) -> anyhow::Result<ServeCo
     let name = raw.name.as_deref().map(str::parse).transpose()?;
     let account_id = raw.account_id.as_deref().map(parse_account).transpose()?;
     let api_token_file = resolve_opt_path(raw.api_token_file, base_dir, "api_token_file")?;
-    let (http, http_strip) = parse_http_routes(raw.http)?;
+    let (http, http_strip) = parse_http_routes(raw.http, base_dir)?;
     let tcp = parse_tcp_routes(raw.tcp)?;
     let e2e_key_file = resolve_opt_path(raw.e2e_key_file, base_dir, "e2e_key_file")?;
     ensure!(!(raw.e2e && e2e_key_file.is_some()), "e2e and e2e_key_file cannot both be set in config");
@@ -195,7 +202,10 @@ fn resolve_config_path(path: PathBuf, base_dir: &Path, field: &str) -> anyhow::R
     Ok(base_dir.join(path))
 }
 
-fn parse_http_routes(raw_routes: Vec<RawHttpRoute>) -> anyhow::Result<(Vec<HttpRoute>, Vec<StrippedHttpRoute>)> {
+fn parse_http_routes(
+    raw_routes: Vec<RawHttpRoute>,
+    base_dir: &Path,
+) -> anyhow::Result<(Vec<HttpRoute>, Vec<StrippedHttpRoute>)> {
     let mut seen = HashSet::with_capacity(raw_routes.len());
     let mut http = Vec::new();
     let mut http_strip = Vec::new();
@@ -203,11 +213,35 @@ fn parse_http_routes(raw_routes: Vec<RawHttpRoute>) -> anyhow::Result<(Vec<HttpR
         let prefix: PathPrefix = route.prefix.as_deref().unwrap_or("/").parse()?;
         validate_http_prefix(&prefix)?;
         ensure!(seen.insert(prefix.as_str().to_owned()), "duplicate HTTP route prefix {:?}", prefix.as_str());
+        let host_header = route.host_header.as_deref().map(parse_host_header).transpose()?;
+        let ca_file = resolve_opt_path(route.ca_file, base_dir, "http.ca_file")?;
+        let origin_server_name = route.origin_server_name.as_deref().map(parse_origin_server_name).transpose()?;
+        if !route.origin.is_https() {
+            ensure!(
+                !route.no_tls_verify && ca_file.is_none() && origin_server_name.is_none(),
+                "HTTP route {:?} sets TLS options (no_tls_verify/ca_file/origin_server_name) on a non-HTTPS origin",
+                prefix.as_str()
+            );
+        }
+        ensure!(
+            !(route.no_tls_verify && ca_file.is_some()),
+            "HTTP route {:?} cannot set both no_tls_verify and ca_file",
+            prefix.as_str()
+        );
+        let parsed = HttpRoute {
+            prefix: prefix.clone(),
+            origin: route.origin,
+            strip_prefix: route.strip_prefix,
+            host_header,
+            no_tls_verify: route.no_tls_verify,
+            ca_file,
+            origin_server_name,
+        };
         if route.strip_prefix {
             ensure!(!prefix.is_root(), "strip_prefix requires a non-root HTTP prefix");
-            http_strip.push(StrippedHttpRoute(HttpRoute { prefix, origin: route.origin, strip_prefix: true }));
+            http_strip.push(StrippedHttpRoute(parsed));
         } else {
-            http.push(HttpRoute { prefix, origin: route.origin, strip_prefix: false });
+            http.push(parsed);
         }
     }
     Ok((http, http_strip))
@@ -291,12 +325,12 @@ file = "./run/health.json"
         assert_eq!(parsed.api_token_file, Some(dir.path().join("./secrets/cf-token")));
         assert_eq!(parsed.http.len(), 2);
         assert_eq!(parsed.http[0].prefix.as_str(), "/");
-        assert_eq!(parsed.http[0].origin.socket_address(), "127.0.0.1:3000");
+        assert_eq!(parsed.http[0].origin.display_address(), "127.0.0.1:3000");
         assert_eq!(parsed.http[1].prefix.as_str(), "/api");
-        assert_eq!(parsed.http[1].origin.socket_address(), "127.0.0.1:8080");
+        assert_eq!(parsed.http[1].origin.display_address(), "127.0.0.1:8080");
         assert_eq!(parsed.http_strip.len(), 1);
         assert_eq!(parsed.http_strip[0].0.prefix.as_str(), "/docs");
-        assert_eq!(parsed.http_strip[0].0.origin.socket_address(), "127.0.0.1:4000");
+        assert_eq!(parsed.http_strip[0].0.origin.display_address(), "127.0.0.1:4000");
         assert!(parsed.http_strip[0].0.strip_prefix);
         assert_eq!(parsed.ssh.as_ref().map(OriginAddr::socket_address).as_deref(), Some("127.0.0.1:22"));
         assert_eq!(parsed.tcp.len(), 2);
@@ -317,6 +351,43 @@ file = "./run/health.json"
         assert_eq!(parsed.logging.log_retain, Some(14));
         assert_eq!(parsed.health.addr.as_ref().map(OriginAddr::socket_address).as_deref(), Some("127.0.0.1:20241"));
         assert_eq!(parsed.health.file, Some(dir.path().join("./run/health.json")));
+    }
+
+    #[test]
+    fn parses_https_routes_host_header_and_rejects_invalid_tls_route_options() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ok_doc = r#"
+[[http]]
+origin = "https://127.0.0.1:8443"
+host_header = "app.local:8443"
+ca_file = "./certs/dev-ca.pem"
+origin_server_name = "app.local"
+
+[[http]]
+prefix = "/alt"
+origin = "https://localhost:9443"
+strip_prefix = true
+no_tls_verify = true
+"#;
+        let parsed = parse_serve_config(ok_doc, dir.path()).expect("valid https routes");
+        assert_eq!(parsed.http.len(), 1);
+        assert!(parsed.http[0].origin.is_https());
+        assert_eq!(parsed.http[0].host_header.as_ref().map(http::HeaderValue::as_bytes), Some(&b"app.local:8443"[..]));
+        assert_eq!(parsed.http[0].ca_file, Some(dir.path().join("./certs/dev-ca.pem")));
+        assert_eq!(parsed.http[0].origin_server_name.as_deref(), Some("app.local"));
+        assert_eq!(parsed.http_strip.len(), 1);
+        assert!(parsed.http_strip[0].0.no_tls_verify);
+
+        for bad in [
+            "[[http]]\norigin = 8080\nno_tls_verify = true\n",
+            "[[http]]\norigin = \"http://127.0.0.1:8080\"\nca_file = \"./ca.pem\"\n",
+            "[[http]]\norigin = 8080\norigin_server_name = \"app.local\"\n",
+            "[[http]]\norigin = \"https://127.0.0.1:8443\"\nno_tls_verify = true\nca_file = \"./ca.pem\"\n",
+            "[[http]]\norigin = 8080\nhost_header = \"bad host\"\n",
+            "[[http]]\norigin = \"https://127.0.0.1:8443\"\norigin_server_name = \"bad host!\"\n",
+        ] {
+            assert!(parse_serve_config(bad, dir.path()).is_err(), "{bad}");
+        }
     }
 
     #[test]

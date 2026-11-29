@@ -10,18 +10,59 @@ use clap::Args;
 use flareway_auth::carrier::{CarrierRoute, validate_tcp_name};
 use flareway_auth::noise::{NoisePrivateKey, NoisePublicKey};
 use flareway_edge::ingress::{Ingress, PathPrefix};
-use flareway_edge::service::{HttpOrigin, READY_PATH, SSH_PATH, Service, SessionRegistry, TCP_PATH_PREFIX, TcpOrigin};
-use http::uri::Scheme;
-use http::{StatusCode, Uri};
+use flareway_edge::service::{
+    HttpOrigin, HttpOriginOptions, OriginTlsConfig, READY_PATH, SSH_PATH, Service, SessionRegistry, TCP_PATH_PREFIX,
+    TcpOrigin, validate_origin_server_name,
+};
+use http::uri::{Authority, Scheme};
+use http::{HeaderValue, StatusCode, Uri};
 
-use crate::origin::OriginAddr;
+use crate::auth_options::read_bounded;
+use crate::origin::{HttpOriginTarget, OriginAddr};
 
-/// One HTTP route mapping `[PREFIX=]ADDR` (or bare `ADDR` for `/`) to a local HTTP origin.
+// Why: bounds local CA PEM bundles read from disk cleanly while allowing multi-cert chains.
+const MAX_CA_FILE_BYTES: u64 = 1024 * 1024;
+
+/// One HTTP or HTTPS route mapping `[PREFIX=]TARGET` to a local HTTP/HTTPS origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRoute {
     pub prefix: PathPrefix,
-    pub origin: OriginAddr,
+    pub origin: HttpOriginTarget,
     pub strip_prefix: bool,
+    pub host_header: Option<HeaderValue>,
+    pub no_tls_verify: bool,
+    pub ca_file: Option<PathBuf>,
+    pub origin_server_name: Option<String>,
+}
+
+impl HttpRoute {
+    #[must_use]
+    pub fn plain(prefix: PathPrefix, origin: HttpOriginTarget, strip_prefix: bool) -> Self {
+        Self {
+            prefix,
+            origin,
+            strip_prefix,
+            host_header: None,
+            no_tls_verify: false,
+            ca_file: None,
+            origin_server_name: None,
+        }
+    }
+}
+
+/// Parses and validates an HTTP `Host` header override (`host` or `host:port`, no userinfo/whitespace).
+pub fn parse_host_header(input: &str) -> anyhow::Result<HeaderValue> {
+    anyhow::ensure!(!input.is_empty(), "HTTP Host header override must not be empty");
+    let authority: Authority =
+        input.parse().with_context(|| format!("{input:?} is not a valid HTTP Host header (use host or host:port)"))?;
+    anyhow::ensure!(!authority.as_str().contains('@'), "HTTP Host header override must not contain user information");
+    HeaderValue::from_str(authority.as_str()).context("HTTP Host header override must be valid header ASCII")
+}
+
+/// Validates a TLS SNI server name for local `https://` origins.
+pub fn parse_origin_server_name(input: &str) -> anyhow::Result<String> {
+    validate_origin_server_name(input)?;
+    Ok(input.to_owned())
 }
 
 impl FromStr for HttpRoute {
@@ -34,8 +75,8 @@ impl FromStr for HttpRoute {
         if input.starts_with('/') {
             anyhow::bail!("HTTP route {input:?} must be ADDR or PREFIX=ADDR");
         }
-        let origin: OriginAddr = input.parse()?;
-        Ok(Self { prefix: PathPrefix::new("/").expect("invariant: root prefix is valid"), origin, strip_prefix: false })
+        let origin: HttpOriginTarget = input.parse()?;
+        Ok(Self::plain(PathPrefix::new("/").expect("invariant: root prefix is valid"), origin, false))
     }
 }
 
@@ -60,8 +101,8 @@ fn parse_prefixed_http_route(raw_prefix: &str, raw_addr: &str, strip_prefix: boo
         anyhow::ensure!(!prefix.is_root(), "--http-strip requires a non-root path prefix (use --http for \"/\")");
     }
     validate_http_prefix(&prefix)?;
-    let origin: OriginAddr = raw_addr.parse()?;
-    Ok(HttpRoute { prefix, origin, strip_prefix })
+    let origin: HttpOriginTarget = raw_addr.parse()?;
+    Ok(HttpRoute::plain(prefix, origin, strip_prefix))
 }
 
 pub(crate) fn validate_http_prefix(prefix: &PathPrefix) -> anyhow::Result<()> {
@@ -154,12 +195,24 @@ pub struct AnnouncementSecrets {
 
 #[derive(Args, Default)]
 pub struct ExposeArgs {
-    /// Local HTTP server to expose as [PREFIX=]ADDR (port or host:port); repeat for multiple path-prefix routes.
-    #[arg(long, value_name = "[PREFIX=]ADDR")]
+    /// Local HTTP/HTTPS server to expose as [PREFIX=]TARGET (port, host:port, http://..., or https://...); repeat for multiple routes.
+    #[arg(long, value_name = "[PREFIX=]TARGET")]
     pub http: Vec<HttpRoute>,
-    /// Local HTTP server to expose as PREFIX=ADDR, stripping PREFIX before forwarding and setting X-Forwarded-Prefix.
-    #[arg(long = "http-strip", value_name = "PREFIX=ADDR")]
+    /// Local HTTP/HTTPS server to expose as PREFIX=TARGET, stripping PREFIX before forwarding and setting X-Forwarded-Prefix.
+    #[arg(long = "http-strip", value_name = "PREFIX=TARGET")]
     pub http_strip: Vec<StrippedHttpRoute>,
+    /// Override the HTTP `Host` header sent to local HTTP/HTTPS origins (e.g. `localhost:3000`).
+    #[arg(long = "http-host-header", value_name = "HOST", value_parser = parse_host_header)]
+    pub http_host_header: Option<HeaderValue>,
+    /// Disable TLS certificate verification for local `https://` origins (for self-signed local dev certs).
+    #[arg(long = "http-no-tls-verify", conflicts_with = "http_ca_file")]
+    pub http_no_tls_verify: bool,
+    /// PEM CA certificate bundle to trust for local `https://` origins.
+    #[arg(long = "http-ca-file", value_name = "PATH", conflicts_with = "http_no_tls_verify")]
+    pub http_ca_file: Option<PathBuf>,
+    /// Override TLS SNI server name for local `https://` origins.
+    #[arg(long = "http-origin-server-name", value_name = "HOST", value_parser = parse_origin_server_name)]
+    pub http_origin_server_name: Option<String>,
     /// Local SSH server to expose, as a port or host:port.
     #[arg(long, value_name = "ADDR")]
     pub ssh: Option<OriginAddr>,
@@ -187,8 +240,30 @@ impl ExposeArgs {
 
     #[must_use]
     pub fn http_routes(&self) -> Vec<HttpRoute> {
-        let mut routes: Vec<HttpRoute> =
-            self.http.iter().cloned().chain(self.http_strip.iter().map(|stripped| stripped.0.clone())).collect();
+        let mut routes: Vec<HttpRoute> = self
+            .http
+            .iter()
+            .cloned()
+            .chain(self.http_strip.iter().map(|stripped| stripped.0.clone()))
+            .map(|mut route| {
+                if let Some(host) = &self.http_host_header {
+                    route.host_header = Some(host.clone());
+                }
+                if route.origin.is_https() {
+                    if self.http_no_tls_verify {
+                        route.no_tls_verify = true;
+                        route.ca_file = None;
+                    } else if let Some(ca_file) = &self.http_ca_file {
+                        route.ca_file = Some(ca_file.clone());
+                        route.no_tls_verify = false;
+                    }
+                    if let Some(sni) = &self.http_origin_server_name {
+                        route.origin_server_name = Some(sni.clone());
+                    }
+                }
+                route
+            })
+            .collect();
         routes.sort_by(|a, b| a.prefix.cmp(&b.prefix));
         routes
     }
@@ -202,8 +277,29 @@ impl ExposeArgs {
             anyhow::ensure!(!self.tcp.is_empty(), "--e2e and --e2e-key-file require at least one --tcp route");
             anyhow::ensure!(!(self.e2e && self.e2e_key_file.is_some()), "--e2e and --e2e-key-file cannot be combined");
         }
+        if self.http_host_header.is_some() {
+            anyhow::ensure!(self.has_http(), "--http-host-header requires at least one --http or --http-strip route");
+        }
+        anyhow::ensure!(
+            !(self.http_no_tls_verify && self.http_ca_file.is_some()),
+            "--http-no-tls-verify and --http-ca-file cannot be combined"
+        );
+        if let Some(path) = &self.http_ca_file {
+            anyhow::ensure!(!path.as_os_str().is_empty(), "--http-ca-file must not be empty");
+        }
+        if let Some(sni) = &self.http_origin_server_name {
+            validate_origin_server_name(sni)?;
+        }
+        let has_https =
+            self.http.iter().chain(self.http_strip.iter().map(|s| &s.0)).any(|route| route.origin.is_https());
+        if self.http_no_tls_verify || self.http_ca_file.is_some() || self.http_origin_server_name.is_some() {
+            anyhow::ensure!(
+                has_https,
+                "--http-no-tls-verify, --http-ca-file and --http-origin-server-name require at least one https:// origin"
+            );
+        }
         let mut seen_http = HashSet::with_capacity(self.http.len() + self.http_strip.len());
-        for route in self.http.iter().chain(self.http_strip.iter().map(|stripped| &stripped.0)) {
+        for route in self.http_routes() {
             validate_http_prefix(&route.prefix)?;
             if route.strip_prefix {
                 anyhow::ensure!(
@@ -211,8 +307,30 @@ impl ExposeArgs {
                     "--http-strip requires a non-root path prefix (use --http for \"/\")"
                 );
             }
+            if !route.origin.is_https() {
+                anyhow::ensure!(
+                    !route.no_tls_verify && route.ca_file.is_none() && route.origin_server_name.is_none(),
+                    "HTTP route {:?} uses TLS options (no_tls_verify/ca_file/origin_server_name) on a non-HTTPS origin",
+                    route.prefix.as_str()
+                );
+            }
             anyhow::ensure!(
-                seen_http.insert(route.prefix.as_str()),
+                !(route.no_tls_verify && route.ca_file.is_some()),
+                "HTTP route {:?} cannot set both no_tls_verify and ca_file",
+                route.prefix.as_str()
+            );
+            if let Some(ca_file) = &route.ca_file {
+                anyhow::ensure!(
+                    !ca_file.as_os_str().is_empty(),
+                    "HTTP route {:?} ca_file must not be empty",
+                    route.prefix.as_str()
+                );
+            }
+            if let Some(sni) = &route.origin_server_name {
+                validate_origin_server_name(sni)?;
+            }
+            anyhow::ensure!(
+                seen_http.insert(route.prefix.as_str().to_owned()),
                 "duplicate HTTP route prefix {:?}",
                 route.prefix.as_str()
             );
@@ -251,10 +369,38 @@ impl ExposeArgs {
                 ingress.route(path, tcp_service(route.origin.socket_address(), tcp_route, sessions, e2e_key.cloned()));
         }
         for route in self.http_routes() {
-            let mut origin = HttpOrigin::new(route.origin.authority().clone());
-            if route.strip_prefix {
-                origin = origin.with_strip_prefix(route.prefix.clone());
-            }
+            let tls = if route.origin.is_https() {
+                let ca_pem = match &route.ca_file {
+                    Some(path) => {
+                        let bytes = read_bounded(
+                            path,
+                            MAX_CA_FILE_BYTES + 1,
+                            "reading HTTPS origin CA file",
+                            "HTTPS origin CA file",
+                        )?;
+                        anyhow::ensure!(
+                            u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= MAX_CA_FILE_BYTES,
+                            "HTTPS origin CA file {} exceeds maximum size ({MAX_CA_FILE_BYTES} bytes)",
+                            path.display()
+                        );
+                        Some(bytes)
+                    }
+                    None => None,
+                };
+                Some(OriginTlsConfig {
+                    no_tls_verify: route.no_tls_verify,
+                    server_name: route.origin_server_name.clone(),
+                    ca_pem,
+                })
+            } else {
+                None
+            };
+            let options = HttpOriginOptions {
+                strip_prefix: route.strip_prefix.then(|| route.prefix.clone()),
+                host_header: route.host_header,
+                tls,
+            };
+            let origin = HttpOrigin::with_options(route.origin.authority().clone(), options)?;
             if route.prefix.is_root() {
                 ingress = ingress.fallback(Service::Http(origin));
             } else {
@@ -285,7 +431,7 @@ impl ExposeArgs {
                     "HTTP ({}): https://{authority}{} -> {}{strip}",
                     route.prefix,
                     route.prefix,
-                    route.origin.socket_address()
+                    route.origin.display_address()
                 ));
             }
         }
@@ -362,20 +508,51 @@ mod tests {
             ("8080", "/", "127.0.0.1:8080", false),
             ("localhost:3000", "/", "localhost:3000", false),
             ("[::1]:8080", "/", "[::1]:8080", false),
+            ("http://127.0.0.1:8080", "/", "127.0.0.1:8080", false),
+            ("https://127.0.0.1:8443", "/", "https://127.0.0.1:8443", false),
             ("/=3000", "/", "127.0.0.1:3000", false),
             ("/api=8080", "/api", "127.0.0.1:8080", false),
+            ("/api=https://127.0.0.1:8443", "/api", "https://127.0.0.1:8443", false),
             ("/api/v2=localhost:9000", "/api/v2", "localhost:9000", false),
         ] {
             let route: HttpRoute = input.parse().expect("valid http route");
             assert_eq!(route.prefix.as_str(), expected_prefix, "{input}");
-            assert_eq!(route.origin.socket_address(), expected_addr, "{input}");
+            assert_eq!(route.origin.display_address(), expected_addr, "{input}");
             assert_eq!(route.strip_prefix, expected_strip, "{input}");
         }
 
         let stripped: StrippedHttpRoute = "/docs=4000".parse().expect("valid stripped route");
         assert_eq!(stripped.0.prefix.as_str(), "/docs");
-        assert_eq!(stripped.0.origin.socket_address(), "127.0.0.1:4000");
+        assert_eq!(stripped.0.origin.display_address(), "127.0.0.1:4000");
         assert!(stripped.0.strip_prefix);
+
+        let https_cli = Options::try_parse_from([
+            "test",
+            "--http",
+            "https://127.0.0.1:8443",
+            "--http-host-header",
+            "dev.local:8443",
+            "--http-no-tls-verify",
+            "--http-origin-server-name",
+            "dev.local",
+        ])
+        .expect("https cli flags");
+        https_cli.expose.validate().expect("valid https cli flags");
+        let routes = https_cli.expose.http_routes();
+        assert!(routes[0].origin.is_https());
+        assert!(routes[0].no_tls_verify);
+        assert_eq!(routes[0].host_header.as_ref().map(HeaderValue::as_bytes), Some(&b"dev.local:8443"[..]));
+        assert_eq!(routes[0].origin_server_name.as_deref(), Some("dev.local"));
+
+        // TLS flags require at least one https:// route; --http-host-header requires an HTTP route.
+        for bad_argv in [
+            ["test", "--http", "8080", "--http-no-tls-verify"].as_slice(),
+            ["test", "--http", "8080", "--http-origin-server-name", "dev.local"].as_slice(),
+            ["test", "--ssh", "22", "--http-host-header", "dev.local"].as_slice(),
+        ] {
+            let parsed = Options::try_parse_from(bad_argv).expect("syntax ok");
+            assert!(parsed.expose.validate().is_err(), "{bad_argv:?}");
+        }
 
         let strip_only = Options::try_parse_from(["test", "--http-strip", "/docs=4000"]).expect("group accepts strip");
         assert!(strip_only.expose.has_http());

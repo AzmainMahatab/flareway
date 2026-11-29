@@ -30,6 +30,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "r
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rustls = "0.23.46"
 rustls-pki-types = "1.16.0"
+rustls-platform-verifier = "0.7.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
 serde_urlencoded = "0.7.1"
@@ -38,6 +39,7 @@ tokio = { version = "1.54.1", features = ["net", "io-util", "rt", "sync", "time"
 tokio-rustls = "0.26.6"
 tokio-tungstenite = "0.30.0"
 tokio-util = { version = "0.7.20", features = ["rt", "io"] }
+tower-service = "0.3.3"
 tracing = "0.1.44"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 webpki-roots = "1.0.12"

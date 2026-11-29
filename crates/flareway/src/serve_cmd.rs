@@ -91,12 +91,13 @@ pub fn resolve_config_file(
     resolve_with_config(args, Some(cfg), &LoggingArgs::default())
 }
 
-/// Validates a TOML profile for `flareway service install` (including credentials, E2E key, auth files and health).
+/// Validates a TOML profile for `flareway service install` (including credentials, origins/CA files, E2E key, auth files and health).
 pub fn validate_service_config(config_path: &Path) -> anyhow::Result<WorkerName> {
     let (resolved, _) = resolve_config_file(config_path, None)?;
     resolved.expose.validate()?;
     resolved.health.validate()?;
     let _ = resolved.expose.e2e_key_file.as_deref().map(crate::auth_options::read_noise_private_key).transpose()?;
+    let _ = resolved.expose.ingress_with_options(None, None)?;
     let _ = AuthConfig::load(resolved.auth, &resolved.expose)?;
     let _ = resolved.account.load()?;
     Ok(resolved.name)
@@ -122,7 +123,18 @@ fn resolve_with_config(
     } else {
         (cfg.e2e, cfg.e2e_key_file)
     };
-    let expose = ExposeArgs { http, http_strip, ssh, tcp, e2e, e2e_key_file };
+    let expose = ExposeArgs {
+        http,
+        http_strip,
+        http_host_header: args.expose.http_host_header,
+        http_no_tls_verify: args.expose.http_no_tls_verify,
+        http_ca_file: args.expose.http_ca_file,
+        http_origin_server_name: args.expose.http_origin_server_name,
+        ssh,
+        tcp,
+        e2e,
+        e2e_key_file,
+    };
     expose.validate()?;
 
     let auth = AuthArgs {

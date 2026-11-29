@@ -1,3 +1,9 @@
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
 use bytes::Bytes;
 use flareway_auth::{AuthError, STRIPPED_ORIGIN_HEADERS, cookies};
 use http::uri::{Authority, PathAndQuery};
@@ -5,12 +11,24 @@ use http::{HeaderValue, Request, Response, StatusCode, Uri, header, request};
 use http_body_util::{BodyExt, Either, Empty};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::io::AsyncWriteExt;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls_platform_verifier::BuilderVerifierExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tower_service::Service as TowerService;
 use tracing::{debug, warn};
 
 use super::{CONNECT_TIMEOUT, EdgeRequest, Exchange, respond_with_status};
+use crate::EdgeError;
 use crate::ingress::PathPrefix;
 use crate::request::INTERNAL_UPGRADE;
 use crate::transport::{EdgeBody, EdgeResponder, duplex};
@@ -18,19 +36,53 @@ use crate::transport::{EdgeBody, EdgeResponder, duplex};
 type OriginBody = Either<EdgeBody, Empty<Bytes>>;
 const FORWARDED_PREFIX_HEADER: header::HeaderName = header::HeaderName::from_static("x-forwarded-prefix");
 
-/// A local HTTP server, reached over HTTP/1.1.
+/// TLS settings for a local `https://` origin.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OriginTlsConfig {
+    /// Disable TLS certificate verification (explicit opt-in for self-signed local dev certificates).
+    pub no_tls_verify: bool,
+    /// Override TLS SNI server name (defaults to the origin authority's host).
+    pub server_name: Option<String>,
+    /// Custom PEM CA certificate bundle to trust instead of the OS root store.
+    pub ca_pem: Option<Vec<u8>>,
+}
+
+/// Validates a TLS server name (DNS hostname or IP literal) for an HTTPS origin SNI override.
+pub fn validate_origin_server_name(input: &str) -> Result<(), EdgeError> {
+    let raw = input.trim_start_matches('[').trim_end_matches(']');
+    if raw.is_empty() {
+        return Err(EdgeError::InvalidConfig("HTTPS origin server name must not be empty"));
+    }
+    ServerName::try_from(raw.to_owned())
+        .map(|_| ())
+        .map_err(|_| EdgeError::InvalidConfig("HTTPS origin server name is not a valid DNS name or IP address"))
+}
+
+/// Optional settings for [`HttpOrigin`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HttpOriginOptions {
+    pub strip_prefix: Option<PathPrefix>,
+    pub host_header: Option<HeaderValue>,
+    pub tls: Option<OriginTlsConfig>,
+}
+
+/// A local HTTP or HTTPS server, reached over HTTP/1.1 (with WebSocket upgrade pass-through).
 #[derive(Clone)]
 pub struct HttpOrigin {
     authority: Authority,
+    is_https: bool,
     strip_prefix: Option<PathPrefix>,
-    client: Client<HttpConnector, OriginBody>,
+    host_header: Option<HeaderValue>,
+    client: Client<OriginConnector, OriginBody>,
 }
 
 impl std::fmt::Debug for HttpOrigin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpOrigin")
             .field("authority", &self.authority)
+            .field("is_https", &self.is_https)
             .field("strip_prefix", &self.strip_prefix)
+            .field("host_header", &self.host_header)
             .finish_non_exhaustive()
     }
 }
@@ -38,11 +90,18 @@ impl std::fmt::Debug for HttpOrigin {
 impl HttpOrigin {
     #[must_use]
     pub fn new(authority: Authority) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        let client = Client::builder(TokioExecutor::new()).build(OriginConnector::plain());
+        Self { authority, is_https: false, strip_prefix: None, host_header: None, client }
+    }
+
+    pub fn with_options(authority: Authority, options: HttpOriginOptions) -> Result<Self, EdgeError> {
+        let strip_prefix = options.strip_prefix.filter(|prefix| !prefix.is_root());
+        let (is_https, connector) = match options.tls {
+            None => (false, OriginConnector::plain()),
+            Some(tls) => (true, OriginConnector::https(&authority, &tls)?),
+        };
         let client = Client::builder(TokioExecutor::new()).build(connector);
-        Self { authority, strip_prefix: None, client }
+        Ok(Self { authority, is_https, strip_prefix, host_header: options.host_header, client })
     }
 
     #[must_use]
@@ -59,6 +118,16 @@ impl HttpOrigin {
     #[must_use]
     pub fn authority(&self) -> &Authority {
         &self.authority
+    }
+
+    #[must_use]
+    pub fn is_https(&self) -> bool {
+        self.is_https
+    }
+
+    #[must_use]
+    pub fn host_header(&self) -> Option<&HeaderValue> {
+        self.host_header.as_ref()
     }
 
     pub(super) async fn serve(&self, req: EdgeRequest) {
@@ -126,7 +195,7 @@ impl HttpOrigin {
     ) -> Result<Request<OriginBody>, AuthError> {
         let path = rewrite_path_and_query(parts.uri.path_and_query(), self.strip_prefix.as_ref())?;
         let uri = Uri::builder()
-            .scheme("http")
+            .scheme(if self.is_https { "https" } else { "http" })
             .authority(self.authority.clone())
             .path_and_query(path)
             .build()
@@ -148,8 +217,11 @@ impl HttpOrigin {
                 HeaderValue::from_str(prefix.as_str()).expect("invariant: PathPrefix contains only visible ASCII"),
             );
         }
-        // Why: like cloudflared, the origin sees the public hostname the eyeball asked for, not our dial address.
-        if let Some(host) = parts.uri.authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok()) {
+        // Why: by default the origin sees the public hostname the eyeball asked for; an explicit host_header
+        // overrides it for local dev servers with strict Host allowlists (e.g. Vite, Django, Rails).
+        if let Some(host_override) = &self.host_header {
+            headers.insert(header::HOST, host_override.clone());
+        } else if let Some(host) = parts.uri.authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok()) {
             headers.entry(header::HOST).or_insert(host);
         }
         if exchange == Exchange::WebSocket {
@@ -245,6 +317,202 @@ async fn forward_response(response: Response<Incoming>, respond: EdgeResponder) 
 fn log_send(result: std::io::Result<()>) {
     if let Err(err) = result {
         debug!(%err, "could not finish the response stream");
+    }
+}
+
+#[derive(Clone)]
+enum OriginDial {
+    Plain,
+    Tls { connector: TlsConnector, server_name: ServerName<'static> },
+}
+
+#[derive(Clone)]
+struct OriginConnector {
+    dial: OriginDial,
+}
+
+impl OriginConnector {
+    fn plain() -> Self {
+        Self { dial: OriginDial::Plain }
+    }
+
+    fn https(authority: &Authority, tls: &OriginTlsConfig) -> Result<Self, EdgeError> {
+        if tls.no_tls_verify && tls.ca_pem.is_some() {
+            return Err(EdgeError::InvalidConfig("no_tls_verify and ca_pem cannot both be set for an HTTPS origin"));
+        }
+        let server_name = if let Some(name) = &tls.server_name {
+            let raw = name.trim_start_matches('[').trim_end_matches(']');
+            ServerName::try_from(raw.to_owned()).map_err(|_| {
+                EdgeError::InvalidConfig("HTTPS origin server name is not a valid DNS name or IP address")
+            })?
+        } else {
+            let raw_host = authority.host().trim_start_matches('[').trim_end_matches(']');
+            ServerName::try_from(raw_host.to_owned())
+                .map_err(|_| EdgeError::InvalidConfig("HTTPS origin host is not a valid TLS server name"))?
+        };
+        let config = build_origin_tls_config(tls)?;
+        Ok(Self { dial: OriginDial::Tls { connector: TlsConnector::from(Arc::new(config)), server_name } })
+    }
+}
+
+fn build_origin_tls_config(tls: &OriginTlsConfig) -> Result<ClientConfig, EdgeError> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .expect("invariant: AWS-LC supports default TLS versions");
+    let mut config = if tls.no_tls_verify {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureOriginVerifier::new(provider)))
+            .with_no_client_auth()
+    } else if let Some(pem) = &tls.ca_pem {
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| EdgeError::InvalidConfig("HTTPS origin CA file contains invalid PEM"))?;
+        if certs.is_empty() {
+            return Err(EdgeError::InvalidConfig("HTTPS origin CA file contains no certificates"));
+        }
+        let mut roots = RootCertStore::empty();
+        let (added, _) = roots.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err(EdgeError::InvalidConfig("HTTPS origin CA file contains no usable X.509 certificates"));
+        }
+        builder.with_root_certificates(roots).with_no_client_auth()
+    } else {
+        builder
+            .with_platform_verifier()
+            .map_err(|_| EdgeError::InvalidConfig("failed to initialize platform TLS verifier for HTTPS origin"))?
+            .with_no_client_auth()
+    };
+    // Why: HttpOrigin proxies HTTP/1.1 (including WebSocket upgrades); advertising only http/1.1 avoids h2 ALPN mismatch.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+#[derive(Debug)]
+struct InsecureOriginVerifier {
+    provider: Arc<CryptoProvider>,
+}
+
+impl InsecureOriginVerifier {
+    fn new(provider: Arc<CryptoProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+impl ServerCertVerifier for InsecureOriginVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        // Why: explicitly opted in via `no_tls_verify` for self-signed local development servers.
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+enum OriginStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for OriginStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for OriginStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+impl Connection for OriginStream {
+    fn connected(&self) -> Connected {
+        Connected::new()
+    }
+}
+
+impl TowerService<Uri> for OriginConnector {
+    type Response = TokioIo<OriginStream>;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let dial = self.dial.clone();
+        Box::pin(async move {
+            let host = uri
+                .host()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "origin URI has no host"))?
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_owned();
+            let port = uri.port_u16().unwrap_or(if matches!(dial, OriginDial::Tls { .. }) { 443 } else { 80 });
+            let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out connecting to origin"))??;
+            tcp.set_nodelay(true)?;
+            let stream = match dial {
+                OriginDial::Plain => OriginStream::Plain(tcp),
+                OriginDial::Tls { connector, server_name } => {
+                    let tls = timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp)).await.map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "timed out during origin TLS handshake")
+                    })??;
+                    OriginStream::Tls(Box::new(tls))
+                }
+            };
+            Ok(TokioIo::new(stream))
+        })
     }
 }
 
@@ -449,5 +717,141 @@ mod tests {
             Request::builder().uri("https://relay.example/").method(Method::GET).body(Bytes::new()).expect("req");
         let root_resp = call_service(prefix_only.resolve("/"), root_req, Exchange::Http).await;
         assert_eq!(root_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn test_tls_acceptor(san: &str) -> (tokio_rustls::TlsAcceptor, Vec<u8>) {
+        let cert = rcgen::generate_simple_self_signed(vec![san.to_owned()]).expect("self-signed cert");
+        let cert_der = cert.cert.der().clone();
+        let cert_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, cert_der.as_ref());
+        let cert_pem = format!("-----BEGIN CERTIFICATE-----\n{cert_b64}\n-----END CERTIFICATE-----\n").into_bytes();
+        let key_der = rustls_pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).expect("key der");
+
+        let server_cfg =
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("tls versions")
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .expect("server cert");
+        (tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg)), cert_pem)
+    }
+
+    async fn serve_host_echo<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut io: S, label: &str) {
+        let mut buf = vec![0u8; 4096];
+        let mut filled = 0usize;
+        let head_end = loop {
+            let Ok(n) = io.read(&mut buf[filled..]).await else { return };
+            if n == 0 {
+                break filled;
+            }
+            filled += n;
+            if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]);
+        let host = head
+            .split("\r\n")
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("host").then(|| val.trim().to_owned())
+            })
+            .unwrap_or_else(|| "-".to_owned());
+        let body = format!("{label} host={host}");
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let _ = io.write_all(response.as_bytes()).await;
+        let _ = io.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn https_origin_verifies_tls_supports_custom_ca_sni_no_tls_verify_and_host_header_override() {
+        let (acceptor, cert_pem) = test_tls_acceptor("app.local");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let authority: Authority = format!("127.0.0.1:{}", addr.port()).parse().expect("authority");
+
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor.accept(tcp).await {
+                        serve_host_echo(tls, "tls-ok").await;
+                    }
+                });
+            }
+        });
+
+        let make_req = || {
+            Request::builder()
+                .uri("https://public.workers.dev/hello")
+                .method(Method::GET)
+                .body(Bytes::new())
+                .expect("req")
+        };
+
+        // 1. Default verified HTTPS rejects untrusted self-signed certificates with 502.
+        let strict = HttpOrigin::with_options(
+            authority.clone(),
+            HttpOriginOptions {
+                strip_prefix: None,
+                host_header: None,
+                tls: Some(OriginTlsConfig {
+                    no_tls_verify: false,
+                    server_name: Some("app.local".to_owned()),
+                    ca_pem: None,
+                }),
+            },
+        )
+        .expect("strict origin");
+        assert!(strict.is_https());
+        assert_eq!(
+            call_service(&Service::Http(strict), make_req(), Exchange::Http).await.status(),
+            StatusCode::BAD_GATEWAY
+        );
+
+        // 2. Custom CA PEM + SNI override + Host header override succeeds and delivers overridden Host.
+        let custom_ca = HttpOrigin::with_options(
+            authority.clone(),
+            HttpOriginOptions {
+                strip_prefix: None,
+                host_header: Some(HeaderValue::from_static("internal.local:8443")),
+                tls: Some(OriginTlsConfig {
+                    no_tls_verify: false,
+                    server_name: Some("app.local".to_owned()),
+                    ca_pem: Some(cert_pem.clone()),
+                }),
+            },
+        )
+        .expect("custom ca origin");
+        assert_eq!(custom_ca.host_header().map(HeaderValue::as_bytes), Some(&b"internal.local:8443"[..]));
+        let ca_resp = call_service(&Service::Http(custom_ca), make_req(), Exchange::Http).await;
+        assert_eq!(ca_resp.status(), StatusCode::OK);
+        assert_eq!(ca_resp.body().as_ref(), b"tls-ok host=internal.local:8443");
+
+        // 3. Explicit no_tls_verify succeeds against the self-signed cert and keeps default public Host when unset.
+        let insecure = HttpOrigin::with_options(
+            authority.clone(),
+            HttpOriginOptions {
+                strip_prefix: None,
+                host_header: None,
+                tls: Some(OriginTlsConfig { no_tls_verify: true, server_name: None, ca_pem: None }),
+            },
+        )
+        .expect("no_tls_verify origin");
+        let insecure_resp = call_service(&Service::Http(insecure), make_req(), Exchange::Http).await;
+        assert_eq!(insecure_resp.status(), StatusCode::OK);
+        assert_eq!(insecure_resp.body().as_ref(), b"tls-ok host=public.workers.dev");
+
+        // 4. Invalid TLS configurations fail fast at construction time.
+        for bad_tls in [
+            OriginTlsConfig { no_tls_verify: true, server_name: None, ca_pem: Some(cert_pem) },
+            OriginTlsConfig { no_tls_verify: false, server_name: None, ca_pem: Some(Vec::new()) },
+            OriginTlsConfig { no_tls_verify: false, server_name: None, ca_pem: Some(b"not pem".to_vec()) },
+            OriginTlsConfig { no_tls_verify: false, server_name: Some("bad host!".to_owned()), ca_pem: None },
+        ] {
+            let opts = HttpOriginOptions { strip_prefix: None, host_header: None, tls: Some(bad_tls) };
+            assert!(HttpOrigin::with_options(authority.clone(), opts).is_err());
+        }
     }
 }

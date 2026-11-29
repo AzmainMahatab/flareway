@@ -37,9 +37,12 @@
 - **HTTP reverse proxy:**
   - multiple path-prefix origins via `--http [PREFIX=]ADDR` (preserving request paths) and `--http-strip PREFIX=ADDR`
     (stripping prefixes, setting `X-Forwarded-Prefix`, and rejecting dot-segments with `400`);
+  - `http://` and `https://` local origins (verified against OS trust roots by default, with opt-in
+    `--http-no-tls-verify`, `--http-ca-file PATH`, and `--http-origin-server-name NAME`, or per-route equivalents in
+    `[[http]]`);
   - streaming bodies both ways; HTTP trailers with `--protocol http2`;
-  - WebSocket upgrades passed through to the origin;
-  - the origin sees the public `Host`.
+  - WebSocket upgrades passed through to the origin (over HTTP or HTTPS);
+  - the origin sees the public `Host` by default, or an explicit `--http-host-header` / per-route `host_header` override.
 - **High availability:** 4 edge connections spread across both regions, with the edge address rotating on each retry
   and randomized (full-jitter) exponential backoff below 32 s as in cloudflared, or the edge's own retry hint when it gives one. After every address in a
   connection's assigned region fails registration, it resolves the edge addresses again. Healthy connections stay up.

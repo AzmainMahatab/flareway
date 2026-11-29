@@ -36,8 +36,11 @@ export CLOUDFLARE_ACCOUNT_ID=...   # dashboard → Workers & Pages → Account I
 export CLOUDFLARE_API_TOKEN=...
 flareway serve --name mybox --http 8080 --ssh 22 --tcp pg=5432
 
-# Or expose several HTTP origins on one hostname (`--http-strip` removes PREFIX and sets X-Forwarded-Prefix)
-flareway serve --name app --http 3000 --http /api=8080 --http-strip /docs=4000
+# Or expose several HTTP/HTTPS origins on one hostname (`--http-strip` removes PREFIX and sets X-Forwarded-Prefix)
+flareway serve --name app --http 3000 --http /api=https://127.0.0.1:8443 --http-no-tls-verify --http-strip /docs=4000
+
+# Override the Host header for dev servers enforcing Host allowlists (Vite, Django, Rails)
+flareway quick --http 5173 --http-host-header localhost:5173
 ```
 
 - The first run deploys a tiny relay Worker at `https://mybox.<your-subdomain>.workers.dev`.
@@ -62,10 +65,14 @@ e2e = true
 
 [[http]]
 origin = 3000
+host_header = "localhost:3000"
 
 [[http]]
 prefix = "/api"
-origin = "127.0.0.1:8080"
+origin = "https://127.0.0.1:8443"
+ca_file = "./certs/dev-ca.pem"
+origin_server_name = "api.local"
+# Or `no_tls_verify = true` for self-signed dev servers without a CA bundle
 
 [[http]]
 prefix = "/docs"
