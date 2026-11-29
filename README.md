@@ -8,23 +8,55 @@ flareway is a single Rust binary:
 - On the machine you connect from, it acts as the SSH `ProxyCommand` (`proxy`) and local TCP port forwarder (`forward`)
   over HTTPS WebSockets.
 
-> Status: pre-release (see [ROADMAP.md](ROADMAP.md)).
-
 ## Install
 
-Install the same binary on both machines. No release has been published yet; build from source with the pinned
-Rust toolchain (rustup installs it from `rust-toolchain.toml`):
+Install the same binary on both machines (the host running `serve`/`quick` and any client running `proxy`/`forward`).
+
+### Release archives
+
+Download the archive for your platform and `SHA256SUMS.txt` from the [GitHub Releases](https://github.com/AzmainMahatab/flareway/releases) page:
+
+| Platform | Archive |
+|---|---|
+| Linux x64 (static musl) | `flareway-v<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux ARM64 (static musl) | `flareway-v<version>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS Apple Silicon | `flareway-v<version>-aarch64-apple-darwin.tar.gz` |
+| Windows x64 | `flareway-v<version>-x86_64-pc-windows-msvc.zip` |
+| Windows ARM64 | `flareway-v<version>-aarch64-pc-windows-msvc.zip` |
+
+Verify the checksum and Sigstore build provenance before unpacking:
+
+```sh
+sha256sum -c SHA256SUMS.txt --ignore-missing
+gh attestation verify flareway-v<version>-<target>.<ext> \
+  --repo AzmainMahatab/flareway \
+  --signer-workflow AzmainMahatab/flareway/.github/workflows/release.yml
+```
+
+Unpack the archive and place `flareway` (or `flareway.exe`) on your `PATH`. Each archive also includes `LICENSE`, documentation, shell completions (`completions/`), and the manual page (`flareway.1`).
+
+### Build from source
+
+With the pinned Rust toolchain (`rustup` installs it from `rust-toolchain.toml`):
+
+```sh
+cargo install --locked --git https://github.com/AzmainMahatab/flareway flareway
+```
+
+Or from a local checkout:
 
 ```sh
 git clone https://github.com/AzmainMahatab/flareway
 cargo install --locked --path flareway/crates/flareway
 ```
 
-This puts `flareway` in `~/.cargo/bin`. Upgrade by pulling and repeating the install; `cargo uninstall flareway`
-removes it. Saved tunnel state and logs stay in the state directory described under
-[Connecting over SSH](#connecting-over-ssh); `flareway cleanup` removes a relay Worker and its state.
+This puts `flareway` in `~/.cargo/bin`.
 
-Once releases are published, each archive holds the binary, documentation, shell completions and the manual page.
+### Upgrade and uninstall
+
+- **Upgrade:** replace the unpacked binary with the newer release archive, or re-run `cargo install --locked --git https://github.com/AzmainMahatab/flareway flareway`.
+- **Uninstall:** remove the unpacked binary (or run `cargo uninstall flareway`). Saved tunnel state and logs remain in the state directory described under [Connecting over SSH](#connecting-over-ssh); run `flareway cleanup --name NAME` to delete a relay Worker and its saved credentials, and `flareway service uninstall` if you installed a background service.
+
 If something does not work, see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ## Fixed URL (free Cloudflare account, no domain)
