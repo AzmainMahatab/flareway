@@ -9,7 +9,7 @@ The repository follows the `trusted-repo` baseline ([R28](roadmap/R28.md#r28-ado
 | [`ci.yml`](../.github/workflows/ci.yml) | Owner branch pushes, PRs into `main`, manual dispatch | Rustfmt, `cargo-deny` (`deny.toml`), Clippy/tests on Ubuntu 24.04, Windows x64, Windows 11 ARM64 and macOS 15; Bun/workerd tests; Ruff and actionlint |
 | [`release.yml`](../.github/workflows/release.yml) | `v*` tag push or manual dispatch (`draft`, `prerelease`) | Read version from `Cargo.toml`, tag/changelog (`github-tag-action@v7`), build 5 native release targets, smoke test per architecture, Sigstore build provenance + `gh attestation verify`, LF `SHA256SUMS.txt` + `sha256sum -c`, publish GitHub Release |
 | [`upstream-drift.yml`](../.github/workflows/upstream-drift.yml) | Monday 04:23 UTC or manual dispatch | Compare current cloudflared source against the reviewed revision |
-| [`live-edge.yml`](../.github/workflows/live-edge.yml) | Monday 04:41 UTC or manual dispatch | Real HTTP/2 and QUIC registration/reuse/unregister, followed by incompatible-ALPN fallback |
+| [`live-edge.yml`](../.github/workflows/live-edge.yml) | Monday 04:41 UTC or manual dispatch (`include_relay`, `protocol`) | Ubuntu 24.04 & macOS 15 real HTTP/2 and QUIC reuse/fallback + live `quick`/`proxy`/SSH-alias checks; optional manual `relay` job runs account-backed `serve`/cleanup checks |
 
 Rust `1.100.0` is pinned in `rust-toolchain.toml`; Cargo checks and release builds use `--locked`. Bun `1.4.5` installs the existing lockfile with `--frozen-lockfile`. GitHub Actions sit on their latest major release tags (`@vN`) verified by the `trusted-repo` checks and kept current by daily grouped Dependabot PRs. Ordinary CI has no Cloudflare account or inbox credentials. Rust CLI and smoke tests require OpenSSH.
 
@@ -28,14 +28,10 @@ client source changes; source drift alone does not verify the hosted login servi
 
 ## Live edge checks
 
-The scheduled fixture uses account-free quick tunnels and creates no relay Workers. It requires real Cloudflare
-DNS/API access and outbound TCP/UDP 7844; a failing QUIC path fails the forced-QUIC test. The fallback experiment
-uses a rejected ALPN, rather than pretending to reproduce dropped UDP packets.
+The scheduled fixture runs on both Ubuntu 24.04 and macOS 15 using account-free quick tunnels and creates no relay Workers. It requires real Cloudflare DNS/API access and outbound TCP/UDP 7844; a failing QUIC path fails the forced-QUIC test. It runs HTTP/2 and QUIC registration/reuse/unregister checks, incompatible-ALPN and silent UDP packet-drop fallback checks, and a full `flareway quick` + `proxy` + SSH/SFTP + managed OpenSSH alias check via `tools/live_relay.py --quick`.
 
 The test commands run serially and the pipeline uses explicit Bash `pipefail`, preserving failures through `tee`.
-Logs are uploaded even after a failed test step; artifact names include the run attempt so reruns keep earlier
-diagnostics. Workflow concurrency avoids cancelling an existing edge run. Account-level recovery/auth tests remain
-available through `tools/live_relay.py`; these workflows do not consume a token or send OTP mail.
+Logs are uploaded even after a failed test step; artifact names include the runner OS and run attempt so reruns keep earlier diagnostics. Workflow concurrency avoids cancelling an existing edge run. Manual `workflow_dispatch` accepts `include_relay=true` to also run the account-backed `tools/live_relay.py --from-env` `serve`/recovery/cleanup suite on Ubuntu 24.04 and macOS 15 when `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` repository secrets are configured; scheduled runs never touch secrets or send OTP mail.
 
 ## Release artifacts
 

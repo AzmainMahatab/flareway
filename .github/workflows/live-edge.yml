@@ -2,6 +2,19 @@ name: Live Cloudflare edge
 
 on:
   workflow_dispatch:
+    inputs:
+      include_relay:
+        description: "Also run account-backed live serve/cleanup checks using repository Cloudflare secrets"
+        type: boolean
+        default: false
+      protocol:
+        description: "Transport protocol for live quick/serve checks"
+        type: choice
+        options:
+          - quic
+          - auto
+          - http2
+        default: quic
   schedule:
     # Why: weekly account-free checks detect service drift; avoid the hourly scheduling peak.
     - cron: "41 4 * * 1"
@@ -23,7 +36,12 @@ defaults:
 
 jobs:
   edge:
-    runs-on: ubuntu-24.04
+    name: Live Edge & Quick (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     # Why: allow a cold build plus the fixtures' bounded registration and graceful-drain waits.
     timeout-minutes: 30
     steps:
@@ -32,6 +50,14 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
+      - name: Restore Build Cache
+        uses: Swatinem/rust-cache@v2
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: 0.13.9
+      - name: Check OpenSSH
+        run: ssh -V
       - name: Verify HTTP/2 and QUIC reuse and graceful shutdown
         run: |
           mkdir -p scratch/ci
@@ -45,10 +71,61 @@ jobs:
           cargo test --locked -p flareway-edge --lib -- \
             --ignored --exact tunnel::tests::live_auto_fallback_after_udp_packet_drop \
             --nocapture 2>&1 | tee scratch/ci/fallback-udp-drop.log
+      - name: Verify live quick, proxy, SSH/SFTP and managed OpenSSH aliases
+        env:
+          LIVE_PROTOCOL: ${{ inputs.protocol || 'quic' }}
+        run: |
+          uv run tools/live_relay.py --quick --protocol "$LIVE_PROTOCOL" --log-dir scratch/ci/live-quick \
+            2>&1 | tee scratch/ci/live-quick.log
       - name: Retain edge diagnostics
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: live-edge-logs-${{ github.run_attempt }}
-          path: scratch/ci/*.log
+          name: live-edge-logs-${{ matrix.os }}-${{ github.run_attempt }}
+          path: scratch/ci/
+          if-no-files-found: ignore
+
+  relay:
+    name: Live Relay Serve (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' && inputs.include_relay == true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    # Why: covers initial deploy, credential reuse, recovery, SSH/SFTP, OpenSSH aliases and cleanup.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Restore Build Cache
+        uses: Swatinem/rust-cache@v2
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: 0.13.9
+      - name: Check OpenSSH
+        run: ssh -V
+      - name: Verify live serve, proxy, SSH/SFTP, managed OpenSSH aliases and cleanup
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          LIVE_PROTOCOL: ${{ inputs.protocol || 'quic' }}
+        run: |
+          mkdir -p scratch/ci
+          if [[ -z "$CLOUDFLARE_ACCOUNT_ID" || -z "$CLOUDFLARE_API_TOKEN" ]]; then
+            echo "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN repository secrets must be set when include_relay=true" >&2
+            exit 1
+          fi
+          uv run tools/live_relay.py --from-env --protocol "$LIVE_PROTOCOL" --log-dir scratch/ci/live-relay \
+            2>&1 | tee scratch/ci/live-relay.log
+      - name: Retain relay diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: live-relay-logs-${{ matrix.os }}-${{ github.run_attempt }}
+          path: scratch/ci/
           if-no-files-found: ignore

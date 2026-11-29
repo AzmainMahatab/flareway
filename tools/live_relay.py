@@ -2,9 +2,12 @@
 # requires-python = ">=3.13"
 # dependencies = ["aiohttp", "asyncssh"]
 # ///
-"""Run the opt-in relay recovery test with disposable HTTP/SSH/SFTP origins.
+"""Run opt-in live relay (`serve`) and quick-tunnel (`quick`) verification with disposable HTTP/SSH/SFTP origins.
 
-Usage: uv run tools/live_relay.py --token-file PATH_TO_TOKEN_FILE
+Usage:
+  uv run tools/live_relay.py --token-file PATH_TO_TOKEN_FILE [--protocol auto|quic|http2]
+  uv run tools/live_relay.py --from-env [--protocol auto|quic|http2]
+  uv run tools/live_relay.py --quick [--protocol auto|quic|http2]
 Account credentials reach cargo's environment only. The Rust test deletes its exact test Worker.
 """
 
@@ -17,6 +20,7 @@ import logging
 import os
 import secrets
 import shutil
+import signal
 import tempfile
 from collections.abc import AsyncIterator
 from http.cookies import SimpleCookie
@@ -32,6 +36,10 @@ LOGGER = logging.getLogger("flareway.live_relay")
 HTTP_MARKER = "flareway-recovery-http"
 # Why: a short SSH command and a 64 KiB SFTP roundtrip should fit the production 120 s readiness deadline.
 PROTOCOL_DEADLINE = 60
+# Why: matches serve_cmd::live_tests STARTUP_DEADLINE for quick-tunnel provisioning and 15 s readiness stability.
+QUICK_STARTUP_DEADLINE = 180
+# Why: unregister and drain take up to 30 s; allow scheduling headroom.
+QUICK_SHUTDOWN_DEADLINE = 45
 # Why: exercises multiple SSH/SFTP packets without spending on a throughput benchmark.
 TRANSFER_BYTES = bytes(range(256)) * 256
 # Why: exceeds the connector's 1 MiB stream window to exercise flow control and EOF in both directions.
@@ -110,6 +118,16 @@ def read_credentials(path: Path) -> tuple[str, str]:
     return value_after("Account ID"), value_after("Your API Token")
 
 
+def read_credentials_from_env() -> tuple[str, str]:
+    account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+    if not account or not token:
+        raise ValueError(
+            "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must be set when using --from-env"
+        )
+    return account, token
+
+
 def configure_logging(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     console = logging.StreamHandler()
@@ -128,11 +146,17 @@ async def verify_protocols(
     url: str, phase: str, binary: Path, logs: Path, secret_file: Path | None = None
 ) -> None:
     parsed = urlsplit(url)
+    is_quick = phase == "quick"
+    valid_host = (
+        parsed.hostname is not None and parsed.hostname.endswith(".trycloudflare.com")
+        if is_quick
+        else parsed.hostname is not None
+        and parsed.hostname.startswith("flareway-test-")
+        and parsed.hostname.endswith(".workers.dev")
+    )
     if (
         parsed.scheme != "https"
-        or parsed.hostname is None
-        or not parsed.hostname.startswith("flareway-test-")
-        or not parsed.hostname.endswith(".workers.dev")
+        or not valid_host
         or parsed.username is not None
         or parsed.port is not None
         or parsed.path not in ("", "/")
@@ -140,9 +164,17 @@ async def verify_protocols(
         or parsed.fragment
     ):
         raise ValueError(
-            "Protocol checks require a disposable flareway-test- workers.dev URL"
+            "Protocol checks require a disposable flareway-test- workers.dev or trycloudflare.com URL"
         )
-    if phase not in ("initial", "reuse", "recovery", "secret", "otp", "public-again"):
+    if phase not in (
+        "initial",
+        "reuse",
+        "recovery",
+        "secret",
+        "otp",
+        "public-again",
+        "quick",
+    ):
         raise ValueError("Unknown live-test phase")
     async with asyncio.timeout(PROTOCOL_DEADLINE):
         async with aiohttp.ClientSession() as client:
@@ -168,11 +200,17 @@ async def verify_protocols(
             double_path = parsed._replace(path="//unrelated.invalid/example").geturl()
             if phase != "otp":
                 await verify_http_streams(client, url)
-                async with client.get(double_path, allow_redirects=False) as response:
-                    if response.status != 200 or await response.text() != HTTP_MARKER:
-                        raise RuntimeError(
-                            "Double-slash path escaped the tunnel origin"
-                        )
+                if not is_quick:
+                    async with client.get(
+                        double_path, allow_redirects=False
+                    ) as response:
+                        if (
+                            response.status != 200
+                            or await response.text() != HTTP_MARKER
+                        ):
+                            raise RuntimeError(
+                                "Double-slash path escaped the tunnel origin"
+                            )
                 async with client.get(
                     url,
                     headers={
@@ -278,6 +316,9 @@ async def verify_ssh_config(
         config = root / "config with spaces"
         original = b"# isolated personal config\r\nHost personal\r\n  HostName personal.example\r\n"
         config.write_bytes(original)
+        if os.name != "nt":
+            # Why: OpenSSH refuses `-F` config files writable by group or others (e.g. runners with umask 0002).
+            config.chmod(0o600)
         program = root / f"proxy with spaces %{binary.suffix}"
         shutil.copy2(binary, program)
         for _ in range(2):
@@ -326,23 +367,115 @@ async def verify_ssh_config(
             raise RuntimeError("Removing the managed alias changed personal SSH config")
 
 
+async def build_binary(project: Path) -> Path:
+    build = await asyncio.create_subprocess_exec(
+        "cargo", "build", "--locked", "-p", "flareway", cwd=project
+    )
+    build_status = await build.wait()
+    if build_status != 0:
+        raise RuntimeError(f"cargo build failed with status {build_status}")
+    executable = "flareway.exe" if os.name == "nt" else "flareway"
+    return project / "target" / "debug" / executable
+
+
+async def run_quick(logs: Path, protocol: str) -> int:
+    project = Path(__file__).resolve().parent.parent
+    binary = await build_binary(project)
+    with tempfile.TemporaryDirectory(prefix="flareway-live-quick-") as directory:
+        key = asyncssh.generate_private_key("ssh-ed25519")
+        async with asyncssh.listen(
+            "127.0.0.1",
+            0,
+            server_host_keys=[key],
+            server_factory=NoAuthServer,
+            process_factory=handle_ssh,
+            sftp_factory=lambda channel: asyncssh.SFTPServer(
+                channel, chroot=directory.encode()
+            ),
+        ) as ssh:
+            application = web.Application(client_max_size=4 * 1024 * 1024)
+            application[BROWSER_DONE] = asyncio.Event()
+            application.router.add_route("*", "/.test/echo", http_origin)
+            application.router.add_get("/{path:.*}", http_origin)
+            runner = web.AppRunner(application)
+            await runner.setup()
+            try:
+                server = web.TCPSite(runner, "127.0.0.1", 0)
+                await server.start()
+                addresses = runner.addresses
+                assert len(addresses) == 1, "one local HTTP listener is configured"
+                http_port = addresses[0][1]
+                stderr_path = logs / "quick-stderr.log"
+                with stderr_path.open("wb") as stderr_file:
+                    proc = await asyncio.create_subprocess_exec(
+                        str(binary),
+                        "--log-dir",
+                        str(logs),
+                        "quick",
+                        "--http",
+                        f"127.0.0.1:{http_port}",
+                        "--ssh",
+                        f"127.0.0.1:{ssh.get_port()}",
+                        "--protocol",
+                        protocol,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=stderr_file,
+                    )
+                    try:
+                        assert proc.stdout is not None
+                        url: str | None = None
+                        async with asyncio.timeout(QUICK_STARTUP_DEADLINE):
+                            while True:
+                                line = await proc.stdout.readline()
+                                if not line:
+                                    break
+                                text = line.decode("utf-8", errors="replace").strip()
+                                LOGGER.info("quick stdout: %s", text)
+                                if text.startswith("HTTP: https://"):
+                                    url = text.removeprefix("HTTP: ").strip()
+                                    break
+                        if url is None:
+                            raise RuntimeError(
+                                f"flareway quick exited before announcing HTTP URL (see {stderr_path})"
+                            )
+                        await verify_protocols(url, "quick", binary, logs, None)
+                        if os.name == "nt":
+                            proc.terminate()
+                        else:
+                            proc.send_signal(signal.SIGINT)
+                        async with asyncio.timeout(QUICK_SHUTDOWN_DEADLINE):
+                            code = await proc.wait()
+                        if os.name != "nt" and code != 0:
+                            raise RuntimeError(
+                                f"flareway quick exited with status {code} after SIGINT"
+                            )
+                        LOGGER.info(
+                            "quick (%s): HTTP, 2 MiB streams, WebSocket, SSH, SFTP, managed OpenSSH alias and graceful SIGINT exit verified",
+                            protocol,
+                        )
+                        return 0
+                    finally:
+                        if proc.returncode is None:
+                            proc.kill()
+                            await proc.wait()
+            finally:
+                await runner.cleanup()
+
+
 async def run(
-    token_file: Path,
+    token_file: Path | None,
     logs: Path,
     authentication: bool,
     browser_email: str | None,
     protocol: str,
 ) -> int:
     project = Path(__file__).resolve().parent.parent
-    build = await asyncio.create_subprocess_exec(
-        "cargo", "build", "-p", "flareway", cwd=project
+    binary = await build_binary(project)
+    account, token = (
+        read_credentials(token_file)
+        if token_file is not None
+        else read_credentials_from_env()
     )
-    build_status = await build.wait()
-    if build_status != 0:
-        return build_status
-    executable = "flareway.exe" if os.name == "nt" else "flareway"
-    binary = project / "target" / "debug" / executable
-    account, token = read_credentials(token_file)
     env = dict(os.environ)
     env.update(
         CLOUDFLARE_ACCOUNT_ID=account,
@@ -460,7 +593,18 @@ async def run(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--token-file", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--token-file", type=Path)
+    mode.add_argument(
+        "--from-env",
+        action="store_true",
+        help="Read CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN from the environment",
+    )
+    mode.add_argument(
+        "--quick",
+        action="store_true",
+        help="Run account-free live `flareway quick` + `proxy` + OpenSSH alias verification",
+    )
     parser.add_argument(
         "--log-dir",
         type=Path,
@@ -479,8 +623,12 @@ def main() -> int:
     args = parser.parse_args()
     if args.browser_email is not None and not args.auth:
         parser.error("--browser-email requires --auth")
+    if args.quick and args.auth:
+        parser.error("--auth is not supported with --quick")
     configure_logging(args.log_dir)
     try:
+        if args.quick:
+            return asyncio.run(run_quick(args.log_dir.resolve(), args.protocol))
         return asyncio.run(
             run(
                 args.token_file,

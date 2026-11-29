@@ -49,8 +49,10 @@ its path, then verifies alias removal restores the original config. Cleanup chec
 an intentionally untagged disposable Worker, token-file authentication, deletion and repeated deletion.
 
 ```sh
+uv run tools/live_relay.py --quick --protocol quic
 uv run tools/live_relay.py --token-file PATH_TO_TOKEN_FILE
 uv run tools/live_relay.py --token-file PATH_TO_TOKEN_FILE --protocol quic
+uv run tools/live_relay.py --from-env --protocol quic
 ```
 
 The token file is kept locally outside version control and must contain `Account ID` and `Your API Token` labels,
