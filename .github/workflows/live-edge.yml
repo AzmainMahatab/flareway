@@ -53,7 +53,7 @@ jobs:
       - name: Restore Build Cache
         uses: Swatinem/rust-cache@v2
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           version: 0.13.9
       - name: Check OpenSSH
@@ -104,7 +104,7 @@ jobs:
       - name: Restore Build Cache
         uses: Swatinem/rust-cache@v2
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           version: 0.13.9
       - name: Check OpenSSH
