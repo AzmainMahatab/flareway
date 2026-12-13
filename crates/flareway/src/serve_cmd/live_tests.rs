@@ -17,7 +17,7 @@ use super::*;
 use crate::account::parse_account;
 
 // Why: includes the production 120 s readiness deadline plus API setup and registration time.
-const STARTUP_DEADLINE: Duration = Duration::from_secs(180);
+const STARTUP_DEADLINE: Duration = Duration::from_mins(3);
 // Why: the edge drains for up to 30 s; allow another 15 s for closure and scheduling.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(45);
 // Why: matches the production readiness polling cadence.

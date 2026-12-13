@@ -591,7 +591,8 @@ async fn connect_tcp_origin(uri: &Uri, tls: Option<(TlsConnector, ServerName<'st
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_owned();
-    let port = uri.port_u16().unwrap_or(if tls.is_some() { 443 } else { 80 });
+    let default_port = if tls.is_some() { 443 } else { 80 };
+    let port = uri.port_u16().unwrap_or(default_port);
     let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out connecting to origin"))??;

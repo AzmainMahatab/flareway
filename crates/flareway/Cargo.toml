@@ -11,42 +11,42 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-anyhow = "1.0.105"
-backon = { version = "1.6.0", default-features = false, features = ["std", "tokio-sleep"] }
-bytes = "1.12.2"
-clap = { version = "4.6.9", features = ["derive", "env"] }
-clap_complete = "4.6.12"
-clap_mangen = "0.3.4"
-dirs = "7.0.0"
-flareway-edge = { path = "../flareway-edge" }
-flareway-auth = { path = "../flareway-auth" }
-flareway-relay = { path = "../flareway-relay" }
-futures-util = "0.3.34"
-hickory-resolver = "0.26.3"
-http = "1.5.0"
-http-body-util = "0.1.5"
-hyper = { version = "1.12.0", features = ["server", "http1"] }
-hyper-util = { version = "0.1.21", features = ["tokio"] }
-open = "5.4.5"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-serde_urlencoded = "0.7.1"
-sha2 = "0.11.1"
-tempfile = "3.27.0"
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "io-std", "io-util", "time"] }
-tokio-util = "0.7.20"
-toml = { version = "1.2.2", default-features = false, features = ["std", "parse", "serde"] }
-tracing = "0.1.44"
-tracing-appender = "0.2.5"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
-url = "2.5.9"
-uuid = "1.29.3"
+anyhow.workspace = true
+backon = { workspace = true, features = ["std", "tokio-sleep"] }
+bytes.workspace = true
+clap = { workspace = true, features = ["derive", "env"] }
+clap_complete.workspace = true
+clap_mangen.workspace = true
+dirs.workspace = true
+flareway-auth.workspace = true
+flareway-edge.workspace = true
+flareway-relay.workspace = true
+futures-util.workspace = true
+hickory-resolver.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+open.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_urlencoded.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "io-std", "io-util", "time"] }
+tokio-util.workspace = true
+toml = { workspace = true, features = ["std", "parse", "serde"] }
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
+url.workspace = true
+uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-service = "0.8.1"
-windows-sys = { version = "0.61.2", features = [
+windows-service.workspace = true
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -54,4 +54,4 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["test-util", "process", "net"] }
+tokio = { workspace = true, features = ["test-util", "process", "net"] }

@@ -53,9 +53,9 @@ jobs:
       - name: Restore Build Cache
         uses: Swatinem/rust-cache@v2
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
-          version: 0.13.9
+          version: 0.13.15
       - name: Check OpenSSH
         run: ssh -V
       - name: Verify HTTP/2 and QUIC reuse and graceful shutdown
@@ -104,9 +104,9 @@ jobs:
       - name: Restore Build Cache
         uses: Swatinem/rust-cache@v2
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
-          version: 0.13.9
+          version: 0.13.15
       - name: Check OpenSSH
         run: ssh -V
       - name: Verify live serve, proxy, SSH/SFTP, managed OpenSSH aliases and cleanup

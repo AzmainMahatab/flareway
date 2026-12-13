@@ -742,7 +742,7 @@ async fn serve_health_http(listener: TcpListener, rx: watch::Receiver<HealthSnap
             let service = service_fn(move |req: Request<Incoming>| {
                 let snapshot = conn_rx.borrow().clone();
                 let resp = build_http_response(req.method(), req.uri().path(), &snapshot);
-                std::future::ready(Ok::<_, std::convert::Infallible>(resp))
+                std::future::ready(Ok::<_, !>(resp))
             });
             let conn = http1::Builder::new()
                 .keep_alive(false)

@@ -31,7 +31,7 @@ enum ServiceCommand {
 }
 
 #[derive(Args)]
-struct InstallArgs {
+pub(crate) struct InstallArgs {
     /// Path to a TOML configuration file (`name`, `account_id`, `api_token_file`, and at least one route).
     #[arg(short = 'c', long, value_name = "PATH")]
     config: PathBuf,
@@ -61,7 +61,7 @@ struct UninstallTarget {
 }
 
 #[derive(Args)]
-struct UninstallArgs {
+pub(crate) struct UninstallArgs {
     #[command(flatten)]
     target: UninstallTarget,
     /// On Windows, remove a non-admin `--user` Task Scheduler task instead of a Windows SCM service.
@@ -70,7 +70,7 @@ struct UninstallArgs {
 }
 
 #[derive(Args)]
-pub struct RunArgs {
+pub(crate) struct RunArgs {
     #[arg(long)]
     service_name: String,
     #[arg(short = 'c', long, value_name = "PATH")]
@@ -79,10 +79,24 @@ pub struct RunArgs {
     state_dir: Option<PathBuf>,
 }
 
+pub(crate) enum ServiceAction {
+    ScmRun(RunArgs),
+    Manage(ManageCommand),
+}
+
+pub(crate) enum ManageCommand {
+    Install(InstallArgs),
+    Uninstall(UninstallArgs),
+}
+
 impl ServiceArgs {
     #[must_use]
-    pub fn is_scm_run(&self) -> bool {
-        matches!(self.command, ServiceCommand::Run(_))
+    pub(crate) fn into_action(self) -> ServiceAction {
+        match self.command {
+            ServiceCommand::Run(args) => ServiceAction::ScmRun(args),
+            ServiceCommand::Install(args) => ServiceAction::Manage(ManageCommand::Install(args)),
+            ServiceCommand::Uninstall(args) => ServiceAction::Manage(ManageCommand::Uninstall(args)),
+        }
     }
 }
 
@@ -91,10 +105,7 @@ impl ServiceArgs {
     not(windows),
     expect(clippy::unused_async, reason = "Windows awaits spawn_blocking around the blocking SCM dispatcher")
 )]
-pub async fn run_scm(args: ServiceArgs) -> anyhow::Result<()> {
-    let ServiceCommand::Run(run_args) = args.command else {
-        unreachable!("invariant: run_scm is only called when is_scm_run() holds");
-    };
+pub(crate) async fn run_scm(run_args: RunArgs) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         tokio::task::spawn_blocking(move || windows_scm::dispatch(run_args))
@@ -109,11 +120,10 @@ pub async fn run_scm(args: ServiceArgs) -> anyhow::Result<()> {
 }
 
 /// Runs `flareway service install` or `flareway service uninstall`.
-pub fn run(args: ServiceArgs) -> anyhow::Result<()> {
-    match args.command {
-        ServiceCommand::Install(install) => run_install(install),
-        ServiceCommand::Uninstall(uninstall) => run_uninstall(&uninstall),
-        ServiceCommand::Run(_) => unreachable!("invariant: service run is dispatched before logging init"),
+pub(crate) fn run(command: ManageCommand) -> anyhow::Result<()> {
+    match command {
+        ManageCommand::Install(install) => run_install(install),
+        ManageCommand::Uninstall(uninstall) => run_uninstall(&uninstall),
     }
 }
 
@@ -669,8 +679,8 @@ mod tests {
         let name = serve_cmd::validate_service_config(&valid_cfg).expect("valid config");
         assert_eq!(name.as_str(), "mybox");
 
-        let from_cfg = resolve_uninstall_name(&UninstallTarget { name: None, config: Some(valid_cfg.clone()) })
-            .expect("name from cfg");
+        let from_cfg =
+            resolve_uninstall_name(&UninstallTarget { name: None, config: Some(valid_cfg) }).expect("name from cfg");
         assert_eq!(from_cfg.as_str(), "mybox");
         let from_flag =
             resolve_uninstall_name(&UninstallTarget { name: Some("override".parse().expect("name")), config: None })

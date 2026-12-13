@@ -11,40 +11,40 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-base64 = "0.23.1"
-bytes = "1.12.2"
-capnp = "0.28.2"
-flareway-proto = { path = "../flareway-proto" }
-flareway-auth = { path = "../flareway-auth" }
-fastrand = "2.5.0"
-futures-util = "0.3.34"
-h2 = "0.4.20"
-hickory-resolver = { version = "0.26.3", features = ["tls-aws-lc-rs", "webpki-roots"] }
-http = "1.5.0"
-http-body = "1.1.0"
-http-body-util = "0.1.5"
-mime = "0.3.18"
-hyper = { version = "1.12.0", features = ["client", "http1"] }
-hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-rustls = "0.23.46"
-rustls-pki-types = "1.16.0"
-rustls-platform-verifier = "0.7.1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["raw_value"] }
-serde_urlencoded = "0.7.1"
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["net", "io-util", "rt", "sync", "time", "macros"] }
-tokio-rustls = "0.26.6"
-tokio-tungstenite = "0.30.0"
-tokio-util = { version = "0.7.20", features = ["rt", "io"] }
-tower-service = "0.3.3"
-tracing = "0.1.44"
-uuid = { version = "1.29.3", features = ["v4", "serde"] }
-webpki-roots = "1.0.12"
-url = "2.5.9"
+base64.workspace = true
+bytes.workspace = true
+capnp.workspace = true
+fastrand.workspace = true
+flareway-auth.workspace = true
+flareway-proto.workspace = true
+futures-util.workspace = true
+h2.workspace = true
+hickory-resolver = { workspace = true, features = ["tls-aws-lc-rs", "webpki-roots"] }
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+mime.workspace = true
+quinn = { workspace = true, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+reqwest = { workspace = true, features = ["json", "rustls"] }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-platform-verifier.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_urlencoded.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "time", "macros"] }
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util = { workspace = true, features = ["rt", "io"] }
+tower-service.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid = { workspace = true, features = ["v4", "serde"] }
+webpki-roots.workspace = true
 
 [dev-dependencies]
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

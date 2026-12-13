@@ -31,7 +31,7 @@ pub struct LoggingArgs {
 
 impl LoggingArgs {
     #[must_use]
-    pub fn with_fallback(&self, fallback: &LoggingArgs) -> Self {
+    pub fn with_fallback(&self, fallback: &Self) -> Self {
         Self {
             log: self.log.clone().or_else(|| fallback.log.clone()),
             file_log: self.file_log.clone().or_else(|| fallback.file_log.clone()),

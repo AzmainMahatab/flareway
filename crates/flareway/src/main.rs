@@ -96,67 +96,97 @@ async fn main() -> anyhow::Result<ExitCode> {
 }
 
 async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Result<ExitCode> {
-    if let RunCommand::Serve(args) = command {
-        // Why: read serve's config once before initializing logging so [logging] applies to startup diagnostics.
-        let (resolved, effective_logging) = serve_cmd::resolve(*args, logging)?;
-        logging::init_with_state_dir(&effective_logging, resolved.state_dir(), "serve", "info", true)?;
-        if let Err(err) = serve_cmd::run(resolved).await {
-            tracing::error!("{err:#}");
-            return Ok(ExitCode::FAILURE);
+    let command = match command {
+        RunCommand::Serve(args) => {
+            // Why: read serve's config once before initializing logging so [logging] applies to startup diagnostics.
+            let (resolved, effective_logging) = serve_cmd::resolve(*args, logging)?;
+            logging::init_with_state_dir(&effective_logging, resolved.state_dir(), "serve", "info", true)?;
+            if let Err(err) = serve_cmd::run(resolved).await {
+                tracing::error!("{err:#}");
+                return Ok(ExitCode::FAILURE);
+            }
+            return Ok(ExitCode::SUCCESS);
         }
-        return Ok(ExitCode::SUCCESS);
-    }
-    if let RunCommand::Service(args) = &command
-        && args.is_scm_run()
-    {
-        let RunCommand::Service(args) = command else {
-            unreachable!("invariant: matched Service above");
-        };
-        if let Err(err) = service_cmd::run_scm(args).await {
-            eprintln!("error: {err:#}");
-            return Ok(ExitCode::FAILURE);
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
+        RunCommand::Service(args) => match args.into_action() {
+            service_cmd::ServiceAction::ScmRun(run_args) => {
+                if let Err(err) = service_cmd::run_scm(run_args).await {
+                    eprintln!("error: {err:#}");
+                    return Ok(ExitCode::FAILURE);
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            service_cmd::ServiceAction::Manage(manage) => StandardCommand::Service(manage),
+        },
+        RunCommand::Quick(args) => StandardCommand::Quick(args),
+        RunCommand::Proxy(args) => StandardCommand::Proxy(args),
+        RunCommand::Forward(args) => StandardCommand::Forward(args),
+        RunCommand::Ssh(args) => StandardCommand::Ssh(args),
+        RunCommand::Keygen(args) => StandardCommand::Keygen(args),
+        RunCommand::Token(args) => StandardCommand::Token(args),
+        RunCommand::Policy(args) => StandardCommand::Policy(args),
+        RunCommand::Login(args) => StandardCommand::Login(args),
+        RunCommand::Logout(args) => StandardCommand::Logout(args),
+        RunCommand::Cleanup(args) => StandardCommand::Cleanup(args),
+        RunCommand::Status(args) => StandardCommand::Status(args),
+    };
 
     // Why: ssh shows a ProxyCommand's stderr in the user's terminal; its console defaults to warnings only.
-    let (name, default_filter, audit) = match &command {
-        RunCommand::Serve(_) => unreachable!("invariant: serve initializes after config resolution"),
-        RunCommand::Quick(_) => ("quick", "info", true),
-        RunCommand::Proxy(_) => ("proxy", "warn", false),
-        RunCommand::Forward(_) => ("forward", "info", false),
-        RunCommand::Ssh(_) => ("ssh", "info", false),
-        RunCommand::Keygen(_) => ("keygen", "warn", false),
-        RunCommand::Token(_) => ("token", "warn", false),
-        RunCommand::Policy(_) => ("policy", "warn", false),
-        RunCommand::Login(_) => ("login", "info", false),
-        RunCommand::Logout(_) => ("logout", "warn", false),
-        RunCommand::Cleanup(_) => ("cleanup", "info", false),
-        RunCommand::Status(_) => ("status", "warn", false),
-        RunCommand::Service(_) => ("service", "info", false),
-    };
+    let (name, default_filter, audit) = command.logging_profile();
     // Why: initialization failures are raised before a logger exists, so the runtime reports them to stderr.
     logging::init(logging, name, default_filter, audit)?;
     let result = match command {
-        RunCommand::Serve(_) => unreachable!("invariant: serve runs above"),
-        RunCommand::Quick(args) => quick_cmd::run(args).await,
-        RunCommand::Proxy(args) => proxy_cmd::run(args).await,
-        RunCommand::Forward(args) => forward_cmd::run(args).await,
-        RunCommand::Ssh(args) => ssh_cmd::run(args),
-        RunCommand::Keygen(args) => keygen_cmd::run(&args),
-        RunCommand::Token(args) => token_cmd::run(args),
-        RunCommand::Policy(args) => policy_cmd::run(args),
-        RunCommand::Login(args) => login_cmd::run_login(args).await,
-        RunCommand::Logout(args) => login_cmd::run_logout(&args),
-        RunCommand::Cleanup(args) => cleanup_cmd::run(args).await,
-        RunCommand::Status(args) => status_cmd::run(&args),
-        RunCommand::Service(args) => service_cmd::run(args),
+        StandardCommand::Quick(args) => quick_cmd::run(args).await,
+        StandardCommand::Proxy(args) => proxy_cmd::run(args).await,
+        StandardCommand::Forward(args) => forward_cmd::run(args).await,
+        StandardCommand::Ssh(args) => ssh_cmd::run(args),
+        StandardCommand::Keygen(args) => keygen_cmd::run(&args),
+        StandardCommand::Token(args) => token_cmd::run(args),
+        StandardCommand::Policy(args) => policy_cmd::run(args),
+        StandardCommand::Login(args) => login_cmd::run_login(args).await,
+        StandardCommand::Logout(args) => login_cmd::run_logout(&args),
+        StandardCommand::Cleanup(args) => cleanup_cmd::run(args).await,
+        StandardCommand::Status(args) => status_cmd::run(&args),
+        StandardCommand::Service(args) => service_cmd::run(args),
     };
     if let Err(err) = result {
         tracing::error!("{err:#}");
         return Ok(ExitCode::FAILURE);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+enum StandardCommand {
+    Quick(quick_cmd::QuickArgs),
+    Proxy(proxy_cmd::ProxyArgs),
+    Forward(forward_cmd::ForwardArgs),
+    Ssh(ssh_cmd::SshArgs),
+    Keygen(keygen_cmd::KeygenArgs),
+    Token(token_cmd::TokenArgs),
+    Policy(policy_cmd::PolicyArgs),
+    Login(login_cmd::LoginArgs),
+    Logout(login_cmd::LogoutArgs),
+    Cleanup(cleanup_cmd::CleanupArgs),
+    Status(status_cmd::StatusArgs),
+    Service(service_cmd::ManageCommand),
+}
+
+impl StandardCommand {
+    const fn logging_profile(&self) -> (&'static str, &'static str, bool) {
+        match self {
+            Self::Quick(_) => ("quick", "info", true),
+            Self::Proxy(_) => ("proxy", "warn", false),
+            Self::Forward(_) => ("forward", "info", false),
+            Self::Ssh(_) => ("ssh", "info", false),
+            Self::Keygen(_) => ("keygen", "warn", false),
+            Self::Token(_) => ("token", "warn", false),
+            Self::Policy(_) => ("policy", "warn", false),
+            Self::Login(_) => ("login", "info", false),
+            Self::Logout(_) => ("logout", "warn", false),
+            Self::Cleanup(_) => ("cleanup", "info", false),
+            Self::Status(_) => ("status", "warn", false),
+            Self::Service(_) => ("service", "info", false),
+        }
+    }
 }
 
 // Why: Cloudflare's API and quick-tunnel calls answered within a few seconds in live runs, and the largest request is

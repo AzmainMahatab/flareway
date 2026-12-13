@@ -41,11 +41,15 @@ fn push_pair(out: &mut String, name: &str, value: &[u8]) {
     STANDARD_NO_PAD.encode_string(value, out);
 }
 
+fn is_forwarded_header(name: &str) -> bool {
+    !is_control_header(name) && !is_origin_hop_header(name) && name != CONNECTOR_MARKER
+}
+
 fn serialize(headers: &HeaderMap) -> String {
     let mut out = String::new();
     for (name, value) in headers {
         let name = name.as_str();
-        if is_control_header(name) || is_origin_hop_header(name) || name == CONNECTOR_MARKER {
+        if !is_forwarded_header(name) {
             continue;
         }
         push_pair(&mut out, name, value.as_bytes());
@@ -60,12 +64,8 @@ fn serialized_header(headers: &HeaderMap) -> HeaderValue {
 }
 
 pub(crate) fn forwarded_headers(headers: &HeaderMap) -> HeaderMap {
-    let mut forwarded = HeaderMap::new();
-    for (name, value) in headers {
-        if !is_control_header(name.as_str()) && !is_origin_hop_header(name.as_str()) && name != CONNECTOR_MARKER {
-            forwarded.append(name, value.clone());
-        }
-    }
+    let mut forwarded = headers.clone();
+    forwarded.retain(|name, _| is_forwarded_header(name.as_str()));
     forwarded.insert(CONNECTOR_MARKER, HeaderValue::from_static(CONNECTOR_MARKER_VALUE));
     forwarded
 }

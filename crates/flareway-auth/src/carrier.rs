@@ -102,7 +102,7 @@ impl CarrierPublicKey {
     }
 
     #[must_use]
-    pub fn raw_bytes(&self) -> &[u8; PUBLIC_KEY_BYTES] {
+    pub const fn raw_bytes(&self) -> &[u8; PUBLIC_KEY_BYTES] {
         &self.0
     }
 
@@ -543,7 +543,7 @@ pub enum CarrierAuthKind {
 
 impl CarrierAuthKind {
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Public => "public",
             Self::SharedSecret => "shared-secret",
@@ -579,7 +579,7 @@ pub struct CarrierIdentity {
 
 impl CarrierIdentity {
     #[must_use]
-    pub fn public() -> Self {
+    pub const fn public() -> Self {
         Self { sub: None, auth: CarrierAuthKind::Public, jti: None, kid: None, iat: None }
     }
 
@@ -721,7 +721,7 @@ pub struct AccessPolicy {
 
 impl AccessPolicy {
     #[must_use]
-    pub fn empty() -> Self {
+    pub const fn empty() -> Self {
         Self {
             version: POLICY_VERSION,
             issuers: Vec::new(),
@@ -1232,7 +1232,7 @@ mod tests {
 
         // Revocation by jti, not-before, and sub.
         let mut jti_revoked = policy.clone();
-        jti_revoked.revoke_jti(claims.jti.clone()).expect("revoke jti");
+        jti_revoked.revoke_jti(claims.jti).expect("revoke jti");
         assert!(
             verify_token(token.expose(), "box.acct.workers.dev", &CarrierRoute::Tcp("pg".into()), &jti_revoked, 1_000)
                 .is_err()
@@ -1346,7 +1346,7 @@ mod tests {
         let token_id = CarrierIdentity {
             sub: Some("alice".parse().expect("sub")),
             auth: CarrierAuthKind::Token,
-            jti: Some(jti.clone()),
+            jti: Some(jti),
             kid: Some(issuer.public_key().key_id()),
             iat: Some(100),
         };

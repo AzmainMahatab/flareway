@@ -151,7 +151,7 @@ pub struct Relay {
 
 impl Relay {
     #[must_use]
-    pub fn new(api: CloudflareApi) -> Self {
+    pub const fn new(api: CloudflareApi) -> Self {
         Self { api }
     }
 

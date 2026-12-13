@@ -11,4 +11,4 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-capnp = "0.28.2"
+capnp.workspace = true

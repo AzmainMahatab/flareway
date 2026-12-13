@@ -221,7 +221,7 @@ function getPolicy(raw) {
   return parsed;
 }
 
-/** @param {unknown} value @returns {value is Record<string, any>} */
+/** @param {unknown} value @returns {value is Record<string, unknown>} */
 function isPlainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -336,7 +336,7 @@ async function verifyToken(token, expectedHost, route, policy, nowSecs) {
   }
 
   const sigBytes = decodeBase64Url(sigB64);
-  if (!sigBytes || sigBytes.length !== 64 || encodeBase64Url(sigBytes) !== sigB64) {
+  if (!sigBytes || sigBytes.length !== 64) {
     return null;
   }
   const signingInput = textEncoder.encode(`${headerB64}.${claimsB64}`);
@@ -395,11 +395,11 @@ async function verifyPop(header, expectedHost, pathname, route, policy, nowSecs)
   }
 
   const nonceBytes = decodeBase64Url(nonceB64);
-  if (!nonceBytes || nonceBytes.length !== 16 || encodeBase64Url(nonceBytes) !== nonceB64) {
+  if (!nonceBytes || nonceBytes.length !== 16) {
     return null;
   }
   const sigBytes = decodeBase64Url(sigB64);
-  if (!sigBytes || sigBytes.length !== 64 || encodeBase64Url(sigBytes) !== sigB64) {
+  if (!sigBytes || sigBytes.length !== 64) {
     return null;
   }
 
@@ -472,30 +472,16 @@ function decodeBase64Url(input) {
   if (!input || !B64URL_RE.test(input)) {
     return null;
   }
-  const padded = input.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (input.length % 4)) % 4);
   try {
-    const raw = atob(padded);
-    const out = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) {
-      out[i] = raw.charCodeAt(i);
-    }
+    const out = Uint8Array.fromBase64(input, { alphabet: "base64url", lastChunkHandling: "loose" });
     // Why: RFC 4648 canonical base64url rejects non-zero trailing padding bits so Ed25519 signatures and token segments are non-malleable.
-    if (encodeBase64Url(out) !== input) {
+    if (out.toBase64({ alphabet: "base64url", omitPadding: true }) !== input) {
       return null;
     }
     return out;
   } catch {
     return null;
   }
-}
-
-/** @param {Uint8Array} bytes @returns {string} */
-function encodeBase64Url(bytes) {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
 /**

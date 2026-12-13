@@ -16,7 +16,7 @@ use crate::{AuthError, Secret};
 // Why: prevent browser redirects onto privileged ports on multi-user hosts or loopback services.
 pub const MIN_LOOPBACK_PORT: u16 = 1024;
 // Why: matches TICKET_TTL so an intercepted loopback authorization code expires quickly after use.
-pub const CLI_CODE_TTL: Duration = Duration::from_secs(60);
+pub const CLI_CODE_TTL: Duration = Duration::from_mins(1);
 
 const VERIFIER_RANDOM_BYTES: usize = 32;
 const MIN_VERIFIER_BYTES: usize = 43;

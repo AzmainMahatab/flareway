@@ -12,7 +12,7 @@ use crate::{AuthError, Secret};
 // Why: matches cloudflared's broker login-state lifetime.
 pub const PENDING_TTL: Duration = Duration::from_mins(10);
 // Why: a ticket only needs to survive the immediate navigation from callback to finish.
-pub const TICKET_TTL: Duration = Duration::from_secs(60);
+pub const TICKET_TTL: Duration = Duration::from_mins(1);
 // Why: matches cloudflared's session cap; the Access identity expiry may shorten it.
 pub const SESSION_TTL: Duration = Duration::from_hours(4);
 // Why: bound process-local login/session memory; revise if measured concurrent use needs larger budgets.

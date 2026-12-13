@@ -58,7 +58,7 @@ impl NoisePublicKey {
     }
 
     #[must_use]
-    pub fn raw_bytes(&self) -> &[u8; X25519_KEY_BYTES] {
+    pub const fn raw_bytes(&self) -> &[u8; X25519_KEY_BYTES] {
         &self.0
     }
 
@@ -135,12 +135,12 @@ impl NoisePrivateKey {
     }
 
     #[must_use]
-    pub fn from_raw_bytes(raw: [u8; X25519_KEY_BYTES]) -> Self {
+    pub const fn from_raw_bytes(raw: [u8; X25519_KEY_BYTES]) -> Self {
         Self(raw)
     }
 
     #[must_use]
-    pub fn raw_bytes(&self) -> &[u8; X25519_KEY_BYTES] {
+    pub const fn raw_bytes(&self) -> &[u8; X25519_KEY_BYTES] {
         &self.0
     }
 

@@ -20,7 +20,7 @@ const CLOCK_SKEW: u64 = 30;
 const KEY_ID_BYTES: usize = 128;
 const MAX_JWKS_BYTES: usize = 1024 * 1024;
 const KEYS_TTL: Duration = Duration::from_hours(24);
-const REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+const REFRESH_COOLDOWN: Duration = Duration::from_mins(1);
 pub const BROKER_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,9 +129,11 @@ impl Broker {
         let header = assertion_header(assertion)?;
         let kid = header.kid.as_deref().expect("invariant: assertion_header requires a key ID");
         self.resolve_key(kid).await?;
-        let cache = self.cache.lock().await;
-        let key = cache.keys.get(kid).ok_or(AuthError::Key)?;
-        Ok(BrokerAssertion { claims: decode_claims(assertion, key)? })
+        let key = {
+            let cache = self.cache.lock().await;
+            cache.keys.get(kid).cloned().ok_or(AuthError::Key)?
+        };
+        Ok(BrokerAssertion { claims: decode_claims(assertion, &key)? })
     }
 }
 
@@ -240,11 +242,12 @@ mod tests {
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
     use jsonwebtoken::{EncodingKey, encode};
     use serde_json::{Value, json};
-    use std::sync::OnceLock;
+    use std::sync::LazyLock;
 
     fn signing_key() -> &'static EcdsaKeyPair {
-        static KEY: OnceLock<EcdsaKeyPair> = OnceLock::new();
-        KEY.get_or_init(|| EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).expect("test P-256 key pair"))
+        static KEY: LazyLock<EcdsaKeyPair> =
+            LazyLock::new(|| EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).expect("test P-256 key pair"));
+        &KEY
     }
 
     fn jwk() -> Value {

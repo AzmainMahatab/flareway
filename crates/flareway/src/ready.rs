@@ -20,7 +20,7 @@ use tracing::debug;
 use flareway_edge::service::READY_PATH;
 
 // Why: 4x the slowest quick-hostname routing delay seen live (30 s).
-pub const READY_DEADLINE: Duration = Duration::from_secs(120);
+pub const READY_DEADLINE: Duration = Duration::from_mins(2);
 // Why: 2 s keeps the wait close to the real moment without hammering the edge.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 // Why: routing does not flip everywhere at once. After re-pointing the relay, one colo kept failing for 12 s while
@@ -87,7 +87,7 @@ fn probe_client(lookup: &Lookup) -> anyhow::Result<reqwest::Client> {
         .timeout(PROBE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(0);
-    if let Lookup::Cloudflare = lookup {
+    if matches!(lookup, Lookup::Cloudflare) {
         let resolver =
             Resolver::builder_with_config(ResolverConfig::udp_and_tcp(&CLOUDFLARE), TokioRuntimeProvider::default())
                 .build()?;
@@ -110,8 +110,7 @@ impl Resolve for CloudflareDns {
         Box::pin(async move {
             let ips = resolver.lookup_ip(name.as_str()).await?;
             // Why: the HTTP connector replaces port 0 with the request URL's port.
-            let addrs: Vec<SocketAddr> = ips.iter().map(|ip| SocketAddr::new(ip, 0)).collect();
-            Ok(Box::new(addrs.into_iter()) as Addrs)
+            Ok(Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0))) as Addrs)
         })
     }
 }

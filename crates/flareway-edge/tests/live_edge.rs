@@ -12,7 +12,7 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 // Why: matches the CLI readiness deadline, allowing real network discovery and all four registrations.
-const STARTUP_DEADLINE: Duration = Duration::from_secs(120);
+const STARTUP_DEADLINE: Duration = Duration::from_mins(2);
 // Why: unregister and drain take up to 30 s; another 15 s allows edge closure and task scheduling on a slow link.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(45);
 

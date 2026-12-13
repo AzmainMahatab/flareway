@@ -121,7 +121,7 @@ mod tests {
             host: "Box.Example.Workers.Dev:443".into(),
             sub: "alice".parse().expect("sub"),
             scopes: vec![CarrierScope::Tcp("pg".into()), CarrierScope::Tcp("pg".into())],
-            ttl: Duration::from_secs(3600),
+            ttl: Duration::from_hours(1),
             out: Some(token_path.clone()),
         })
         .expect("mint");
