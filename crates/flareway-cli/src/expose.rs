@@ -1,84 +1,21 @@
 //! What a tunnel exposes, shared by `quick` and `serve`.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Args;
-use flareway_auth::carrier::{CarrierRoute, validate_tcp_name};
+use flareway::origin::{RouteSet, parse_prefixed_http_route};
 use flareway_auth::noise::{NoisePrivateKey, NoisePublicKey};
-use flareway_edge::ingress::{Ingress, PathPrefix};
-use flareway_edge::service::{
-    HttpOrigin, HttpOriginOptions, OriginTlsConfig, READY_PATH, SSH_PATH, Service, SessionRegistry, TCP_PATH_PREFIX,
-    TcpOrigin, validate_origin_server_name,
-};
-use http::uri::{Authority, Scheme};
-use http::{HeaderValue, StatusCode, Uri};
+use flareway_edge::ingress::Ingress;
+use flareway_edge::service::{SessionRegistry, validate_origin_server_name};
+use http::uri::Scheme;
+use http::{HeaderValue, Uri};
 
-use crate::auth_options::read_bounded;
-use crate::origin::{HttpOriginTarget, OriginAddr};
+pub use flareway::origin::{HttpRoute, TcpRoute, parse_host_header, parse_origin_server_name, validate_http_prefix};
 
-// Why: bounds local CA PEM bundles read from disk cleanly while allowing multi-cert chains.
-const MAX_CA_FILE_BYTES: u64 = 1024 * 1024;
-
-/// One HTTP or HTTPS route mapping `[PREFIX=]TARGET` to a local HTTP/HTTPS origin.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpRoute {
-    pub prefix: PathPrefix,
-    pub origin: HttpOriginTarget,
-    pub strip_prefix: bool,
-    pub host_header: Option<HeaderValue>,
-    pub no_tls_verify: bool,
-    pub ca_file: Option<PathBuf>,
-    pub origin_server_name: Option<String>,
-}
-
-impl HttpRoute {
-    #[must_use]
-    pub fn plain(prefix: PathPrefix, origin: HttpOriginTarget, strip_prefix: bool) -> Self {
-        Self {
-            prefix,
-            origin,
-            strip_prefix,
-            host_header: None,
-            no_tls_verify: false,
-            ca_file: None,
-            origin_server_name: None,
-        }
-    }
-}
-
-/// Parses and validates an HTTP `Host` header override (`host` or `host:port`, no userinfo/whitespace).
-pub fn parse_host_header(input: &str) -> anyhow::Result<HeaderValue> {
-    anyhow::ensure!(!input.is_empty(), "HTTP Host header override must not be empty");
-    let authority: Authority =
-        input.parse().with_context(|| format!("{input:?} is not a valid HTTP Host header (use host or host:port)"))?;
-    anyhow::ensure!(!authority.as_str().contains('@'), "HTTP Host header override must not contain user information");
-    HeaderValue::from_str(authority.as_str()).context("HTTP Host header override must be valid header ASCII")
-}
-
-/// Validates a TLS SNI server name for local `https://` origins.
-pub fn parse_origin_server_name(input: &str) -> anyhow::Result<String> {
-    validate_origin_server_name(input)?;
-    Ok(input.to_owned())
-}
-
-impl FromStr for HttpRoute {
-    type Err = anyhow::Error;
-
-    fn from_str(input: &str) -> Result<Self, Self::Err> {
-        if let Some((raw_prefix, raw_addr)) = input.split_once('=') {
-            return parse_prefixed_http_route(raw_prefix, raw_addr, false);
-        }
-        if input.starts_with('/') {
-            anyhow::bail!("HTTP route {input:?} must be ADDR or PREFIX=ADDR");
-        }
-        let origin: HttpOriginTarget = input.parse()?;
-        Ok(Self::plain(PathPrefix::new("/").expect("invariant: root prefix is valid"), origin, false))
-    }
-}
+use crate::origin::OriginAddr;
 
 /// One `PREFIX=ADDR` flag value for `--http-strip` that strips `PREFIX` before forwarding to the origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,75 +29,6 @@ impl FromStr for StrippedHttpRoute {
             input.split_once('=').with_context(|| format!("{input:?} must be formatted as PREFIX=ADDR"))?;
         let route = parse_prefixed_http_route(raw_prefix, raw_addr, true)?;
         Ok(Self(route))
-    }
-}
-
-fn parse_prefixed_http_route(raw_prefix: &str, raw_addr: &str, strip_prefix: bool) -> anyhow::Result<HttpRoute> {
-    let prefix: PathPrefix = raw_prefix.parse()?;
-    if strip_prefix {
-        anyhow::ensure!(!prefix.is_root(), "--http-strip requires a non-root path prefix (use --http for \"/\")");
-    }
-    validate_http_prefix(&prefix)?;
-    let origin: HttpOriginTarget = raw_addr.parse()?;
-    Ok(HttpRoute::plain(prefix, origin, strip_prefix))
-}
-
-pub(crate) fn validate_http_prefix(prefix: &PathPrefix) -> anyhow::Result<()> {
-    for reserved in ["/.flareway", "/.cloudflared"] {
-        let reserved_prefix = PathPrefix::new(reserved).expect("invariant: reserved prefix is valid");
-        anyhow::ensure!(
-            !reserved_prefix.matches(prefix.as_str()),
-            "HTTP route prefix {:?} conflicts with flareway's reserved {reserved} namespace",
-            prefix.as_str()
-        );
-    }
-    Ok(())
-}
-
-/// A named TCP route exposed under `/.flareway/tcp/<name>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TcpName(String);
-
-impl FromStr for TcpName {
-    type Err = anyhow::Error;
-
-    fn from_str(input: &str) -> Result<Self, Self::Err> {
-        validate_tcp_name(input).map_err(|_| {
-            anyhow::anyhow!(
-                "{input:?} is not a valid TCP route name: use 1-63 lowercase letters, digits and inner hyphens"
-            )
-        })?;
-        Ok(Self(input.to_owned()))
-    }
-}
-
-impl TcpName {
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for TcpName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// One `NAME=ADDR` flag value mapping `/.flareway/tcp/NAME` to a local TCP origin.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TcpRoute {
-    pub name: TcpName,
-    pub origin: OriginAddr,
-}
-
-impl FromStr for TcpRoute {
-    type Err = anyhow::Error;
-
-    fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let (name, addr) =
-            input.split_once('=').with_context(|| format!("{input:?} must be formatted as NAME=ADDR"))?;
-        Ok(Self { name: name.parse()?, origin: addr.parse()? })
     }
 }
 
@@ -268,6 +136,11 @@ impl ExposeArgs {
         routes
     }
 
+    #[must_use]
+    pub fn route_set(&self) -> RouteSet {
+        RouteSet { http: self.http_routes(), ssh: self.ssh.clone(), tcp: self.tcp.clone() }
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.has_http() || self.has_carrier(),
@@ -297,59 +170,7 @@ impl ExposeArgs {
                 "--http-no-tls-verify, --http-ca-file and --http-origin-server-name require at least one https:// or unix+tls: origin"
             );
         }
-        let mut seen_http = HashSet::with_capacity(self.http.len() + self.http_strip.len());
-        for route in self.http_routes() {
-            validate_http_prefix(&route.prefix)?;
-            if route.strip_prefix {
-                anyhow::ensure!(
-                    !route.prefix.is_root(),
-                    "--http-strip requires a non-root path prefix (use --http for \"/\")"
-                );
-            }
-            #[cfg(not(unix))]
-            if route.origin.is_unix() {
-                anyhow::bail!(
-                    "HTTP route {:?} uses Unix domain socket origin {:?}, which is only supported on Unix (Linux/macOS)",
-                    route.prefix.as_str(),
-                    route.origin.display_address()
-                );
-            }
-            if !route.origin.is_tls() {
-                anyhow::ensure!(
-                    !route.no_tls_verify && route.ca_file.is_none() && route.origin_server_name.is_none(),
-                    "HTTP route {:?} uses TLS options (no_tls_verify/ca_file/origin_server_name) on a non-TLS origin",
-                    route.prefix.as_str()
-                );
-            }
-            anyhow::ensure!(
-                !(route.no_tls_verify && route.ca_file.is_some()),
-                "HTTP route {:?} cannot set both no_tls_verify and ca_file",
-                route.prefix.as_str()
-            );
-            if let Some(ca_file) = &route.ca_file {
-                anyhow::ensure!(
-                    !ca_file.as_os_str().is_empty(),
-                    "HTTP route {:?} ca_file must not be empty",
-                    route.prefix.as_str()
-                );
-            }
-            if let Some(sni) = &route.origin_server_name {
-                validate_origin_server_name(sni)?;
-            }
-            anyhow::ensure!(
-                seen_http.insert(route.prefix.as_str().to_owned()),
-                "duplicate HTTP route prefix {:?}",
-                route.prefix.as_str()
-            );
-        }
-        let mut seen_tcp = HashSet::with_capacity(self.tcp.len());
-        for route in &self.tcp {
-            anyhow::ensure!(
-                seen_tcp.insert(route.name.as_str()),
-                "duplicate --tcp route name {:?}",
-                route.name.as_str()
-            );
-        }
+        self.route_set().validate()?;
         Ok(())
     }
 
@@ -359,69 +180,7 @@ impl ExposeArgs {
         e2e_key: Option<&Arc<NoisePrivateKey>>,
     ) -> anyhow::Result<Ingress> {
         self.validate()?;
-        let mut ingress = Ingress::default()
-            .route(prefix(READY_PATH), Service::Status(StatusCode::NO_CONTENT))
-            // Why: keep unconfigured /.flareway/tcp/* names on 404 instead of falling through to --http.
-            .route(prefix(TCP_PATH_PREFIX), Service::Status(StatusCode::NOT_FOUND));
-        if let Some(ssh) = &self.ssh {
-            ingress =
-                ingress.route(prefix(SSH_PATH), tcp_service(ssh.socket_address(), CarrierRoute::Ssh, sessions, None));
-        }
-        for route in &self.tcp {
-            let route_path = format!("{TCP_PATH_PREFIX}/{}", route.name);
-            let path = PathPrefix::new(&route_path)
-                .expect("invariant: TCP route names are single path segments without slashes");
-            let tcp_route = CarrierRoute::Tcp(route.name.as_str().to_owned());
-            ingress =
-                ingress.route(path, tcp_service(route.origin.socket_address(), tcp_route, sessions, e2e_key.cloned()));
-        }
-        for route in self.http_routes() {
-            let tls = if route.origin.is_tls() {
-                let ca_pem = match &route.ca_file {
-                    Some(path) => {
-                        let bytes = read_bounded(
-                            path,
-                            MAX_CA_FILE_BYTES + 1,
-                            "reading HTTPS origin CA file",
-                            "HTTPS origin CA file",
-                        )?;
-                        anyhow::ensure!(
-                            u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= MAX_CA_FILE_BYTES,
-                            "HTTPS origin CA file {} exceeds maximum size ({MAX_CA_FILE_BYTES} bytes)",
-                            path.display()
-                        );
-                        Some(bytes)
-                    }
-                    None => None,
-                };
-                Some(OriginTlsConfig {
-                    no_tls_verify: route.no_tls_verify,
-                    server_name: route.origin_server_name.clone(),
-                    ca_pem,
-                })
-            } else {
-                None
-            };
-            let options = HttpOriginOptions {
-                strip_prefix: route.strip_prefix.then(|| route.prefix.clone()),
-                host_header: route.host_header,
-                tls,
-            };
-            let origin = match &route.origin {
-                HttpOriginTarget::Http(addr) | HttpOriginTarget::Https(addr) => {
-                    HttpOrigin::with_options(addr.authority().clone(), options)?
-                }
-                HttpOriginTarget::Unix(path) | HttpOriginTarget::UnixTls(path) => {
-                    HttpOrigin::with_unix_options(path.clone(), options)?
-                }
-            };
-            if route.prefix.is_root() {
-                ingress = ingress.fallback(Service::Http(origin));
-            } else {
-                ingress = ingress.route(route.prefix, Service::Http(origin));
-            }
-        }
-        Ok(ingress)
+        Ok(self.route_set().build_ingress(sessions, e2e_key)?)
     }
 
     /// The lines to print once `base_url` serves this tunnel.
@@ -466,30 +225,13 @@ impl ExposeArgs {
     }
 }
 
-fn tcp_service(
-    addr: String,
-    route: CarrierRoute,
-    sessions: Option<&SessionRegistry>,
-    e2e_key: Option<Arc<NoisePrivateKey>>,
-) -> Service {
-    let mut origin = TcpOrigin::new(addr, route);
-    if let Some(sessions) = sessions {
-        origin = origin.with_sessions(sessions.clone());
-    }
-    if let Some(key) = e2e_key {
-        origin = origin.with_e2e(key);
-    }
-    Service::TcpOverWebSocket(origin)
-}
-
-fn prefix(path: &'static str) -> PathPrefix {
-    PathPrefix::new(path).expect("invariant: flareway's reserved paths are valid prefixes")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+    use flareway_edge::ingress::PathPrefix;
+    use flareway_edge::service::Service;
+    use http::StatusCode;
 
     #[derive(Parser)]
     struct Options {

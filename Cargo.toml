@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/flareway", "crates/flareway-auth", "crates/flareway-edge", "crates/flareway-proto", "crates/flareway-relay"]
+members = ["crates/flareway", "crates/flareway-auth", "crates/flareway-cli", "crates/flareway-edge", "crates/flareway-proto", "crates/flareway-relay"]
 
 [workspace.package]
 version = "0.1.0"
@@ -37,6 +37,7 @@ cookie = "0.18.4"
 dirs = "7.0.0"
 email_address = "0.2.10"
 fastrand = "2.5.0"
+flareway = { path = "crates/flareway" }
 flareway-auth = { path = "crates/flareway-auth" }
 flareway-edge = { path = "crates/flareway-edge" }
 flareway-proto = { path = "crates/flareway-proto" }

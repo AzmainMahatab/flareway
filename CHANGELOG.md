@@ -5,6 +5,14 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `flareway` facade library crate (`crates/flareway`) for embedding quick tunnels, relay-backed tunnels (optional default-on `relay` feature), carrier clients, TCP forwarders, origin routing, and health tracking without CLI dependencies, process-signal handlers, or global logging sinks.
+
+### Changed
+
+- Moved the standalone `flareway` CLI binary into `crates/flareway-cli` (`package.name = "flareway-cli"`, `[[bin]] name = "flareway"`), delegating shared runtime logic to the `flareway` library crate.
+
 ## [0.1.0] - 2026-11-29
 
 Initial release.

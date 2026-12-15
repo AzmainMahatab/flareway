@@ -335,7 +335,7 @@ async fn run_lifetime(
         auth,
         explicit_e2e_key: None,
         transport,
-        health: crate::health::HealthHandle::detached(crate::health::HealthMeta::serve(name, transport)),
+        health: crate::health::HealthHandle::detached(crate::health::HealthMeta::serve(name.as_str(), transport)),
     };
     let shutdown = CancellationToken::new();
     let _cancel_on_exit = shutdown.clone().drop_guard();
@@ -454,7 +454,7 @@ async fn check_services(runtime: &Runtime, phase: &str, previous_hostname: Optio
         sleep(POLL_INTERVAL).await;
     }
     let host = runtime.public_url.host().context("relay URL has no hostname")?;
-    wait_until_ready(host, &Lookup::System, READY_DEADLINE).await?;
+    wait_until_ready(host, Lookup::System, READY_DEADLINE).await?;
     if matches!(phase, "secret" | "otp") {
         let state = runtime.store.load()?.context("protected state missing")?;
         let direct = runtime.http.get(state.quick.url()).send().await?;

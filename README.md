@@ -40,22 +40,45 @@ Unpack the archive and place `flareway` (or `flareway.exe`) on your `PATH`. Each
 With the pinned Rust toolchain (`rustup` installs it from `rust-toolchain.toml`):
 
 ```sh
-cargo install --locked --git https://github.com/AzmainMahatab/flareway flareway
+cargo install --locked --git https://github.com/AzmainMahatab/flareway flareway-cli
 ```
 
 Or from a local checkout:
 
 ```sh
 git clone https://github.com/AzmainMahatab/flareway
-cargo install --locked --path flareway/crates/flareway
+cargo install --locked --path flareway/crates/flareway-cli
 ```
 
 This puts `flareway` in `~/.cargo/bin`.
 
 ### Upgrade and uninstall
 
-- **Upgrade:** replace the unpacked binary with the newer release archive, or re-run `cargo install --locked --git https://github.com/AzmainMahatab/flareway flareway`.
-- **Uninstall:** remove the unpacked binary (or run `cargo uninstall flareway`). Saved tunnel state and logs remain in the state directory described under [Connecting over SSH](#connecting-over-ssh); run `flareway cleanup --name NAME` to delete a relay Worker and its saved credentials, and `flareway service uninstall` if you installed a background service.
+- **Upgrade:** replace the unpacked binary with the newer release archive, or re-run `cargo install --locked --git https://github.com/AzmainMahatab/flareway flareway-cli`.
+- **Uninstall:** remove the unpacked binary (or run `cargo uninstall flareway-cli`). Saved tunnel state and logs remain in the state directory described under [Connecting over SSH](#connecting-over-ssh); run `flareway cleanup --name NAME` to delete a relay Worker and its saved credentials, and `flareway service uninstall` if you installed a background service.
+
+### Embedding as a Rust library
+
+Add the CLI-free `flareway` facade crate (`#![forbid(unsafe_code)]`, typed `flareway::Error`, `tracing`-only diagnostics, `CancellationToken` lifecycle):
+
+```toml
+[dependencies]
+flareway = { git = "https://github.com/AzmainMahatab/flareway" }
+# Or omit the fixed workers.dev relay client (`flareway-relay`):
+# flareway = { git = "https://github.com/AzmainMahatab/flareway", default-features = false }
+```
+
+```rust
+let shutdown = tokio_util::sync::CancellationToken::new();
+let tunnel = flareway::quick()
+    .http("/", "127.0.0.1:8080")?
+    .tcp("pg", "127.0.0.1:5432")?
+    .e2e_ephemeral()
+    .start(shutdown.clone())
+    .await?;
+println!("live at {}", tunnel.url());
+tunnel.shutdown().await?;
+```
 
 If something does not work, see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 

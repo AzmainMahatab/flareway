@@ -180,9 +180,12 @@ pub async fn run_with_shutdown(args: ResolvedServe, shutdown: CancellationToken)
         None => platform::state_root()?,
     };
     let store = StateStore::open(&state_root, args.account.account_id, &args.name)?;
-    let reporter =
-        HealthReporter::start(HealthMeta::serve(&args.name, args.transport), &args.health, Some(store.health_path()))
-            .await?;
+    let reporter = HealthReporter::start(
+        HealthMeta::serve(args.name.as_str(), args.transport),
+        &args.health,
+        Some(store.health_path()),
+    )
+    .await?;
     let health = reporter.handle().clone();
     let outcome: anyhow::Result<()> = async {
         let http = http_client()?;
@@ -377,7 +380,7 @@ impl Runtime {
             self.deploy_with_settings(&mut guard, &settings).await?;
         }
         let relay_host = self.public_url.host().context("relay URL has no hostname")?;
-        wait_until_ready(relay_host, &Lookup::System, READY_DEADLINE).await?;
+        wait_until_ready(relay_host, Lookup::System, READY_DEADLINE).await?;
         for line in self.expose.announcement(&self.public_url, self.auth.announcement_secrets(), e2e_pubkey)? {
             // Why: URL and SSH announcements are the command's data output, separate from diagnostics.
             println!("{line}");

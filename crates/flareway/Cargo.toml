@@ -1,6 +1,6 @@
 [package]
 name = "flareway"
-description = "SSH and dev HTTP over a fixed, free HTTPS URL on Cloudflare, with no domain and no cloudflared binary"
+description = "Embeddable Cloudflare Tunnel connector, fixed workers.dev relay, and Noise-encrypted TCP carrier SDK"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,48 +10,26 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["relay"]
+relay = ["dep:flareway-relay"]
+
 [dependencies]
-anyhow.workspace = true
 backon = { workspace = true, features = ["std", "tokio-sleep"] }
-bytes.workspace = true
-clap = { workspace = true, features = ["derive", "env"] }
-clap_complete.workspace = true
-clap_mangen.workspace = true
-dirs.workspace = true
 flareway-auth.workspace = true
 flareway-edge.workspace = true
-flareway-relay.workspace = true
+flareway-relay = { workspace = true, optional = true }
 futures-util.workspace = true
 hickory-resolver.workspace = true
 http.workspace = true
-http-body-util.workspace = true
-hyper = { workspace = true, features = ["server", "http1"] }
-hyper-util = { workspace = true, features = ["tokio"] }
-open.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
 serde.workspace = true
-serde_json.workspace = true
-serde_urlencoded.workspace = true
-sha2.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "io-std", "io-util", "time"] }
+tokio = { workspace = true, features = ["net", "sync", "time", "io-util", "macros"] }
 tokio-util.workspace = true
-toml = { workspace = true, features = ["std", "parse", "serde"] }
 tracing.workspace = true
-tracing-appender.workspace = true
-tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
-url.workspace = true
-uuid.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows-service.workspace = true
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_System_Threading",
-] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util", "process", "net"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+toml = { workspace = true, features = ["std", "parse", "serde"] }

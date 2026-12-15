@@ -1,6 +1,5 @@
-//! A command owns its interrupt listener; each tunnel lifetime owns its publish future.
+//! Tunnel session driver: coordinates the edge supervisor, publish future, health tracker, and cancellation.
 
-use anyhow::Context;
 use flareway_edge::EdgeError;
 use flareway_edge::credentials::TunnelCredentials;
 use flareway_edge::ingress::Ingress;
@@ -8,86 +7,36 @@ use flareway_edge::tunnel::{self, TunnelConfig, TunnelEvent};
 use futures_util::future::OptionFuture;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
 
+use crate::error::Error;
 use crate::health::HealthHandle;
 use crate::transport::EdgeTransport;
 
+/// Outcome error of a single tunnel session attempt.
 #[derive(Debug, thiserror::Error)]
-pub enum SessionError {
-    #[error("setting up the tunnel failed: {0:#}")]
-    Setup(anyhow::Error),
+pub enum SessionError<E = Error> {
+    #[error("setting up the tunnel failed: {0}")]
+    Setup(E),
     #[error("tunnel stopped: {source}")]
     Tunnel { source: EdgeError, connected: bool },
-    #[error("publishing the tunnel failed: {0:#}")]
-    Publish(anyhow::Error),
+    #[error("publishing the tunnel failed: {0}")]
+    Publish(E),
 }
 
-pub async fn until_interrupt<T, F, Fut>(work: F) -> anyhow::Result<T>
-where
-    F: FnOnce(CancellationToken) -> Fut,
-    Fut: Future<Output = anyhow::Result<T>>,
-{
-    let shutdown = CancellationToken::new();
-    let running = work(shutdown.clone());
-    tokio::pin!(running);
-    tokio::select! {
-        result = &mut running => result,
-        signal = wait_for_shutdown_signal() => {
-            shutdown.cancel();
-            if let Ok(kind) = &signal {
-                info!(signal = kind, "received shutdown signal; unregistering the tunnel");
-            } else {
-                info!("interrupted; unregistering the tunnel");
-            }
-            let result = running.await;
-            let _ = signal?;
-            result
+impl From<SessionError<Self>> for Error {
+    fn from(value: SessionError<Self>) -> Self {
+        match value {
+            SessionError::Setup(err) | SessionError::Publish(err) => err,
+            SessionError::Tunnel { source, .. } => Self::Edge(source),
         }
     }
 }
 
-#[cfg(unix)]
-async fn wait_for_shutdown_signal() -> anyhow::Result<&'static str> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate()).context("listening for SIGTERM")?;
-    tokio::select! {
-        res = tokio::signal::ctrl_c() => {
-            res.context("listening for SIGINT")?;
-            Ok("SIGINT")
-        }
-        _ = term.recv() => Ok("SIGTERM"),
-    }
-}
-
-#[cfg(windows)]
-async fn wait_for_shutdown_signal() -> anyhow::Result<&'static str> {
-    use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
-    let mut brk = ctrl_break().context("listening for Ctrl-Break")?;
-    let mut close = ctrl_close().context("listening for console close")?;
-    let mut shutdown = ctrl_shutdown().context("listening for system shutdown")?;
-    tokio::select! {
-        res = tokio::signal::ctrl_c() => {
-            res.context("listening for Ctrl-C")?;
-            Ok("CTRL_C")
-        }
-        _ = brk.recv() => Ok("CTRL_BREAK"),
-        _ = close.recv() => Ok("CTRL_CLOSE"),
-        _ = shutdown.recv() => Ok("CTRL_SHUTDOWN"),
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-async fn wait_for_shutdown_signal() -> anyhow::Result<&'static str> {
-    tokio::signal::ctrl_c().await.context("listening for Ctrl-C")?;
-    Ok("CTRL_C")
-}
-
-/// Cancels setup IO immediately when the command stops; tunnel draining is handled separately by `run`.
-pub async fn unless_cancelled<T>(
+/// Cancels setup IO immediately when `shutdown` fires; tunnel draining is handled separately by [`run`].
+pub async fn unless_cancelled<T, E>(
     shutdown: &CancellationToken,
-    work: impl Future<Output = anyhow::Result<T>>,
-) -> anyhow::Result<Option<T>> {
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<Option<T>, E> {
     tokio::select! {
         biased;
         () = shutdown.cancelled() => Ok(None),
@@ -95,17 +44,18 @@ pub async fn unless_cancelled<T>(
     }
 }
 
-pub async fn run<F, Fut>(
+/// Runs one tunnel lifetime against Cloudflare's edge, invoking `publish` once after the first connection registers.
+pub async fn run<E, F, Fut>(
     credentials: TunnelCredentials,
     ingress: Ingress,
     transport: EdgeTransport,
     health: &HealthHandle,
     shutdown: CancellationToken,
     publish: F,
-) -> Result<(), SessionError>
+) -> Result<(), SessionError<E>>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = anyhow::Result<()>>,
+    Fut: Future<Output = Result<(), E>>,
 {
     let (events_tx, events) = mpsc::unbounded_channel();
     let stop = shutdown.child_token();
@@ -117,16 +67,17 @@ where
     drive(tunnel, events, health, stop, publish).await
 }
 
-async fn drive<F, Fut>(
+/// Pure session driver separating tunnel supervision from edge I/O for deterministic testing.
+pub async fn drive<E, F, Fut>(
     tunnel: impl Future<Output = Result<(), EdgeError>>,
     mut events: mpsc::UnboundedReceiver<TunnelEvent>,
     health: &HealthHandle,
     shutdown: CancellationToken,
     publish: F,
-) -> Result<(), SessionError>
+) -> Result<(), SessionError<E>>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = anyhow::Result<()>>,
+    Fut: Future<Output = Result<(), E>>,
 {
     tokio::pin!(tunnel);
     let mut publish = Some(publish);
@@ -190,10 +141,7 @@ mod tests {
     use std::cell::Cell;
 
     fn test_health() -> HealthHandle {
-        HealthHandle::detached(HealthMeta::quick(EdgeTransport {
-            protocol: flareway_edge::tunnel::ProtocolMode::Auto,
-            ip_version: flareway_edge::discovery::IpVersion::Auto,
-        }))
+        HealthHandle::detached(HealthMeta::quick(EdgeTransport::default()))
     }
 
     fn connected() -> TunnelEvent {
@@ -220,7 +168,7 @@ mod tests {
         drive(tunnel, rx, &health, CancellationToken::new(), || async {
             started.set(started.get() + 1);
             done_tx.send(()).expect("finish tunnel");
-            std::future::pending::<anyhow::Result<()>>().await
+            std::future::pending::<Result<(), Error>>().await
         })
         .await
         .expect("clean stop");
@@ -239,7 +187,10 @@ mod tests {
             stopped.set(true);
             Ok(())
         };
-        let outcome = drive(tunnel, rx, &health, shutdown.clone(), || async { anyhow::bail!("deploy refused") }).await;
+        let outcome = drive(tunnel, rx, &health, shutdown.clone(), || async {
+            Err(Error::InvalidConfig("deploy refused".into()))
+        })
+        .await;
         assert!(matches!(outcome, Err(SessionError::Publish(_))));
         assert!(stopped.get());
         assert_eq!(health.snapshot().phase, HealthPhase::Stopping);
@@ -253,7 +204,9 @@ mod tests {
         tx.send(connected()).expect("event");
         let shutdown = CancellationToken::new();
         shutdown.cancel();
-        drive(async { Ok(()) }, rx, &health, shutdown, || async { panic!("must not publish") }).await.expect("stopped");
+        drive::<Error, _, _>(async { Ok(()) }, rx, &health, shutdown, || async { panic!("must not publish") })
+            .await
+            .expect("stopped");
         assert_eq!(health.snapshot().phase, HealthPhase::Stopping);
     }
 
@@ -271,7 +224,7 @@ mod tests {
         let outcome = drive(tunnel, rx, &health, shutdown, || async {
             let _publish_guard = publisher_gone.clone().drop_guard();
             tx.send(TunnelEvent::Stopping).expect("event");
-            std::future::pending::<anyhow::Result<()>>().await
+            std::future::pending::<Result<(), Error>>().await
         });
         // Why: publishing must stop before the connection's 30 s drain limit; the paused clock makes failure deterministic.
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), outcome)
@@ -295,7 +248,7 @@ mod tests {
             Ok(())
         };
         let driver = tokio::spawn(async move {
-            drive(tunnel, rx, &health, CancellationToken::new(), move || {
+            drive::<Error, _, _>(tunnel, rx, &health, CancellationToken::new(), move || {
                 let check_health = check_health;
                 async move {
                     assert_eq!(check_health.snapshot().phase, HealthPhase::Publishing);

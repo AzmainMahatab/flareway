@@ -357,7 +357,7 @@ mod tests {
         store.save(&state("box.trycloudflare.com")).expect("save");
 
         let meta = crate::health::HealthMeta::serve(
-            &name,
+            name.as_str(),
             crate::transport::EdgeTransport {
                 protocol: flareway_edge::tunnel::ProtocolMode::Auto,
                 ip_version: flareway_edge::discovery::IpVersion::Auto,

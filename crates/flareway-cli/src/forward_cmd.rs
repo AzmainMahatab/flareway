@@ -1,15 +1,14 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Args;
+use flareway::carrier::resolve_e2e_route;
 use flareway_auth::carrier::CarrierRoute;
 use flareway_auth::noise::{E2E_SUBPROTOCOL, NoisePublicKey};
 use flareway_edge::carrier::{self, CarrierAuth, CarrierClient};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::info;
 
 use crate::auth_options::CarrierAuthArgs;
 use crate::cli_login::CarrierAuthProvider;
@@ -58,7 +57,7 @@ async fn run_command(args: ForwardArgs, shutdown: CancellationToken) -> anyhow::
     info!(listen = %local_addr, target = %url, e2e = e2e.is_some(), "forwarding TCP connections");
     // Why: the bound address line is the command's stdout data output, separate from diagnostics.
     println!("Listening on {local_addr} -> {url}");
-    serve_listener(listener, shutdown, move |tcp, stop| {
+    flareway::carrier::serve_listener(listener, shutdown, move |tcp, stop| {
         let client = client.clone();
         let provider = provider.clone();
         let url = url.clone();
@@ -72,6 +71,7 @@ async fn run_command(args: ForwardArgs, shutdown: CancellationToken) -> anyhow::
         }
     })
     .await
+    .map_err(anyhow::Error::from)
 }
 
 fn resolve_e2e_target(
@@ -85,16 +85,7 @@ fn resolve_e2e_target(
         (None, Some(path)) => Some(crate::auth_options::read_noise_public_key(path)?),
         (None, None) => None,
     };
-    let Some(key) = resolved else { return Ok(None) };
-    let route = CarrierRoute::from_path(url.path()).with_context(|| {
-        format!("--e2e-pubkey requires a standard /.flareway/tcp/<name> route URL, got {}", url.path())
-    })?;
-    anyhow::ensure!(
-        matches!(route, CarrierRoute::Tcp(_)),
-        "--e2e-pubkey only supports --tcp routes, not {}",
-        route.label()
-    );
-    Ok(Some((key, route)))
+    Ok(resolve_e2e_route(url, resolved.as_ref())?)
 }
 
 async fn forward_one(
@@ -119,51 +110,12 @@ async fn forward_one(
     carrier::pipe_cancellable(socket, read, write, stop).await.map(|_| ()).context("carrier session")
 }
 
-async fn serve_listener<F, Fut>(listener: TcpListener, shutdown: CancellationToken, handle: F) -> anyhow::Result<()>
-where
-    F: Fn(TcpStream, CancellationToken) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
-{
-    let handle = Arc::new(handle);
-    let mut connections = JoinSet::new();
-    loop {
-        tokio::select! {
-            biased;
-            () = shutdown.cancelled() => break,
-            Some(finished) = connections.join_next(), if !connections.is_empty() => handle_join(finished),
-            accepted = listener.accept() => {
-                let (tcp, peer) = accepted.context("accepting local TCP connection")?;
-                if let Err(err) = tcp.set_nodelay(true) {
-                    debug!(%peer, %err, "could not disable Nagle on forwarded socket");
-                }
-                let handle = Arc::clone(&handle);
-                let stop = shutdown.clone();
-                connections.spawn(async move {
-                    if let Err(err) = handle(tcp, stop).await {
-                        warn!(%peer, %err, "forwarded TCP connection failed");
-                    }
-                });
-            }
-        }
-    }
-    while let Some(finished) = connections.join_next().await {
-        handle_join(finished);
-    }
-    Ok(())
-}
-
-fn handle_join(finished: Result<(), JoinError>) {
-    match finished {
-        Ok(()) => {}
-        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-        Err(err) => debug!(%err, "forwarded TCP task cancelled"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::{Parser, Subcommand};
+    use flareway::carrier::serve_listener;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

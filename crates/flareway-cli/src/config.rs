@@ -236,6 +236,7 @@ fn parse_http_routes(
             host_header,
             no_tls_verify: route.no_tls_verify,
             ca_file,
+            ca_pem: None,
             origin_server_name,
         };
         if route.strip_prefix {

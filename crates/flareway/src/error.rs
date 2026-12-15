@@ -1,0 +1,48 @@
+//! Typed errors returned by the `flareway` library.
+
+use std::time::Duration;
+
+use flareway_auth::AuthError;
+use flareway_edge::EdgeError;
+use flareway_edge::carrier::CarrierError;
+use flareway_edge::ingress::InvalidPathPrefix;
+
+use crate::origin::OriginAddrError;
+
+/// Convenience result alias using [`Error`].
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Typed error for high-level `flareway` tunnel and carrier operations.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    InvalidConfig(String),
+    #[error(transparent)]
+    OriginAddr(#[from] OriginAddrError),
+    #[error(transparent)]
+    PathPrefix(#[from] InvalidPathPrefix),
+    #[error(transparent)]
+    Edge(#[from] EdgeError),
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+    #[error(transparent)]
+    Carrier(#[from] CarrierError),
+    #[cfg(feature = "relay")]
+    #[error(transparent)]
+    Relay(#[from] flareway_relay::api::ApiError),
+    #[cfg(feature = "relay")]
+    #[error(transparent)]
+    WorkerName(#[from] flareway_relay::worker::InvalidWorkerName),
+    #[error("HTTP request failed: {0}")]
+    HttpClient(#[from] reqwest::Error),
+    #[error("DNS lookup failed: {0}")]
+    Dns(#[from] hickory_resolver::net::NetError),
+    #[error("https://{host} did not reach this connector within {}s (last: {last})", deadline.as_secs())]
+    ReadyTimeout { host: String, deadline: Duration, last: String },
+    #[error("operation cancelled before tunnel became ready")]
+    Cancelled,
+    #[error("credential store failed: {0}")]
+    StateStore(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}

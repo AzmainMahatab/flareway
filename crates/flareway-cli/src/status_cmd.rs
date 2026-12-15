@@ -145,7 +145,7 @@ mod tests {
     fn sample_health(name: &str) -> HealthSnapshot {
         let mut tracker = HealthTracker::new(
             HealthMeta::serve(
-                &name.parse().expect("worker"),
+                name,
                 crate::transport::EdgeTransport { protocol: ProtocolMode::Auto, ip_version: IpVersion::Auto },
             ),
             100,

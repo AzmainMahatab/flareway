@@ -1,71 +1,96 @@
-use anyhow::{Context, bail};
+//! Parsed carrier and TCP-forward endpoint targets (`HOST`, `HOST/NAME`, or full `https://` URL).
+
+use std::str::FromStr;
+
 use flareway_edge::service::{SSH_PATH, TCP_PATH_PREFIX};
 use http::Uri;
 use http::uri::{Authority, PathAndQuery, Scheme};
-use std::str::FromStr;
 
-use crate::expose::TcpName;
+use crate::error::{Error, Result};
+use crate::origin::TcpName;
 
-/// Where `flareway proxy` connects: `HOST` means `https://HOST/.flareway/ssh`.
+/// Where an SSH carrier client connects: `HOST` means `https://HOST/.flareway/ssh`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarrierTarget(pub Uri);
 
 impl FromStr for CarrierTarget {
-    type Err = anyhow::Error;
+    type Err = Error;
 
-    fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let parsed = Uri::from_str(input).with_context(|| format!("{input:?} is not a hostname or URL"))?;
-        let authority: Authority = parsed.authority().cloned().with_context(|| format!("{input:?} has no host"))?;
+    fn from_str(input: &str) -> Result<Self> {
+        let parsed =
+            Uri::from_str(input).map_err(|_| Error::InvalidConfig(format!("{input:?} is not a hostname or URL")))?;
+        let authority: Authority =
+            parsed.authority().cloned().ok_or_else(|| Error::InvalidConfig(format!("{input:?} has no host")))?;
         match parsed.scheme() {
             None => Ok(Self(carrier_url(authority, SSH_PATH)?)),
             Some(scheme) if *scheme == Scheme::HTTPS => {
                 let explicit_path = parsed.path_and_query().is_some_and(|p| p.as_str() != "/");
                 if explicit_path { Ok(Self(parsed)) } else { Ok(Self(carrier_url(authority, SSH_PATH)?)) }
             }
-            Some(other) => bail!("{input:?} uses {other}://; flareway carriers are https://"),
+            Some(other) => {
+                Err(Error::InvalidConfig(format!("{input:?} uses {other}://; flareway carriers are https://")))
+            }
         }
     }
 }
 
-/// Where `flareway forward` connects: `HOST/NAME` means `https://HOST/.flareway/tcp/NAME`.
+/// Where a TCP carrier forwarder connects: `HOST/NAME` means `https://HOST/.flareway/tcp/NAME`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardTarget(pub Uri);
 
 impl FromStr for ForwardTarget {
-    type Err = anyhow::Error;
+    type Err = Error;
 
-    fn from_str(input: &str) -> Result<Self, Self::Err> {
+    fn from_str(input: &str) -> Result<Self> {
         if input.contains("://") {
-            let parsed = Uri::from_str(input).with_context(|| format!("{input:?} is not a carrier URL"))?;
-            let Some(scheme) = parsed.scheme() else { bail!("{input:?} is not a carrier URL") };
-            anyhow::ensure!(*scheme == Scheme::HTTPS, "{input:?} uses {scheme}://; flareway carriers are https://");
+            let parsed =
+                Uri::from_str(input).map_err(|_| Error::InvalidConfig(format!("{input:?} is not a carrier URL")))?;
+            let Some(scheme) = parsed.scheme() else {
+                return Err(Error::InvalidConfig(format!("{input:?} is not a carrier URL")));
+            };
+            if *scheme != Scheme::HTTPS {
+                return Err(Error::InvalidConfig(format!(
+                    "{input:?} uses {scheme}://; flareway carriers are https://"
+                )));
+            }
             let authority = validated_authority(parsed.authority(), input)?;
-            let path = parsed
-                .path_and_query()
-                .filter(|p| p.path() != "/")
-                .with_context(|| format!("{input:?} must name a route path under https://{}", authority.as_str()))?;
-            let _ = path;
+            let has_route = parsed.path_and_query().is_some_and(|p| p.path() != "/");
+            if !has_route {
+                return Err(Error::InvalidConfig(format!(
+                    "{input:?} must name a route path under https://{}",
+                    authority.as_str()
+                )));
+            }
             return Ok(Self(parsed));
         }
         let Some((host, name)) = input.split_once('/') else {
-            bail!("{input:?} must be HOST/NAME or an https:// carrier URL");
+            return Err(Error::InvalidConfig(format!("{input:?} must be HOST/NAME or an https:// carrier URL")));
         };
-        let authority = Authority::from_str(host).with_context(|| format!("{input:?} has an invalid host"))?;
+        let authority =
+            Authority::from_str(host).map_err(|_| Error::InvalidConfig(format!("{input:?} has an invalid host")))?;
         let authority = validated_authority(Some(&authority), input)?;
         let name: TcpName = name.parse()?;
         Ok(Self(carrier_url(authority.clone(), &format!("{TCP_PATH_PREFIX}/{name}"))?))
     }
 }
 
-fn validated_authority<'a>(authority: Option<&'a Authority>, input: &str) -> anyhow::Result<&'a Authority> {
-    let authority = authority.with_context(|| format!("{input:?} has no host"))?;
-    anyhow::ensure!(!authority.as_str().contains('@') && !authority.host().is_empty(), "{input:?} has an invalid host");
+fn validated_authority<'a>(authority: Option<&'a Authority>, input: &str) -> Result<&'a Authority> {
+    let authority = authority.ok_or_else(|| Error::InvalidConfig(format!("{input:?} has no host")))?;
+    if authority.as_str().contains('@') || authority.host().is_empty() {
+        return Err(Error::InvalidConfig(format!("{input:?} has an invalid host")));
+    }
     Ok(authority)
 }
 
-fn carrier_url(authority: Authority, path: &str) -> anyhow::Result<Uri> {
-    let path_and_query = PathAndQuery::from_str(path)?;
-    Ok(Uri::builder().scheme(Scheme::HTTPS).authority(authority).path_and_query(path_and_query).build()?)
+fn carrier_url(authority: Authority, path: &str) -> Result<Uri> {
+    let path_and_query =
+        PathAndQuery::from_str(path).map_err(|_| Error::InvalidConfig(format!("invalid carrier path {path:?}")))?;
+    Uri::builder()
+        .scheme(Scheme::HTTPS)
+        .authority(authority)
+        .path_and_query(path_and_query)
+        .build()
+        .map_err(|_| Error::InvalidConfig("failed to build carrier URL".into()))
 }
 
 #[cfg(test)]

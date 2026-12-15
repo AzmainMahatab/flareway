@@ -369,7 +369,7 @@ async def verify_ssh_config(
 
 async def build_binary(project: Path) -> Path:
     build = await asyncio.create_subprocess_exec(
-        "cargo", "build", "--locked", "-p", "flareway", cwd=project
+        "cargo", "build", "--locked", "-p", "flareway-cli", cwd=project
     )
     build_status = await build.wait()
     if build_status != 0:
@@ -572,7 +572,7 @@ async def run(
                     "cargo",
                     "test",
                     "-p",
-                    "flareway",
+                    "flareway-cli",
                     "--bin",
                     "flareway",
                     "serve_cmd::live_tests::live_relay_authentication"

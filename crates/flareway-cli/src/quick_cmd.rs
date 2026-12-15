@@ -62,12 +62,12 @@ async fn run_command(args: QuickArgs, shutdown: CancellationToken) -> anyhow::Re
         health.set_public_url(public_url.to_string());
         let credentials = quick.credentials.clone();
         session::run(credentials, ingress, transport, &health, shutdown, move || async move {
-            wait_until_ready(&quick.hostname, &Lookup::Cloudflare, READY_DEADLINE).await?;
+            wait_until_ready(&quick.hostname, Lookup::Cloudflare, READY_DEADLINE).await?;
             for line in args.expose.announcement(&public_url, AnnouncementSecrets::default(), e2e_pubkey.as_ref())? {
                 // Why: URL and SSH announcements are the command's data output, separate from diagnostics.
                 println!("{line}");
             }
-            Ok(())
+            Ok::<(), anyhow::Error>(())
         })
         .await?;
         Ok(())

@@ -183,7 +183,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Compile Release Binary
-        run: cargo build --locked --release -p flareway --target ${{ matrix.target }}
+        run: cargo build --locked --release -p flareway-cli --target ${{ matrix.target }}
 
       - name: Package Release Archive
         shell: pwsh

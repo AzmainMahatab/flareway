@@ -103,10 +103,14 @@ jobs:
         run: ssh -V
 
       - name: Static Analysis & Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p flareway --no-default-features --all-targets -- -D warnings
 
       - name: Run Workspace Tests
-        run: cargo test --locked --workspace
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked -p flareway --no-default-features
 
   worker:
     name: Worker runtime

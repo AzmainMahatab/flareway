@@ -626,40 +626,21 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 name = "flareway"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "backon",
- "bytes",
- "clap",
- "clap_complete",
- "clap_mangen",
- "dirs",
  "flareway-auth",
  "flareway-edge",
  "flareway-relay",
  "futures-util",
  "hickory-resolver",
  "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "open",
  "reqwest",
  "serde",
  "serde_json",
- "serde_urlencoded",
- "sha2",
- "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
  "toml",
  "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "url",
- "uuid",
- "windows-service",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -682,6 +663,45 @@ dependencies = [
  "thiserror",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "flareway-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "clap_complete",
+ "clap_mangen",
+ "dirs",
+ "flareway",
+ "flareway-auth",
+ "flareway-edge",
+ "flareway-relay",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "open",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "windows-service",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

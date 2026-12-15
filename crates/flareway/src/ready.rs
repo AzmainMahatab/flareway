@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::bail;
+use flareway_edge::service::READY_PATH;
 use hickory_resolver::Resolver;
 use hickory_resolver::config::{CLOUDFLARE, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
@@ -17,7 +17,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use tokio::time::{Instant, sleep};
 use tracing::debug;
 
-use flareway_edge::service::READY_PATH;
+use crate::error::{Error, Result};
 
 // Why: 4x the slowest quick-hostname routing delay seen live (30 s).
 pub const READY_DEADLINE: Duration = Duration::from_mins(2);
@@ -29,6 +29,7 @@ const STABLE_WINDOW: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How probe requests find the host's address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lookup {
     /// The system resolver; right for names that already exist, such as `*.workers.dev`.
     System,
@@ -37,9 +38,9 @@ pub enum Lookup {
     Cloudflare,
 }
 
-/// Polls `https://{host}{READY_PATH}` until the connector has answered `204` for [`STABLE_WINDOW`] without a single
-/// failure, or fails after `deadline`.
-pub async fn wait_until_ready(host: &str, lookup: &Lookup, deadline: Duration) -> anyhow::Result<()> {
+/// Polls `https://{host}{READY_PATH}` until the connector has answered `204` for the stability window without a single
+/// failure, or fails with [`Error::ReadyTimeout`] after `deadline`.
+pub async fn wait_until_ready(host: &str, lookup: Lookup, deadline: Duration) -> Result<()> {
     let give_up = Instant::now() + deadline;
     let client = probe_client(lookup)?;
     let mut last = String::from("no attempt finished");
@@ -53,12 +54,12 @@ pub async fn wait_until_ready(host: &str, lookup: &Lookup, deadline: Duration) -
                 }
             }
             Ok(status) => last = streak.failed(format!("HTTP {status}")),
-            Err(err) => last = streak.failed(format!("{err:#}")),
+            Err(err) => last = streak.failed(err.to_string()),
         }
         debug!(host, %last, "not ready yet");
         sleep(POLL_INTERVAL).await;
     }
-    bail!("https://{host} did not reach this connector within {}s (last: {last})", deadline.as_secs())
+    Err(Error::ReadyTimeout { host: host.to_owned(), deadline, last })
 }
 
 /// An unbroken run of successful probes.
@@ -80,7 +81,7 @@ impl Streak {
     }
 }
 
-fn probe_client(lookup: &Lookup) -> anyhow::Result<reqwest::Client> {
+fn probe_client(lookup: Lookup) -> Result<reqwest::Client> {
     // Why: the stability window was measured with a new connection per probe; pooling would keep probing one
     // connection's route and could hide a colo that has not converged yet.
     let mut client = reqwest::Client::builder()
@@ -96,7 +97,7 @@ fn probe_client(lookup: &Lookup) -> anyhow::Result<reqwest::Client> {
     Ok(client.build()?)
 }
 
-async fn probe(client: &reqwest::Client, host: &str) -> anyhow::Result<StatusCode> {
+async fn probe(client: &reqwest::Client, host: &str) -> Result<StatusCode> {
     let response = client.get(format!("https://{host}{READY_PATH}")).send().await?;
     Ok(response.status())
 }

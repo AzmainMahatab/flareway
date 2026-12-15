@@ -10,13 +10,10 @@ mod health;
 mod keygen_cmd;
 mod logging;
 mod login_cmd;
-mod origin;
 mod platform;
 mod policy_cmd;
 mod proxy_cmd;
 mod quick_cmd;
-mod ready;
-mod retry;
 mod serve_cmd;
 mod service;
 mod service_cmd;
@@ -25,10 +22,11 @@ mod ssh_cmd;
 mod ssh_config;
 mod state;
 mod status_cmd;
-mod target;
 mod token_cache;
 mod token_cmd;
 mod transport;
+
+pub(crate) use flareway::{origin, ready, retry, target};
 
 use clap::{CommandFactory, Parser, Subcommand};
 use std::process::ExitCode;
@@ -189,14 +187,7 @@ impl StandardCommand {
     }
 }
 
-// Why: Cloudflare's API and quick-tunnel calls answered within a few seconds in live runs, and the largest request is
-// the few-kilobyte relay script; 30 s bounds a stalled connection so the transient-failure retry can act on it.
-const API_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// The HTTP client for Cloudflare's APIs, identifying flareway.
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent(concat!("flareway/", env!("CARGO_PKG_VERSION")))
-        .timeout(API_REQUEST_TIMEOUT)
-        .build()?)
+    Ok(flareway::default_http_client()?)
 }
