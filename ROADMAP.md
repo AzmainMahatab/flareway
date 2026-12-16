@@ -1,8 +1,6 @@
 # Roadmap
 
-States: `[ ]` open, `[~]` in progress, `[x]` done, `[?]` not reproduced (inactive until new evidence or explicit reopening), `[-]` dropped.
-
-Each item is one line saying what done means; decisions, notes and verification evidence live in [docs/roadmap/](docs/roadmap/). Pre-itemized build history (phases 0–8) is in [completed phases](docs/roadmap/phases.md).
+Pre-itemized build history (phases 0–8) lives in [completed phases](docs/roadmap/phases.md).
 
 ## Release readiness
 
