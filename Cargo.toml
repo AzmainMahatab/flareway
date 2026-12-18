@@ -35,7 +35,7 @@ clap_complete = "4.6.12"
 clap_mangen = "0.3.4"
 cookie = "0.18.4"
 dirs = "7.0.0"
-email_address = "0.2.10"
+email_address = "0.3.0"
 fastrand = "2.5.0"
 flareway = { path = "crates/flareway" }
 flareway-auth = { path = "crates/flareway-auth" }
