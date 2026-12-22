@@ -55,7 +55,7 @@ jobs:
       - name: Setup uv
         uses: astral-sh/setup-uv@v10.4.2
         with:
-          version: 0.13.15
+          version: 0.14.0
       - name: Check OpenSSH
         run: ssh -V
       - name: Verify HTTP/2 and QUIC reuse and graceful shutdown
@@ -106,7 +106,7 @@ jobs:
       - name: Setup uv
         uses: astral-sh/setup-uv@v10.4.2
         with:
-          version: 0.13.15
+          version: 0.14.0
       - name: Check OpenSSH
         run: ssh -V
       - name: Verify live serve, proxy, SSH/SFTP, managed OpenSSH aliases and cleanup

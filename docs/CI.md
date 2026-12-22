@@ -11,7 +11,7 @@ The repository follows the `trusted-repo` baseline ([R28](roadmap/R28.md#r28-ado
 | [`upstream-drift.yml`](../.github/workflows/upstream-drift.yml) | Monday 04:23 UTC or manual dispatch | Compare current cloudflared source against the reviewed revision |
 | [`live-edge.yml`](../.github/workflows/live-edge.yml) | Monday 04:41 UTC or manual dispatch (`include_relay`, `protocol`) | Ubuntu 24.04 & macOS 15 real HTTP/2 and QUIC reuse/fallback + live `quick`/`proxy`/SSH-alias checks; optional manual `relay` job runs account-backed `serve`/cleanup checks |
 
-Rust `1.100.1` is pinned in `rust-toolchain.toml`; Cargo checks and release builds use `--locked`. Bun `1.4.5` installs the existing lockfile with `--frozen-lockfile`. GitHub Actions sit on their latest major release tags (`@vN`) verified by the `trusted-repo` checks and kept current by daily grouped Dependabot PRs. Ordinary CI has no Cloudflare account or inbox credentials. Rust CLI and smoke tests require OpenSSH.
+Rust `1.100.1` is pinned in `rust-toolchain.toml`; Cargo checks and release builds use `--locked`. Bun `1.5.0` installs the existing lockfile with `--frozen-lockfile`. GitHub Actions sit on their latest major release tags (`@vN`) verified by the `trusted-repo` checks and kept current by daily grouped Dependabot PRs. Ordinary CI has no Cloudflare account or inbox credentials. Rust CLI and smoke tests require OpenSSH.
 
 ## Upstream drift
 
