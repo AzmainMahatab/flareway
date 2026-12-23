@@ -4,9 +4,12 @@ mod guarded_ingress;
 mod http_origin;
 mod sessions;
 mod tcp_origin;
+#[cfg(test)]
+mod user_headers;
 
 use std::time::Duration;
 
+pub use flareway_protocol::request::Exchange;
 use http::{Request, StatusCode};
 use tracing::debug;
 
@@ -24,13 +27,6 @@ pub const READY_PATH: &str = "/.flareway/ready";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 use crate::transport::{EdgeBody, EdgeResponder};
-
-/// Whether the eyeball asked for a plain HTTP exchange or a WebSocket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Exchange {
-    Http,
-    WebSocket,
-}
 
 /// One eyeball request handed to a service, with the handle to answer it on.
 pub struct EdgeRequest {

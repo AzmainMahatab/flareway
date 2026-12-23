@@ -10,11 +10,10 @@ use capnp::serialize::OwnedSegments;
 use capnp::traits::HasTypeId;
 use flareway_proto::rpc_capnp::{cap_descriptor, exception, message, payload, return_};
 use flareway_proto::tunnelrpc_capnp::configuration_manager;
-use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, warn};
 
-use crate::EdgeError;
+use crate::ProtocolError;
 
 // Why: matches capnp's own reader limits (`SEGMENTS_COUNT_LIMIT` and the default traversal limit of 8 Mi words);
 // registration messages are a few hundred bytes, so anything near these is a corrupt or hostile stream.
@@ -30,7 +29,7 @@ pub struct Answer {
 }
 
 impl Answer {
-    pub fn payload(&self) -> Result<payload::Reader<'_>, EdgeError> {
+    pub fn payload(&self) -> Result<payload::Reader<'_>, ProtocolError> {
         let root: message::Reader<'_> = self.message.get_root()?;
         let message::Return(ret) = root.which().map_err(capnp::Error::from)? else {
             unreachable!("invariant: an Answer is only built from a Return message");
@@ -45,7 +44,7 @@ impl Answer {
 /// What to do with one inbound message while waiting for a given answer.
 enum Inbound {
     Answer,
-    Failed(EdgeError),
+    Failed(ProtocolError),
     RefuseQuestion(u32),
     Unimplemented,
     Ignore,
@@ -64,7 +63,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RpcConn<S> {
     }
 
     /// Asks for the edge's bootstrap capability and returns its import id.
-    pub async fn bootstrap(&mut self) -> Result<ImportId, EdgeError> {
+    pub async fn bootstrap(&mut self) -> Result<ImportId, ProtocolError> {
         let question = self.allocate_question();
         let mut builder = Builder::new_default();
         builder.init_root::<message::Builder<'_>>().init_bootstrap().set_question_id(question);
@@ -80,7 +79,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RpcConn<S> {
         interface: u64,
         method: u16,
         fill: impl FnOnce(capnp::any_pointer::Builder<'_>) -> capnp::Result<()>,
-    ) -> Result<Answer, EdgeError> {
+    ) -> Result<Answer, ProtocolError> {
         let question = self.allocate_question();
         let mut builder = Builder::new_default();
         {
@@ -96,13 +95,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RpcConn<S> {
     }
 
     /// Answers edge-initiated messages until `stop` completes; fails if the edge closes the stream first.
-    pub async fn serve_until(&mut self, stop: impl Future<Output = ()>) -> Result<(), EdgeError> {
+    pub async fn serve_until(&mut self, stop: impl Future<Output = ()>) -> Result<(), ProtocolError> {
         tokio::pin!(stop);
         loop {
             tokio::select! {
                 () = &mut stop => return Ok(()),
                 received = self.recv() => {
-                    let msg = received?.ok_or(EdgeError::EdgeClosed("the tunnel was unregistered"))?;
+                    let msg = received?.ok_or(ProtocolError::EdgeClosed("the tunnel was unregistered"))?;
                     match classify_inbound(&msg, None)? {
                         Inbound::Failed(err) => return Err(err),
                         other => {
@@ -121,9 +120,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RpcConn<S> {
         id
     }
 
-    async fn await_answer(&mut self, question: u32) -> Result<Answer, EdgeError> {
+    async fn await_answer(&mut self, question: u32) -> Result<Answer, ProtocolError> {
         loop {
-            let msg = self.recv().await?.ok_or(EdgeError::EdgeClosed("answering an RPC call"))?;
+            let msg = self.recv().await?.ok_or(ProtocolError::EdgeClosed("answering an RPC call"))?;
             match classify_inbound(&msg, Some(question))? {
                 Inbound::Answer => {
                     self.send(&finish(question)).await?;
@@ -141,21 +140,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RpcConn<S> {
         }
     }
 
-    async fn react(&mut self, reply: Option<Builder<HeapAllocator>>) -> Result<(), EdgeError> {
+    async fn react(&mut self, reply: Option<Builder<HeapAllocator>>) -> Result<(), ProtocolError> {
         match reply {
             Some(reply) => self.send(&reply).await,
             None => Ok(()),
         }
     }
 
-    async fn send(&mut self, builder: &Builder<HeapAllocator>) -> Result<(), EdgeError> {
+    async fn send(&mut self, builder: &Builder<HeapAllocator>) -> Result<(), ProtocolError> {
         let frame = capnp::serialize::write_message_to_words(builder);
         self.io.write_all(&frame).await?;
         self.io.flush().await?;
         Ok(())
     }
 
-    async fn recv(&mut self) -> Result<Option<Reader<OwnedSegments>>, EdgeError> {
+    async fn recv(&mut self) -> Result<Option<Reader<OwnedSegments>>, ProtocolError> {
         loop {
             if let Some(frame) = take_frame(&mut self.inbound)? {
                 return Ok(Some(capnp::serialize::read_message(&frame[..], ReaderOptions::new())?));
@@ -164,32 +163,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RpcConn<S> {
                 if self.inbound.is_empty() {
                     return Ok(None);
                 }
-                return Err(EdgeError::RpcProtocol("stream ended inside a message".into()));
+                return Err(ProtocolError::RpcProtocol("stream ended inside a message".into()));
             }
         }
     }
 }
 
-/// Serves the capability the QUIC edge bootstraps for remote configuration pushes.
-pub(crate) async fn serve_configuration<S: AsyncRead + AsyncWrite + Unpin>(
-    io: S,
-    deadline: Duration,
-) -> Result<(), EdgeError> {
+/// Serves the capability the QUIC edge bootstraps for remote configuration pushes, until the edge ends the stream.
+pub async fn serve_configuration<S: AsyncRead + AsyncWrite + Unpin>(io: S) -> Result<(), ProtocolError> {
     let mut rpc = RpcConn::new(io);
-    let serving = async {
-        while let Some(message) = rpc.recv().await? {
-            if let Some(reply) = configuration_reply(&message)? {
-                rpc.io.write_all(&reply).await?;
-                rpc.io.flush().await?;
-            }
+    while let Some(message) = rpc.recv().await? {
+        if let Some(reply) = configuration_reply(&message)? {
+            rpc.io.write_all(&reply).await?;
+            rpc.io.flush().await?;
         }
-        rpc.io.shutdown().await?;
-        Ok(())
-    };
-    tokio::time::timeout(deadline, serving).await.map_err(|_| EdgeError::Timeout("QUIC configuration RPC"))?
+    }
+    rpc.io.shutdown().await?;
+    Ok(())
 }
 
-fn configuration_reply(original: &Reader<OwnedSegments>) -> Result<Option<Vec<u8>>, EdgeError> {
+fn configuration_reply(original: &Reader<OwnedSegments>) -> Result<Option<Vec<u8>>, ProtocolError> {
     let root: message::Reader<'_> = original.get_root()?;
     let mut reply = Builder::new_default();
     match root.which().map_err(capnp::Error::from)? {
@@ -208,7 +201,7 @@ fn configuration_reply(original: &Reader<OwnedSegments>) -> Result<Option<Vec<u8
             let params: configuration_manager::update_configuration_params::Reader<'_> =
                 call.get_params()?.get_content().get_as()?;
             if params.get_config()?.len() > 1 << 20 {
-                return Err(EdgeError::QuicProtocol("configuration exceeds 1 MiB"));
+                return Err(ProtocolError::QuicProtocol("configuration exceeds 1 MiB"));
             }
             let version = params.get_version();
             debug!(version, "edge pushed a remote configuration; local ingress stays authoritative");
@@ -221,7 +214,7 @@ fn configuration_reply(original: &Reader<OwnedSegments>) -> Result<Option<Vec<u8
             ack.set_err("");
         }
         message::Finish(_) | message::Release(_) => return Ok(None),
-        message::Abort(exception) => return Err(EdgeError::RpcException(describe(exception?))),
+        message::Abort(exception) => return Err(ProtocolError::RpcException(describe(exception?))),
         _ => return Ok(Some(capnp::serialize::write_message_to_words(&unimplemented(original)?))),
     }
     Ok(Some(capnp::serialize::write_message_to_words(&reply)))
@@ -255,18 +248,20 @@ fn configuration_bootstrap(question: u32) -> Vec<u8> {
     bytes
 }
 
-fn classify_inbound(msg: &Reader<OwnedSegments>, awaiting: Option<u32>) -> Result<Inbound, EdgeError> {
+fn classify_inbound(msg: &Reader<OwnedSegments>, awaiting: Option<u32>) -> Result<Inbound, ProtocolError> {
     let root: message::Reader<'_> = msg.get_root()?;
     let Ok(which) = root.which() else {
         return Ok(Inbound::Unimplemented);
     };
     Ok(match which {
         message::Return(ret) => classify_return(ret?, awaiting)?,
-        message::Abort(exc) => Inbound::Failed(EdgeError::RpcException(format!("edge aborted: {}", describe(exc?)))),
+        message::Abort(exc) => {
+            Inbound::Failed(ProtocolError::RpcException(format!("edge aborted: {}", describe(exc?))))
+        }
         message::Bootstrap(b) => Inbound::RefuseQuestion(b?.get_question_id()),
         message::Call(c) => Inbound::RefuseQuestion(c?.get_question_id()),
         message::Unimplemented(_) => {
-            Inbound::Failed(EdgeError::RpcProtocol("the edge did not understand one of our messages".into()))
+            Inbound::Failed(ProtocolError::RpcProtocol("the edge did not understand one of our messages".into()))
         }
         message::Finish(_) | message::Release(_) | message::Resolve(_) | message::Disembargo(_) => Inbound::Ignore,
         _ => Inbound::Unimplemented,
@@ -274,7 +269,7 @@ fn classify_inbound(msg: &Reader<OwnedSegments>, awaiting: Option<u32>) -> Resul
 }
 
 /// The reply an inbound message needs, built synchronously so no reader borrow crosses an await.
-fn reply_for(action: &Inbound, msg: &Reader<OwnedSegments>) -> Result<Option<Builder<HeapAllocator>>, EdgeError> {
+fn reply_for(action: &Inbound, msg: &Reader<OwnedSegments>) -> Result<Option<Builder<HeapAllocator>>, ProtocolError> {
     Ok(match action {
         Inbound::RefuseQuestion(question) => Some(refusal(*question)),
         Inbound::Unimplemented => Some(unimplemented(msg)?),
@@ -282,7 +277,7 @@ fn reply_for(action: &Inbound, msg: &Reader<OwnedSegments>) -> Result<Option<Bui
     })
 }
 
-fn classify_return(ret: return_::Reader<'_>, awaiting: Option<u32>) -> Result<Inbound, EdgeError> {
+fn classify_return(ret: return_::Reader<'_>, awaiting: Option<u32>) -> Result<Inbound, ProtocolError> {
     let answer_id = ret.get_answer_id();
     if awaiting != Some(answer_id) {
         warn!(answer_id, "ignoring an RPC return for a question that is not outstanding");
@@ -290,8 +285,8 @@ fn classify_return(ret: return_::Reader<'_>, awaiting: Option<u32>) -> Result<In
     }
     Ok(match ret.which().map_err(capnp::Error::from)? {
         return_::Results(_) => Inbound::Answer,
-        return_::Exception(exc) => Inbound::Failed(EdgeError::RpcException(describe(exc?))),
-        _ => Inbound::Failed(EdgeError::RpcProtocol("unsupported RPC return variant".into())),
+        return_::Exception(exc) => Inbound::Failed(ProtocolError::RpcException(describe(exc?))),
+        _ => Inbound::Failed(ProtocolError::RpcProtocol("unsupported RPC return variant".into())),
     })
 }
 
@@ -300,19 +295,19 @@ fn describe(exc: exception::Reader<'_>) -> String {
     format!("{reason} ({:?})", exc.get_type())
 }
 
-fn bootstrap_import(results: &payload::Reader<'_>) -> Result<ImportId, EdgeError> {
+fn bootstrap_import(results: &payload::Reader<'_>) -> Result<ImportId, ProtocolError> {
     let table = results.get_cap_table()?;
     // Why: the capability pointer's table index is not readable without an RPC cap table; a bootstrap result
     // carries exactly one capability, so its single descriptor is the one the content points at.
     if table.len() != 1 {
-        return Err(EdgeError::RpcProtocol(format!("bootstrap returned {} capabilities, expected 1", table.len())));
+        return Err(ProtocolError::RpcProtocol(format!("bootstrap returned {} capabilities, expected 1", table.len())));
     }
     match table.get(0).which().map_err(capnp::Error::from)? {
         cap_descriptor::SenderHosted(id) | cap_descriptor::SenderPromise(id) => {
             debug!(import_id = id, "bootstrap capability received");
             Ok(id)
         }
-        _ => Err(EdgeError::RpcProtocol("bootstrap capability is not hosted by the edge".into())),
+        _ => Err(ProtocolError::RpcProtocol("bootstrap capability is not hosted by the edge".into())),
     }
 }
 
@@ -334,7 +329,7 @@ fn refusal(question: u32) -> Builder<HeapAllocator> {
     builder
 }
 
-fn unimplemented(original: &Reader<OwnedSegments>) -> Result<Builder<HeapAllocator>, EdgeError> {
+fn unimplemented(original: &Reader<OwnedSegments>) -> Result<Builder<HeapAllocator>, ProtocolError> {
     let mut builder = Builder::new_default();
     builder.init_root::<message::Builder<'_>>().set_unimplemented(original.get_root()?)?;
     Ok(builder)
@@ -346,13 +341,13 @@ fn le_u32(bytes: [u8; 4]) -> usize {
 
 /// Splits one complete message in the standard stream framing (segment table, then segments) off the front of
 /// `buf`, or returns `None` until enough bytes have arrived.
-fn take_frame(buf: &mut BytesMut) -> Result<Option<BytesMut>, EdgeError> {
+fn take_frame(buf: &mut BytesMut) -> Result<Option<BytesMut>, ProtocolError> {
     let Some(count) = buf.first_chunk::<4>() else {
         return Ok(None);
     };
     let segments = le_u32(*count) + 1;
     if segments > MAX_SEGMENTS {
-        return Err(EdgeError::RpcProtocol(format!("message with {segments} segments")));
+        return Err(ProtocolError::RpcProtocol(format!("message with {segments} segments")));
     }
     // Why: the segment table is padded to a word boundary; 4 bytes of count plus 4 per segment needs 4 bytes of
     // padding exactly when the segment count is even.
@@ -363,7 +358,7 @@ fn take_frame(buf: &mut BytesMut) -> Result<Option<BytesMut>, EdgeError> {
     let (sizes, _) = buf[4..4 + segments * 4].as_chunks::<4>();
     let words: usize = sizes.iter().copied().map(le_u32).sum();
     if words > MAX_MESSAGE_WORDS {
-        return Err(EdgeError::RpcProtocol(format!("message of {words} words")));
+        return Err(ProtocolError::RpcProtocol(format!("message of {words} words")));
     }
     let total = header_len + words * WORD_BYTES;
     if buf.len() < total {
@@ -509,7 +504,7 @@ mod tests {
     #[test]
     fn rejects_oversized_segment_tables() {
         let mut buf = BytesMut::from(&u32::try_from(MAX_SEGMENTS).expect("fits").to_le_bytes()[..]);
-        assert!(matches!(take_frame(&mut buf), Err(EdgeError::RpcProtocol(_))));
+        assert!(matches!(take_frame(&mut buf), Err(ProtocolError::RpcProtocol(_))));
     }
 
     #[tokio::test]
@@ -547,7 +542,7 @@ mod tests {
             let _finish = edge.next().await;
         });
         let err = rpc.bootstrap().await.expect_err("exception");
-        assert!(matches!(&err, EdgeError::RpcException(r) if r.contains("nope")), "{err}");
+        assert!(matches!(&err, ProtocolError::RpcException(r) if r.contains("nope")), "{err}");
     }
 
     #[tokio::test]
@@ -556,6 +551,6 @@ mod tests {
         rpc.serve_until(std::future::ready(())).await.expect("stops when asked");
         drop(edge);
         let err = rpc.serve_until(std::future::pending()).await.expect_err("edge went away");
-        assert!(matches!(err, EdgeError::EdgeClosed(_)), "{err}");
+        assert!(matches!(err, ProtocolError::EdgeClosed(_)), "{err}");
     }
 }

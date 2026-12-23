@@ -20,6 +20,14 @@ pub enum StreamKind {
     Http,
 }
 
+/// Whether the eyeball asked for a plain HTTP exchange or a WebSocket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exchange {
+    Http,
+    WebSocket,
+}
+
+#[must_use]
 pub fn classify(headers: &HeaderMap) -> StreamKind {
     let upgrade = headers.get(INTERNAL_UPGRADE).map(http::HeaderValue::as_bytes);
     match upgrade {

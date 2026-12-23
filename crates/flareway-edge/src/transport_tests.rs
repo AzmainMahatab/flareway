@@ -32,7 +32,7 @@ async fn pair() -> Pair {
         .with_no_client_auth()
         .with_single_cert(vec![cert.der().clone()], PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into())
         .expect("server certificate");
-    tls.alpn_protocols = vec![crate::tls::QUIC_ALPN.to_vec()];
+    tls.alpn_protocols = vec![flareway_protocol::endpoint::QUIC_ALPN.to_vec()];
     let server_config = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("server crypto"),
     ));
@@ -45,7 +45,7 @@ async fn pair() -> Pair {
         .expect("TLS1.3")
         .with_root_certificates(roots)
         .with_no_client_auth();
-    tls.alpn_protocols = vec![crate::tls::QUIC_ALPN.to_vec()];
+    tls.alpn_protocols = vec![flareway_protocol::endpoint::QUIC_ALPN.to_vec()];
     let config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("client crypto"),
     ));

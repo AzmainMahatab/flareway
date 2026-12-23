@@ -13,10 +13,9 @@ workspace = true
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
-capnp.workspace = true
 fastrand.workspace = true
 flareway-auth.workspace = true
-flareway-proto.workspace = true
+flareway-protocol.workspace = true
 futures-util.workspace = true
 h2.workspace = true
 hickory-resolver = { workspace = true, features = ["tls-aws-lc-rs", "webpki-roots"] }
@@ -32,7 +31,7 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 rustls-platform-verifier.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json.workspace = true
 serde_urlencoded.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "time", "macros"] }
@@ -46,5 +45,7 @@ uuid = { workspace = true, features = ["v4", "serde"] }
 webpki-roots.workspace = true
 
 [dev-dependencies]
+capnp.workspace = true
+flareway-proto.workspace = true
 rcgen = { workspace = true, features = ["aws_lc_rs"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

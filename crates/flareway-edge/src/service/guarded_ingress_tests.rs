@@ -280,7 +280,7 @@ async fn issue_cli_code(
     );
     let start_resp = call(guard.clone(), request(&start_path, Method::GET, true), Exchange::Http).await;
     assert_eq!(start_resp.status(), StatusCode::FOUND);
-    let start_headers = crate::headers::decode_user_headers(start_resp.headers());
+    let start_headers = crate::service::user_headers::decode_user_headers(start_resp.headers());
     let start_location =
         start_headers.iter().find_map(|(name, value)| (name == "location").then_some(value.as_str())).expect("loc");
     let location = Url::parse(start_location).expect("url");
@@ -312,7 +312,7 @@ async fn issue_cli_code(
     finish_req.headers_mut().insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).expect("cookie header"));
     let finish_resp = call(guard.clone(), finish_req, Exchange::Http).await;
     assert_eq!(finish_resp.status(), StatusCode::FOUND);
-    let finish_headers = crate::headers::decode_user_headers(finish_resp.headers());
+    let finish_headers = crate::service::user_headers::decode_user_headers(finish_resp.headers());
     let has_session_cookie =
         finish_headers.iter().any(|(name, value)| name == "set-cookie" && value.starts_with(SESSION_COOKIE));
     assert!(!has_session_cookie, "CLI OTP finish must not set an HTTP session cookie");
@@ -492,7 +492,7 @@ async fn email_otp_protects_prefixed_http_routes_and_returns_to_original_prefix_
     // 1. Unauthenticated GET /docs/guide?p=2 redirects to broker with a pending cookie.
     let unauth = call(guard.clone(), request("/docs/guide?p=2", Method::GET, true), Exchange::Http).await;
     assert_eq!(unauth.status(), StatusCode::FOUND);
-    let headers = crate::headers::decode_user_headers(unauth.headers());
+    let headers = crate::service::user_headers::decode_user_headers(unauth.headers());
     let location =
         headers.iter().find_map(|(name, val)| (name == "location").then_some(val.as_str())).expect("location");
     let broker_state = Url::parse(location)
@@ -528,7 +528,7 @@ async fn email_otp_protects_prefixed_http_routes_and_returns_to_original_prefix_
     finish_req.headers_mut().insert(header::COOKIE, HeaderValue::from_str(&pending_cookie).expect("cookie"));
     let finish_resp = call(guard.clone(), finish_req, Exchange::Http).await;
     assert_eq!(finish_resp.status(), StatusCode::FOUND);
-    let finish_headers = crate::headers::decode_user_headers(finish_resp.headers());
+    let finish_headers = crate::service::user_headers::decode_user_headers(finish_resp.headers());
     let return_to = finish_headers
         .iter()
         .find_map(|(name, val)| (name == "location").then_some(val.as_str()))

@@ -31,8 +31,8 @@ use tracing::{debug, warn};
 use super::{CONNECT_TIMEOUT, EdgeRequest, Exchange, respond_with_status};
 use crate::EdgeError;
 use crate::ingress::PathPrefix;
-use crate::request::INTERNAL_UPGRADE;
 use crate::transport::{EdgeBody, EdgeResponder, duplex};
+use flareway_protocol::request::INTERNAL_UPGRADE;
 
 type OriginBody = Either<EdgeBody, Empty<Bytes>>;
 const FORWARDED_PREFIX_HEADER: header::HeaderName = header::HeaderName::from_static("x-forwarded-prefix");

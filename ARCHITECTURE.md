@@ -16,28 +16,37 @@
 | Crate | Role |
 |---|---|
 | `flareway-proto` | Code generated from `proto/*.capnp` (the `cloudflared` tunnel RPC and Cap'n Proto `rpc.capnp`). Committed; regenerate with `scripts/gen-proto.sh`. |
-| `flareway-edge` | The connector library. It has no CLI, config files or global state, so it runs the same in a daemon, a test or another program. |
+| `flareway-protocol` | The edge protocol without IO: what every edge stream means and how to answer it. The host supplies sockets, TLS, DNS, tasks, timeouts, the clock and random identifiers, so it runs in a native daemon and in wasm alike. See [ADR 015](docs/adr/015-protocol-crate-without-io.md). |
+| `flareway-edge` | The native connector on top of `flareway-protocol`. It has no CLI, config files or global state, so it runs the same in a daemon, a test or another program. |
 | `flareway-auth` | Pure browser and CLI PKCE login transitions (`flow`, `pkce`), typed email policy, secure cookies and secrets; Ed25519 capability tokens, PoP signing/verification, `AccessPolicy` and `Noise_NK_25519_ChaChaPoly_SHA256` X25519 E2E key/handshake primitives (`#![forbid(unsafe_code)]`); an explicit broker key-resolution adapter and signature/claim validator. No edge transport, CLI, origin or filesystem dependency. |
 | `flareway-relay` | The Cloudflare v4 REST client, scoped to one account, and the relay Worker (`relay.js`, embedded with `include_str!`): subdomain lookup, upload with `TARGET`, optional encrypted secret/policy bindings and the `flareway` tag, `workers.dev` enablement, delete. |
 | `flareway` | The embeddable facade library (`#![forbid(unsafe_code)]`, typed `Error`, `tracing`-only, no CLI or global state; optional default-on `relay` feature): high-level `QuickTunnelBuilder`, `RelayTunnelBuilder` with pluggable `CredentialStore`, `TunnelHandle`, `CarrierDialer`, `TcpForwarderBuilder` / `serve_listener`, `RouteSet` / `OriginAddr` / `HttpOriginTarget`, `HealthTracker` / `HealthHandle`, `session` driver, `ready` DNS-bypass readiness probe, and `retry` backoff, plus re-exports of `flareway-auth`, `flareway-edge` and `flareway-relay`. |
 | `flareway-cli` | The standalone binary (`[[bin]] name = "flareway"`): `serve`, `quick`, `proxy`, `forward`, `login`, `logout`, `ssh`, `keygen`, `token`, `policy`, `cleanup`, `status` and `service`. Wraps `flareway` with `clap` parsing, `config` TOML profiles, `health` HTTP/file sinks, `service`/`service_cmd` (systemd, launchd, Windows SCM, Task Scheduler), `state` disk locks, `cli_login`/`token_cache`, `ssh_config`, `platform` (`windows_acl.rs`), OS signal `until_interrupt`, and `logging` (`tracing-subscriber` console/file/JSONL audit sinks). |
 
+## `flareway-protocol` modules
+
+| Module | Responsibility | cloudflared counterpart |
+|---|---|---|
+| `endpoint` | Where the edge is (SRV name), its SNI and ALPN names and the Cloudflare Origin CA roots | `edgediscovery/`, `connection/protocol.go`, `tlsconfig/` |
+| `quick` | The quick tunnel request body and its answer: hostname and credentials, validated | `cmd/cloudflared/tunnel/quick_tunnel.go` |
+| `http2` | One HTTP/2 session in the **server** role over any byte stream: yields the control stream, configuration pushes and eyeball requests, and refuses what the connector does not offer | `connection/http2.go` |
+| `registration` | `Registrar`: `registerConnection`, serving the control stream, `unregisterConnection` | `tunnelrpc/registration_client.go` |
+| `rpc` | Sequential registration RPC and a bounded-lifetime QUIC configuration RPC server exporting capability 0; unsupported interfaces are refused. Frame decoding is cancel-safe. | go-capnp `rpc`, `tunnelrpc/quic/cloudflared_server.go` |
+| `quic_wire` | Pure request parsing/response encoding plus bounded stream framing for signatures, version and metadata | `tunnelrpc/quic/`, `connection/quic_connection.go` |
+| `request` | Classifies each edge stream (control, configuration push, WebSocket, TCP, HTTP) from its internal headers | `determineHTTP2Type` |
+| `headers` | Serialized response headers (`cf-cloudflared-response-headers`) and the response meta header | `connection/header.go` |
+| `h2io` | `AsyncRead`/`AsyncWrite` and `http_body` adapters over h2 streams, with flow control at the boundary | `http2RespWriter` |
+
 ## `flareway-edge` modules
 
 | Module | Responsibility | cloudflared counterpart |
 |---|---|---|
-| `quick` | `POST api.trycloudflare.com/tunnel` returns a hostname and credentials | `cmd/cloudflared/tunnel/quick_tunnel.go` |
+| `quick` | Sends the quick tunnel request over HTTPS | `cmd/cloudflared/tunnel/quick_tunnel.go` |
 | `discovery` | SRV `_v2-origintunneld._tcp.argotunnel.com` via system DNS with automatic DNS-over-TLS (`1.1.1.1:853` / `cloudflare-dns.com`) fallback on failure, then region addresses (IPv6 first, then IPv4 per RFC 6724/8305); picks one address per HA connection and family and rotates on retry | `edgediscovery/` |
 | `tls` | Cloudflare Origin CA plus Mozilla roots; HTTP/2 SNI `h2.cftunnel.com`; QUIC TLS 1.3, SNI `quic.cftunnel.com`, ALPN `argotunnel` | `tlsconfig/`, `connection/protocol.go` |
-| `connection` | One edge connection: dial, TLS, HTTP/2 **server** handshake, stream dispatch, registration and graceful drain | `connection/http2.go`, `connection/control.go` |
-| `rpc` | Sequential registration RPC and a bounded-lifetime QUIC configuration RPC server exporting capability 0; unsupported interfaces are refused. Frame decoding is cancel-safe. | go-capnp `rpc`, `tunnelrpc/quic/cloudflared_server.go` |
+| `connection` | One edge connection: dial, TLS, dispatch of the session's streams to tasks, registration deadline and graceful drain | `connection/http2.go`, `connection/control.go` |
 | `quic_connection` | UDP endpoint ownership (with per-keeper ephemeral port reuse and `1232`/`1252` initial MTU), registration on the first outbound stream, edge stream admission, RAII active-QUIC tracking and graceful drain | `connection/quic_connection.go` |
-| `quic_wire` | Pure request parsing/response encoding plus bounded stream framing for signatures, version and metadata | `tunnelrpc/quic/`, `connection/quic_connection.go` |
 | `transport` | Typed body/reader/writer/responder variants shared by origin services; QUIC abort resets and independent half-close | `httpResponseAdapter`, `quic/safe_stream.go` |
-| `registration` | `RegistrationServer.registerConnection` and `unregisterConnection` | `tunnelrpc/registration_client.go` |
-| `request` | Classifies each edge stream (control, configuration push, WebSocket, TCP, HTTP) from its internal headers | `determineHTTP2Type` |
-| `headers` | Serialized response headers (`cf-cloudflared-response-headers`) and the response meta header | `connection/header.go` |
-| `h2io` | `AsyncRead`/`AsyncWrite` and `http_body` adapters over h2 streams, with flow control at the boundary | `http2RespWriter` |
 | `ingress` | Validates normalized ASCII path prefixes and routes on whole segments; the longest prefix wins; with a fallback service | `ingress/` |
 | `carrier` | TCP-over-WebSocket, shared by TCP/SSH origins, `flareway proxy` and `flareway forward`: independent inbound and outbound halves, optional `flareway-e2e-noise-nk-v1` Noise NK handshake and encrypted binary frame codec, reusable TLS client config, a flush after every message, close replies, pings every 54 s, and an explicit transport shutdown so the final frames aren't lost to an HTTP/2 reset | `carrier/`, `websocket/` |
 | `service` | Origin services: the HTTP/HTTPS/Unix-socket reverse proxy (multi-origin routing, TCP and Linux/macOS Unix domain sockets, platform-verified/custom-CA/opt-in-insecure TLS, custom SNI and `Host` override, optional `--http-strip` prefix rewriting with `X-Forwarded-Prefix` and dot-segment rejection, plus WebSocket upgrade), cancellable audited TCP-over-WebSocket (`TcpOrigin` + `SessionRegistry` + optional E2E key), fixed status, and `GuardedIngress` | `proxy/`, `ingress/origin_service.go` |

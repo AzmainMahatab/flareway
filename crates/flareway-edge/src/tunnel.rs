@@ -10,12 +10,13 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use flareway_protocol::ProtocolError;
+use flareway_protocol::credentials::TunnelCredentials;
+
 use crate::EdgeError;
-use crate::connection::{Connector, Dial};
-use crate::credentials::TunnelCredentials;
+use crate::connection::{Connector, Dial, identity_of_this_process};
 use crate::discovery::{EdgeAddresses, IpFamily, IpVersion, discover};
 use crate::ingress::Ingress;
-use crate::registration::ClientIdentity;
 use crate::tls::edge_client_config;
 
 // Why: cloudflared keeps four connections spread over the two edge regions.
@@ -95,7 +96,7 @@ pub async fn run(
         tls: edge_client_config(protocol),
         protocol,
         credentials: Arc::new(config.credentials),
-        identity: Arc::new(ClientIdentity::for_this_process()),
+        identity: Arc::new(identity_of_this_process()),
         ingress: Arc::new(config.ingress),
         active_quic: Arc::clone(&active_quic),
     });
@@ -186,7 +187,7 @@ impl Keeper {
                 return Ok(());
             }
             let err = match end.result {
-                Ok(()) => EdgeError::EdgeClosed("the connection was replaced"),
+                Ok(()) => ProtocolError::EdgeClosed("the connection was replaced").into(),
                 Err(err) if !err.is_retryable() => return Err(err),
                 Err(err) => err,
             };
@@ -235,7 +236,7 @@ fn should_fallback(error: &EdgeError) -> bool {
             | EdgeError::QuicConnection(_)
             | EdgeError::QuicConnect(_)
             | EdgeError::Timeout(_)
-            | EdgeError::EdgeClosed(_)
+            | EdgeError::Protocol(ProtocolError::Io(_) | ProtocolError::EdgeClosed(_))
     )
 }
 
@@ -464,7 +465,7 @@ impl AddressCycle {
 /// The wait before the next dial: the edge's own hint when it gives one, otherwise `draw` (in `[0, 1)`) of the
 /// exponential ceiling, so connections and connectors that failed together do not reconnect in lockstep.
 fn retry_delay(err: &EdgeError, failures: u32, draw: f64) -> Duration {
-    if let EdgeError::Registration { retry_after: Some(hint), .. } = err {
+    if let EdgeError::Protocol(ProtocolError::Registration { retry_after: Some(hint), .. }) = err {
         return *hint;
     }
     backoff_ceiling(failures).mul_f64(draw)
@@ -484,13 +485,13 @@ mod tests {
         assert_eq!(ProtocolMode::Quic.initial(), Protocol::Quic);
         assert_eq!(ProtocolMode::Http2.initial(), Protocol::Http2);
         for should_retry in [true, false] {
-            assert!(!should_fallback(&EdgeError::Registration {
+            assert!(!should_fallback(&EdgeError::from(ProtocolError::Registration {
                 cause: "Unauthorized: Tunnel not found".into(),
                 retry_after: None,
                 should_retry
-            }));
+            })));
         }
-        assert!(!should_fallback(&EdgeError::DuplicateConnection));
+        assert!(!should_fallback(&ProtocolError::DuplicateConnection.into()));
         assert!(should_fallback(&EdgeError::Timeout("the edge QUIC handshake")));
         assert!(should_fallback(&EdgeError::Io(std::io::Error::new(
             std::io::ErrorKind::NetworkUnreachable,
@@ -557,7 +558,7 @@ mod tests {
         let edges = discover(IpVersion::V4).await.expect("edge discovery");
         let credentials = Arc::new(quick.credentials);
         let ingress = Arc::new(Ingress::default());
-        let identity = Arc::new(ClientIdentity::for_this_process());
+        let identity = Arc::new(identity_of_this_process());
         let mut tls = (*edge_client_config(Protocol::Quic)).clone();
         tls.alpn_protocols = vec![b"flareway-test-incompatible".to_vec()];
         let active_quic = Arc::new(AtomicUsize::new(0));
@@ -653,7 +654,7 @@ mod tests {
         .expect("proxy edges");
         let credentials = Arc::new(quick.credentials);
         let ingress = Arc::new(Ingress::default());
-        let identity = Arc::new(ClientIdentity::for_this_process());
+        let identity = Arc::new(identity_of_this_process());
         let active_quic = Arc::new(AtomicUsize::new(0));
         let connector = Arc::new(Connector {
             tls: edge_client_config(Protocol::Quic),
@@ -714,11 +715,11 @@ mod tests {
 
     #[test]
     fn honours_the_edge_retry_hint() {
-        let refusal = EdgeError::Registration {
+        let refusal = EdgeError::from(ProtocolError::Registration {
             cause: "busy".into(),
             retry_after: Some(Duration::from_secs(9)),
             should_retry: true,
-        };
+        });
         assert_eq!(retry_delay(&refusal, 1, 0.0), Duration::from_secs(9));
     }
 
@@ -906,11 +907,15 @@ mod tests {
     fn non_transport_errors_never_switch_protocol_and_rotate_across_families_after_exhausting_one() {
         let mut policy = DialPolicy::with_edges(dual_edges(&[1, 2], &[10]), 0, ProtocolMode::Auto);
         assert_eq!(
-            policy.on_connection_end(false, &EdgeError::DuplicateConnection, false),
+            policy.on_connection_end(false, &ProtocolError::DuplicateConnection.into(), false),
             NextAction::WaitRetry { failures: 1 }
         );
         assert_eq!(policy.current(), "[2606:4700::2]:7844".parse().expect("v6_1"));
-        let refusal = EdgeError::Registration { cause: "busy".into(), retry_after: None, should_retry: true };
+        let refusal = EdgeError::from(ProtocolError::Registration {
+            cause: "busy".into(),
+            retry_after: None,
+            should_retry: true,
+        });
         assert_eq!(policy.on_connection_end(false, &refusal, false), NextAction::WaitRetry { failures: 2 });
         assert_eq!(policy.current(), "198.41.192.10:7844".parse().expect("v4_0 after v6 exhausted"));
         assert!(!policy.exhausted());

@@ -516,8 +516,8 @@ mod live_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flareway_edge::EdgeError;
     use flareway_edge::credentials::TunnelCredentials;
+    use flareway_edge::{EdgeError, ProtocolError};
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use uuid::Uuid;
@@ -595,11 +595,11 @@ mod tests {
             std::future::ready(match self.outcomes.borrow_mut().pop_front().expect("scripted session outcome") {
                 Outcome::Stop => Ok(()),
                 Outcome::Refuse { connected } => Err(SessionError::Tunnel {
-                    source: EdgeError::Registration {
+                    source: EdgeError::from(ProtocolError::Registration {
                         cause: "Tunnel not found".into(),
                         retry_after: None,
                         should_retry: false,
-                    },
+                    }),
                     connected,
                 }),
                 Outcome::PublishFailure => Err(SessionError::Publish(anyhow::anyhow!("deploy failed"))),

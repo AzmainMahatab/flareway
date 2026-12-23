@@ -10,8 +10,8 @@ use http_body::{Body, Frame, SizeHint};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_util::io::poll_read_buf;
 
-use crate::h2io::{H2Reader, H2Writer};
-use crate::{h2io, headers, quic_wire};
+use flareway_protocol::h2io::{self, H2Reader, H2Writer};
+use flareway_protocol::{headers, quic_wire};
 
 // Why: matches 64 KiB socket/proxy streaming chunks so Quinn can coalesce ready frames directly into
 // BytesMut spare capacity without zero-initializing stack buffers or copying slices on every poll.

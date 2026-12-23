@@ -34,6 +34,7 @@ Pre-itemized build history (phases 0–8) lives in [completed phases](docs/roadm
 - [x] R15 Background service — `flareway service install|uninstall` for a systemd user unit, a launchd agent and Windows, with restart on failure [details](docs/roadmap/R15.md#r15-background-service)
 - [x] R34 HTTPS local origins and Host header override — `--http` / `--http-strip` and `[[http]]` accept `https://` origins (verified TLS by default, opt-in `no_tls_verify`, custom CA and SNI) and optional `Host` header override [details](docs/roadmap/R34.md#r34-https-local-origins-and-host-header-override)
 - [x] R35 Unix domain socket HTTP origins — `--http` / `--http-strip` and `[[http]]` accept `unix:/path` (and `unix+tls:/path`) origins on Linux and macOS, with an explicit error on Windows [details](docs/roadmap/R35.md#r35-unix-domain-socket-http-origins)
+- [x] R36 Protocol crate without IO — `flareway-protocol` holds the edge protocol for any host, builds for a target without an operating system in CI, and the native connector runs on it unchanged [details](docs/roadmap/R36.md#r36-protocol-crate-without-io)
 
 ## Reliability
 

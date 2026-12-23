@@ -815,6 +815,7 @@ dependencies = [
  "fastrand",
  "flareway-auth",
  "flareway-proto",
+ "flareway-protocol",
  "futures-util",
  "h2",
  "hickory-resolver",
@@ -850,6 +851,27 @@ name = "flareway-proto"
 version = "0.1.0"
 dependencies = [
  "capnp",
+]
+
+[[package]]
+name = "flareway-protocol"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "capnp",
+ "flareway-proto",
+ "h2",
+ "http",
+ "http-body",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]

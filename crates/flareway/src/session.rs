@@ -138,6 +138,7 @@ where
 mod tests {
     use super::*;
     use crate::health::{HealthMeta, HealthPhase};
+    use flareway_edge::ProtocolError;
     use std::cell::Cell;
 
     fn test_health() -> HealthHandle {
@@ -219,7 +220,11 @@ mod tests {
         let publisher_gone = CancellationToken::new();
         let tunnel = async {
             publisher_gone.cancelled().await;
-            Err(EdgeError::Registration { cause: "Tunnel not found".into(), retry_after: None, should_retry: false })
+            Err(EdgeError::from(ProtocolError::Registration {
+                cause: "Tunnel not found".into(),
+                retry_after: None,
+                should_retry: false,
+            }))
         };
         let outcome = drive(tunnel, rx, &health, shutdown, || async {
             let _publish_guard = publisher_gone.clone().drop_guard();

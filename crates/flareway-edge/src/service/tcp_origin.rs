@@ -368,7 +368,7 @@ mod tests {
         let client_ws = WebSocketStream::from_raw_socket(
             duplex(
                 crate::transport::EdgeBody::http2(body),
-                crate::transport::EdgeWriter::Http2(crate::h2io::H2Writer::new(send_body)),
+                crate::transport::EdgeWriter::Http2(flareway_protocol::h2io::H2Writer::new(send_body)),
             ),
             Role::Client,
             None,
@@ -515,7 +515,7 @@ mod tests {
         let mut wrong_ws = WebSocketStream::from_raw_socket(
             duplex(
                 crate::transport::EdgeBody::http2(wrong_resp.into_body()),
-                crate::transport::EdgeWriter::Http2(crate::h2io::H2Writer::new(wrong_send)),
+                crate::transport::EdgeWriter::Http2(flareway_protocol::h2io::H2Writer::new(wrong_send)),
             ),
             Role::Client,
             None,
@@ -551,7 +551,7 @@ mod tests {
         let (ok_resp, ok_send) = harness.sender.send_request(ok_req, false).expect("send ok");
         let ok_resp = tokio::time::timeout(Duration::from_secs(5), ok_resp).await.expect("deadline").expect("resp");
         assert_eq!(ok_resp.status(), StatusCode::OK);
-        let resp_headers = crate::headers::decode_user_headers(ok_resp.headers());
+        let resp_headers = crate::service::user_headers::decode_user_headers(ok_resp.headers());
         assert!(
             resp_headers.iter().any(|(k, v)| k == "sec-websocket-protocol" && v == E2E_SUBPROTOCOL),
             "expected echoed subprotocol in {resp_headers:?}"
@@ -559,7 +559,7 @@ mod tests {
         let mut ok_ws = WebSocketStream::from_raw_socket(
             duplex(
                 crate::transport::EdgeBody::http2(ok_resp.into_body()),
-                crate::transport::EdgeWriter::Http2(crate::h2io::H2Writer::new(ok_send)),
+                crate::transport::EdgeWriter::Http2(flareway_protocol::h2io::H2Writer::new(ok_send)),
             ),
             Role::Client,
             None,

@@ -112,6 +112,23 @@ jobs:
           cargo test --locked --workspace
           cargo test --locked -p flareway --no-default-features
 
+  protocol:
+    name: Protocol crate without an operating system
+    if: github.event_name == 'pull_request' || github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain
+        run: rustup toolchain install
+
+      - name: Build for wasm
+        run: cargo build --locked -p flareway-protocol --target wasm32-unknown-unknown
+
   worker:
     name: Worker runtime
     if: github.event_name == 'pull_request' || github.actor == github.repository_owner

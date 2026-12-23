@@ -4,3 +4,5 @@
 channel = "1.100.1"
 profile = "minimal"
 components = ["clippy", "rustfmt"]
+# flareway-protocol must build without an operating system.
+targets = ["wasm32-unknown-unknown"]

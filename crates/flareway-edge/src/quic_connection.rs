@@ -15,14 +15,16 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use flareway_protocol::ProtocolError;
+use flareway_protocol::endpoint::QUIC_SERVER_NAME;
+use flareway_protocol::quic_wire::{self, Connect, StreamKind};
+
 use crate::EdgeError;
 use crate::connection::{
     Connector, ControlParams, ControlTask, DIAL_TIMEOUT, Dial, GRACE_PERIOD, REGISTRATION_TIMEOUT,
 };
 use crate::ingress::Ingress;
-use crate::quic_wire::{self, Connect, StreamKind};
 use crate::service::EdgeRequest;
-use crate::tls::QUIC_SERVER_NAME;
 use crate::transport::{EdgeBody, EdgeResponder, QuicWriter};
 use crate::tunnel::Protocol;
 use crate::tunnel::TunnelEvent;
@@ -205,7 +207,7 @@ pub(crate) async fn serve(
             biased;
             outcome = &mut registration_rx, if awaiting_registration => {
                 awaiting_registration = false;
-                let details = outcome.map_err(|_| EdgeError::QuicProtocol("control handler vanished"))??;
+                let details = outcome.map_err(|_| ProtocolError::QuicProtocol("control handler vanished"))??;
                 *registered = true;
                 _active_quic_guard = Some(ActiveQuicGuard::acquire(&connector.active_quic));
                 dial.announce(details, Protocol::Quic, events);
@@ -222,7 +224,7 @@ pub(crate) async fn serve(
                     // polled its receiver. Read that authoritative result before classifying stream completion.
                     let details = (&mut registration_rx)
                         .await
-                        .map_err(|_| EdgeError::QuicProtocol("control handler vanished"))??;
+                        .map_err(|_| ProtocolError::QuicProtocol("control handler vanished"))??;
                     awaiting_registration = false;
                     *registered = true;
                     _active_quic_guard = Some(ActiveQuicGuard::acquire(&connector.active_quic));
@@ -230,7 +232,7 @@ pub(crate) async fn serve(
                 }
                 if !draining {
                     result?;
-                    return Err(EdgeError::EdgeClosed("the QUIC control stream stopped"));
+                    return Err(ProtocolError::EdgeClosed("the QUIC control stream stopped").into());
                 }
                 if let Err(err) = result { warn!(%err, "QUIC control stream ended while draining"); }
             }
@@ -273,7 +275,9 @@ async fn serve_stream(
     .await
     .map_err(|_| EdgeError::Timeout("QUIC stream metadata"))??;
     let Some(head) = head else {
-        return crate::rpc::serve_configuration(tokio::io::join(recv, send), REGISTRATION_TIMEOUT).await;
+        return Ok(timeout(REGISTRATION_TIMEOUT, quic_wire::serve_configuration(tokio::io::join(recv, send)))
+            .await
+            .map_err(|_| EdgeError::Timeout("QUIC configuration RPC"))??);
     };
     match head {
         Connect::Tcp => {
@@ -292,10 +296,10 @@ async fn serve_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credentials::TunnelCredentials;
-    use crate::registration::ClientIdentity;
+    use crate::connection::identity_of_this_process;
     use crate::tls::edge_client_config;
     use crate::tunnel::Protocol;
+    use flareway_protocol::credentials::TunnelCredentials;
 
     #[tokio::test]
     async fn shutdown_cancels_an_in_progress_quic_handshake() {
@@ -308,7 +312,7 @@ mod tests {
                 tunnel_id: uuid::Uuid::from_u128(1),
                 secret: vec![1],
             }),
-            identity: Arc::new(ClientIdentity::for_this_process()),
+            identity: Arc::new(identity_of_this_process()),
             ingress: Arc::new(Ingress::default()),
             active_quic: Arc::new(AtomicUsize::new(0)),
         };

@@ -66,12 +66,12 @@ async fn rejects_unknown_preambles_versions_and_oversized_messages() {
     let mut frame = VERSION.to_vec();
     frame.extend_from_slice(&0u32.to_le_bytes());
     frame.extend_from_slice(&u32::MAX.to_le_bytes());
-    assert!(matches!(read_connect(&mut &frame[..]).await, Err(EdgeError::QuicProtocol("metadata exceeds 1 MiB"))));
+    assert!(matches!(read_connect(&mut &frame[..]).await, Err(ProtocolError::QuicProtocol("metadata exceeds 1 MiB"))));
     frame.truncate(2);
     frame.extend_from_slice(&512u32.to_le_bytes());
     assert!(matches!(
         read_connect(&mut &frame[..]).await,
-        Err(EdgeError::QuicProtocol("metadata segment table too large"))
+        Err(ProtocolError::QuicProtocol("metadata segment table too large"))
     ));
 }
 

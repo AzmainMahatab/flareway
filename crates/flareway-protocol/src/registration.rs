@@ -8,7 +8,7 @@ use flareway_proto::tunnelrpc_capnp::{connection_response, registration_server};
 use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
-use crate::EdgeError;
+use crate::ProtocolError;
 use crate::credentials::TunnelCredentials;
 use crate::rpc::{ImportId, RpcConn};
 
@@ -24,13 +24,10 @@ pub struct ClientIdentity {
 }
 
 impl ClientIdentity {
+    /// `client_id` is random per process; `arch` names the host as `<os>_<architecture>`.
     #[must_use]
-    pub fn for_this_process() -> Self {
-        Self {
-            client_id: Uuid::new_v4(),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            arch: format!("{}_{}", std::env::consts::OS, std::env::consts::ARCH),
-        }
+    pub fn new(client_id: Uuid, arch: String) -> Self {
+        Self { client_id, version: env!("CARGO_PKG_VERSION").to_owned(), arch }
     }
 }
 
@@ -49,11 +46,46 @@ pub struct ConnectionDetails {
     pub remotely_managed: bool,
 }
 
-pub async fn register<S: AsyncRead + AsyncWrite + Unpin>(
+/// A registered connection's control stream: held while the connection serves, then used to unregister it.
+pub struct Registrar<S> {
+    rpc: RpcConn<S>,
+    capability: ImportId,
+    details: ConnectionDetails,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Registrar<S> {
+    /// Registers the connection whose control stream is `stream`.
+    pub async fn register(stream: S, request: &RegistrationRequest<'_>) -> Result<Self, ProtocolError> {
+        let mut rpc = RpcConn::new(stream);
+        let capability = rpc.bootstrap().await?;
+        let details = register(&mut rpc, capability, request).await?;
+        Ok(Self { rpc, capability, details })
+    }
+
+    #[must_use]
+    pub const fn details(&self) -> &ConnectionDetails {
+        &self.details
+    }
+
+    /// Answers the edge until `stop` completes; fails if the edge ends the registration first.
+    pub async fn serve_until(&mut self, stop: impl Future<Output = ()>) -> Result<(), ProtocolError> {
+        self.rpc.serve_until(stop).await
+    }
+
+    pub async fn unregister(&mut self) -> Result<(), ProtocolError> {
+        match unregister(&mut self.rpc, self.capability).await {
+            // Why: the edge answers unregister with GOAWAY and may close the stream before the RPC return arrives.
+            Err(ProtocolError::EdgeClosed(_)) => Ok(()),
+            result => result,
+        }
+    }
+}
+
+async fn register<S: AsyncRead + AsyncWrite + Unpin>(
     rpc: &mut RpcConn<S>,
     registrar: ImportId,
     request: &RegistrationRequest<'_>,
-) -> Result<ConnectionDetails, EdgeError> {
+) -> Result<ConnectionDetails, ProtocolError> {
     let answer = rpc
         .call(registrar, registration_server::Client::TYPE_ID, REGISTER_CONNECTION, |params| {
             fill_register_params(params.init_as(), request);
@@ -65,10 +97,10 @@ pub async fn register<S: AsyncRead + AsyncWrite + Unpin>(
     parse_connection_response(results.get_result()?)
 }
 
-pub async fn unregister<S: AsyncRead + AsyncWrite + Unpin>(
+async fn unregister<S: AsyncRead + AsyncWrite + Unpin>(
     rpc: &mut RpcConn<S>,
     registrar: ImportId,
-) -> Result<(), EdgeError> {
+) -> Result<(), ProtocolError> {
     rpc.call(registrar, registration_server::Client::TYPE_ID, UNREGISTER_CONNECTION, |params| {
         params.init_as::<registration_server::unregister_connection_params::Builder<'_>>();
         Ok(())
@@ -110,7 +142,7 @@ fn fill_register_params(
     options.set_num_previous_attempts(request.previous_attempts);
 }
 
-fn parse_connection_response(response: connection_response::Reader<'_>) -> Result<ConnectionDetails, EdgeError> {
+fn parse_connection_response(response: connection_response::Reader<'_>) -> Result<ConnectionDetails, ProtocolError> {
     match response.get_result().which().map_err(capnp::Error::from)? {
         connection_response::result::Error(err) => {
             let err = err?;
@@ -118,10 +150,10 @@ fn parse_connection_response(response: connection_response::Reader<'_>) -> Resul
             // Why: cloudflared treats EDUPCONN as a retryable duplicate-connection error before checking shouldRetry,
             // so the supervisor rotates to another edge IP instead of aborting the tunnel.
             if cause == "EDUPCONN" {
-                return Err(EdgeError::DuplicateConnection);
+                return Err(ProtocolError::DuplicateConnection);
             }
             let retry_ns = u64::try_from(err.get_retry_after()).unwrap_or(0);
-            Err(EdgeError::Registration {
+            Err(ProtocolError::Registration {
                 cause,
                 retry_after: (retry_ns > 0).then(|| Duration::from_nanos(retry_ns)),
                 should_retry: err.get_should_retry(),
@@ -130,7 +162,7 @@ fn parse_connection_response(response: connection_response::Reader<'_>) -> Resul
         connection_response::result::ConnectionDetails(details) => {
             let details = details?;
             let uuid = Uuid::from_slice(details.get_uuid()?)
-                .map_err(|_| EdgeError::RpcProtocol("connection uuid is not 16 bytes".into()))?;
+                .map_err(|_| ProtocolError::RpcProtocol("connection uuid is not 16 bytes".into()))?;
             Ok(ConnectionDetails {
                 uuid,
                 location: details.get_location_name()?.to_string()?,
@@ -206,7 +238,7 @@ mod tests {
     fn encodes_no_deprecated_legacy_or_datagram_features() {
         let credentials =
             TunnelCredentials { account_tag: "acct".into(), tunnel_id: Uuid::from_u128(9), secret: vec![1] };
-        let identity = ClientIdentity::for_this_process();
+        let identity = identity();
         let request = RegistrationRequest {
             credentials: &credentials,
             conn_index: 0,
@@ -234,7 +266,7 @@ mod tests {
         }
         let err = parse_connection_response(builder.get_root_as_reader().expect("readable")).expect_err("refused");
         assert!(!err.is_retryable());
-        let EdgeError::Registration { cause, retry_after, .. } = err else { panic!("registration error") };
+        let ProtocolError::Registration { cause, retry_after, .. } = err else { panic!("registration error") };
         assert_eq!(cause, "Unauthorized: Tunnel not found");
         assert_eq!(retry_after, Some(Duration::from_secs(2)));
     }
@@ -266,7 +298,7 @@ mod tests {
             err.set_should_retry(false);
         }
         let err = parse_connection_response(builder.get_root_as_reader().expect("readable")).expect_err("duplicate");
-        assert!(matches!(err, EdgeError::DuplicateConnection));
+        assert!(matches!(err, ProtocolError::DuplicateConnection));
         assert!(err.is_retryable());
     }
 }

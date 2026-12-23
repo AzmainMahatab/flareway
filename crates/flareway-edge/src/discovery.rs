@@ -3,6 +3,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use flareway_protocol::endpoint::EDGE_SRV_NAME;
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{CLOUDFLARE, LookupIpStrategy, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
@@ -11,7 +12,6 @@ use tracing::warn;
 
 use crate::EdgeError;
 
-pub const EDGE_SRV_NAME: &str = "_v2-origintunneld._tcp.argotunnel.com.";
 // Why: matches cloudflared's `dotTimeout` (`edgediscovery/allregions/discovery.go`).
 const DOT_FALLBACK_TIMEOUT: Duration = Duration::from_secs(15);
 

@@ -12,6 +12,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// A full-duplex byte stream over one HTTP/2 stream: the control stream, WebSocket and TCP tunnels.
 pub type H2Duplex = tokio::io::Join<H2Reader, H2Writer>;
 
+#[must_use]
 pub fn duplex(recv: RecvStream, send: SendStream<Bytes>) -> H2Duplex {
     tokio::io::join(H2Reader::new(recv), H2Writer::new(send))
 }
@@ -35,6 +36,7 @@ pub struct H2Reader {
 }
 
 impl H2Reader {
+    #[must_use]
     pub fn new(recv: RecvStream) -> Self {
         Self { recv, pending: Bytes::new(), finished: false }
     }
@@ -71,6 +73,7 @@ pub struct H2Writer {
 }
 
 impl H2Writer {
+    #[must_use]
     pub fn new(send: SendStream<Bytes>) -> Self {
         Self { send, ended: false }
     }
@@ -146,6 +149,7 @@ pub struct EdgeBody {
 }
 
 impl EdgeBody {
+    #[must_use]
     pub fn new(recv: RecvStream) -> Self {
         Self { recv, data_done: false }
     }

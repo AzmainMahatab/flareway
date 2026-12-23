@@ -1,0 +1,13 @@
+# This crate leaves the environment to its host. A target without an operating system still compiles these calls and
+# fails only when they run, so Clippy refuses them.
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "the host owns the clock" },
+    { path = "std::time::SystemTime::now", reason = "the host owns the clock" },
+    { path = "std::thread::spawn", reason = "the host owns its tasks" },
+    { path = "std::env::var", reason = "the host passes configuration in" },
+]
+disallowed-types = [
+    { path = "std::net::TcpStream", reason = "the host owns its sockets" },
+    { path = "std::net::UdpSocket", reason = "the host owns its sockets" },
+    { path = "std::fs::File", reason = "the host owns its files" },
+]
