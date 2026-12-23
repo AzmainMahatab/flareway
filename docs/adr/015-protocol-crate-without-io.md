@@ -23,4 +23,5 @@
 - A host must keep polling `Http2Connection::accept` while it serves streams, since that also moves their bytes.
 - Protocol failures reach native callers as `EdgeError::Protocol`.
 - A build for a target without an operating system still accepts calls that fail at run time there, such as reading the
-  clock, so the crate's `clippy.toml` refuses them by name.
+  clock, so the crate's `clippy.toml` refuses them by name. Clippy does not see into dependencies: `h2` reads the
+  clock for streams it has reset, which the session turns off (`max_concurrent_reset_streams(0)`).

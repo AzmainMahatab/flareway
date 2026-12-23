@@ -1,3 +1,4 @@
+use h2::SendStream;
 use h2::client::{ResponseFuture, SendRequest};
 use http::HeaderName;
 use tokio::io::DuplexStream;
@@ -33,6 +34,12 @@ impl Edge {
         send.send_data(Bytes::from_static(body), true).expect("body");
         response
     }
+
+    /// A request whose body is still coming.
+    fn open_streaming(&mut self) -> (ResponseFuture, SendStream<Bytes>) {
+        let request = Request::post("https://a.trycloudflare.com/upload").body(()).expect("request");
+        self.requests.send_request(request, false).expect("stream")
+    }
 }
 
 async fn connect() -> (Http2Connection<DuplexStream>, Edge) {
@@ -62,6 +69,22 @@ async fn refuses_what_the_connector_does_not_offer_and_returns_the_rest() {
     assert_eq!(control.await.expect("answer").status(), StatusCode::OK);
     assert_eq!(second_control.await.expect("answer").status(), StatusCode::BAD_REQUEST);
     assert_eq!(private_network.await.expect("answer").status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn an_abandoned_request_leaves_the_connection_working() {
+    let (mut connector, mut edge) = connect().await;
+    let (abandoned, mut late) = edge.open_streaming();
+    let Some(Ok(EdgeStream::Request(asked))) = connector.accept().await else { panic!("an eyeball request") };
+    drop(asked);
+    let next = edge.open(INTERNAL_TCP_PROXY_SRC, "warp", b"");
+    tokio::spawn(async move { while connector.accept().await.is_some() {} });
+    assert!(abandoned.await.is_err(), "the abandoned request is reset");
+    // Why the result does not matter: the reset may have closed the stream here already.
+    let _ = late.send_data(Bytes::from_static(b"late"), true);
+    assert_eq!(next.await.expect("answer").status(), StatusCode::BAD_GATEWAY);
+    let after = edge.open(INTERNAL_TCP_PROXY_SRC, "warp", b"");
+    assert_eq!(after.await.expect("answer").status(), StatusCode::BAD_GATEWAY);
 }
 
 #[tokio::test]

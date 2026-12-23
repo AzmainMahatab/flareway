@@ -50,6 +50,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Http2Connection<T> {
             .max_concurrent_streams(u32::MAX)
             .initial_window_size(STREAM_WINDOW)
             .initial_connection_window_size(CONNECTION_WINDOW)
+            // Why 0: h2 would read the clock to forget a stream it has reset, which a host without one cannot do. A late
+            // frame of such a stream is then answered with another reset instead of being ignored.
+            .max_concurrent_reset_streams(0)
             .handshake::<_, Bytes>(io)
             .await?;
         Ok(Self { h2, control_opened: false })
