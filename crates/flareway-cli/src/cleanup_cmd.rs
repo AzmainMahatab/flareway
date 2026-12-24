@@ -1,10 +1,9 @@
 use clap::Args;
-use flareway_relay::api::{ApiError, CloudflareApi};
-use flareway_relay::worker::{Relay, WorkerName};
+use flareway::{Cleanup, OwnershipCheck, WorkerName};
 
 use crate::account::AccountArgs;
 use crate::state::StateStore;
-use crate::{http_client, platform, retry};
+use crate::{http_client, platform};
 
 #[derive(Args)]
 pub struct CleanupArgs {
@@ -17,11 +16,11 @@ pub struct CleanupArgs {
 
 pub async fn run(args: CleanupArgs) -> anyhow::Result<()> {
     let store = StateStore::open(&platform::state_root()?, args.account.account_id, &args.name)?;
-    let relay = Relay::new(CloudflareApi::new(http_client()?, args.account.load()?));
+    let credentials = args.account.load()?;
     // Why: retain local credentials when Cloudflare refuses deletion, so a failed cleanup can be retried.
-    // Why: each attempt lists the Workers first, so a retry after an unanswered delete sees the absence and succeeds.
-    retry::transient("deleting the relay Worker", ApiError::is_transient, || relay.delete(&args.name)).await?;
+    let cleanup = flareway::cleanup_worker(http_client()?, credentials, &args.name, OwnershipCheck::RequireTag).await?;
     store.remove()?;
-    tracing::info!(worker = %args.name, "relay and local tunnel state cleaned up");
+    let worker_deleted = cleanup == Cleanup::Deleted;
+    tracing::info!(worker = %args.name, worker_deleted, "relay and local tunnel state cleaned up");
     Ok(())
 }

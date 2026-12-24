@@ -33,6 +33,8 @@ pub mod session;
 pub mod target;
 pub mod transport;
 pub mod tunnel;
+#[cfg(feature = "relay")]
+pub mod workers;
 
 pub use flareway_auth as auth;
 pub use flareway_edge as edge;
@@ -54,6 +56,8 @@ pub use transport::EdgeTransport;
 #[cfg(feature = "relay")]
 pub use tunnel::{CredentialStore, MemoryCredentialStore, RelayCheckpoint, RelayTunnelBuilder};
 pub use tunnel::{QuickTunnelBuilder, TunnelHandle, default_http_client};
+#[cfg(feature = "relay")]
+pub use workers::{Cleanup, DeployedWorker, OwnershipCheck, WorkerName, cleanup_worker, list_workers};
 
 /// Starts building an account-free quick tunnel (`https://<random>.trycloudflare.com`).
 #[must_use]

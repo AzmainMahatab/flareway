@@ -19,7 +19,7 @@
 | `flareway-protocol` | The edge protocol without IO: what every edge stream means and how to answer it. The host supplies sockets, TLS, DNS, tasks, timeouts, the clock and random identifiers, so it runs in a native daemon and in wasm alike. See [ADR 015](docs/adr/015-protocol-crate-without-io.md). |
 | `flareway-edge` | The native connector on top of `flareway-protocol`. It has no CLI, config files or global state, so it runs the same in a daemon, a test or another program. |
 | `flareway-auth` | Pure browser and CLI PKCE login transitions (`flow`, `pkce`), typed email policy, secure cookies and secrets; Ed25519 capability tokens, PoP signing/verification, `AccessPolicy` and `Noise_NK_25519_ChaChaPoly_SHA256` X25519 E2E key/handshake primitives (`#![forbid(unsafe_code)]`); an explicit broker key-resolution adapter and signature/claim validator. Its `backend` module is the only code that knows whether the build uses AWS-LC or `ring`; it hands the other crates the rustls provider and HTTP client builder ([ADR 016](docs/adr/016-selectable-crypto-backend.md)). No edge transport, CLI, origin or filesystem dependency. |
-| `flareway-relay` | The Cloudflare v4 REST client, scoped to one account, and the relay Worker (`relay.js`, embedded with `include_str!`): subdomain lookup, upload with `TARGET`, optional encrypted secret/policy bindings and the `flareway` tag, `workers.dev` enablement, delete. |
+| `flareway-relay` | The Cloudflare v4 REST client, scoped to one account, and the relay Worker (`relay.js`, embedded with `include_str!`): subdomain lookup, upload with `TARGET`, optional encrypted secret/policy bindings and the `flareway` tag, `workers.dev` enablement, list and ownership-checked delete. |
 | `flareway` | The embeddable facade library (`#![forbid(unsafe_code)]`, typed `Error`, `tracing`-only, no CLI or global state; optional default-on `relay` feature): high-level `QuickTunnelBuilder`, `RelayTunnelBuilder` with pluggable `CredentialStore`, `TunnelHandle`, `CarrierDialer`, `TcpForwarderBuilder` / `serve_listener`, `RouteSet` / `OriginAddr` / `HttpOriginTarget`, `HealthTracker` / `HealthHandle`, `session` driver, `ready` DNS-bypass readiness probe, and `retry` backoff, plus re-exports of `flareway-auth`, `flareway-edge` and `flareway-relay`. |
 | `flareway-cli` | The standalone binary (`[[bin]] name = "flareway"`): `serve`, `quick`, `proxy`, `forward`, `login`, `logout`, `ssh`, `keygen`, `token`, `policy`, `cleanup`, `status` and `service`. Wraps `flareway` with `clap` parsing, `config` TOML profiles, `health` HTTP/file sinks, `service`/`service_cmd` (systemd, launchd, Windows SCM, Task Scheduler), `state` disk locks, `cli_login`/`token_cache`, `ssh_config`, `platform` (`windows_acl.rs`), OS signal `until_interrupt`, and `logging` (`tracing-subscriber` console/file/JSONL audit sinks). |
 
@@ -146,7 +146,8 @@ protected files. It installs the managed Include target before its reference; re
 the reference before the target. Retrying either interrupted sequence repairs it without changing original text.
 The platform adapter resolves paths, selects POSIX or Windows argument quoting and applies file permissions.
 
-Cleanup holds the same tunnel-state lock as `serve`. The relay API checks the exact remote script's ownership tag
+Cleanup holds the same tunnel-state lock as `serve` and leaves the remote part, retries included, to
+`flareway::cleanup_worker`. The relay API checks the exact remote script's ownership tag
 before a non-forced delete. Local credentials are removed only after remote success or confirmed absence, and the
 lock file remains. See [ADR 008](docs/adr/008-client-configuration-and-cleanup.md) for boundaries and limitations.
 

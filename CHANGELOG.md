@@ -11,6 +11,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 - `flareway-protocol` crate: the edge protocol without IO, for hosts that bring their own sockets and tasks (it builds for wasm).
 - `CarrierConnection::into_io` turns a carrier connection, plain or Noise-encrypted, into an in-process `AsyncRead + AsyncWrite` stream without a local listener.
 - `CarrierDialer::tls_config` and `TcpForwarderBuilder::tls_config` accept a caller-supplied `rustls::ClientConfig`; without one, the public web roots are used.
+- `flareway::list_workers` and `flareway::cleanup_worker` list an account's flareway-tagged relay Workers and delete one by exact name, refusing untagged Workers unless `OwnershipCheck::IgnoreTag` is passed.
 - `ring` feature on the library crates: replaces AWS-LC (`aws-lc-rs`, still the default) for hosts that cannot build it or already ship `ring`.
 
 ### Changed

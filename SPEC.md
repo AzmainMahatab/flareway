@@ -48,7 +48,7 @@ Explicit `4` or `6` restricts discovery to one family.
   A freshly provisioned tunnel refused before any registration exits non-zero, preventing a provisioning loop.
   Transient connection failures reuse credentials with backoff. Provisioning, state, deployment and readiness
   failures are reported rather than triggering credential replacement.
-- **Transient API failures:** quick-tunnel provisioning, the subdomain lookup, relay deployment and cleanup are
+- **Transient API failures:** quick-tunnel provisioning, the subdomain lookup, relay deployment, Worker listing and cleanup are
   each retried as a whole operation when the request gets no answer or the service answers HTTP 429 or 5xx:
   at most five attempts with jittered exponential delays of 1–8 s. Other refusals are reported at once.
   Deployment and cleanup re-read the Worker list on every attempt, so a retry after an unanswered request converges.
@@ -250,6 +250,10 @@ Only after successful remote deletion (or confirmed absence) is the local JSON r
 and retryable; `.lock` remains. API refusal leaves saved credentials intact. There is no bulk cleanup command.
 Ownership must remain under flareway's control between inspection and deletion; external account mutations are
 not serialized by the local lock. Cleanup does not remove SSH aliases or unrelated account resources.
+
+The CLI always requires the tag. The library's `OwnershipCheck::IgnoreTag` skips only that check and never sends
+Cloudflare's `force`. The library reports `Deleted` or `AlreadyAbsent`; a deletion whose answer was lost and whose
+Worker is gone on retry counts as `Deleted`.
 
 ### `flareway status` and health reporting
 

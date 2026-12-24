@@ -180,7 +180,7 @@ async fn run_fixture(authentication: bool) -> anyhow::Result<()> {
         reqwest::Client::builder().timeout(request_deadline).redirect(reqwest::redirect::Policy::none()).build()?;
     let credentials = Credentials { account_id: account.simple().to_string(), api_token: token };
     let relay = Relay::new(CloudflareApi::new(http.clone(), credentials.clone()));
-    let inspector = Inspector { http: http.clone(), credentials };
+    let inspector = Inspector { http: http.clone(), credentials: credentials.clone() };
     let subdomain = relay.account_subdomain().await?;
     let url: Uri = relay_url(&name, &subdomain).parse()?;
     let root = tempfile::tempdir()?;
@@ -201,7 +201,7 @@ async fn run_fixture(authentication: bool) -> anyhow::Result<()> {
         if inspector.exists(&name).await? {
             // Why: a failed ownership-refusal check may leave this exact disposable fixture temporarily untagged.
             inspector.set_tags(&name, &[WORKER_TAG]).await?;
-            relay.delete(&name).await?;
+            flareway::cleanup_worker(http.clone(), credentials, &name, flareway::OwnershipCheck::RequireTag).await?;
         }
         ensure!(!inspector.exists(&name).await?, "test Worker remains after deletion");
         info!(worker = %name, "test Worker deletion verified");

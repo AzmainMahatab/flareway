@@ -1,6 +1,6 @@
 //! A minimal client for the Cloudflare v4 REST API, scoped to one account.
 
-use reqwest::{Method, RequestBuilder, StatusCode};
+use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -53,6 +53,7 @@ impl std::fmt::Debug for Credentials {
 pub struct CloudflareApi {
     http: reqwest::Client,
     credentials: Credentials,
+    base: String,
 }
 
 #[derive(Deserialize)]
@@ -74,7 +75,14 @@ struct ApiMessage {
 impl CloudflareApi {
     #[must_use]
     pub fn new(http: reqwest::Client, credentials: Credentials) -> Self {
-        Self { http, credentials }
+        Self { http, credentials, base: API_BASE.to_owned() }
+    }
+
+    /// Like [`Self::new`] for an API served elsewhere, such as an outbound gateway in front of Cloudflare.
+    /// The account token is sent to `base`.
+    #[must_use]
+    pub fn with_base(http: reqwest::Client, credentials: Credentials, base: &Url) -> Self {
+        Self { http, credentials, base: base.as_str().trim_end_matches('/').to_owned() }
     }
 
     #[must_use]
@@ -84,7 +92,7 @@ impl CloudflareApi {
 
     /// A request to `/accounts/{account}/{path}`, authenticated.
     pub(crate) fn account_request(&self, method: Method, path: &str) -> RequestBuilder {
-        let url = format!("{API_BASE}/accounts/{}/{path}", self.credentials.account_id);
+        let url = format!("{}/accounts/{}/{path}", self.base, self.credentials.account_id);
         self.http.request(method, url).bearer_auth(&self.credentials.api_token)
     }
 
