@@ -1,5 +1,10 @@
 # Roadmap
 
+## Goals
+
+- Reach SSH, TCP and dev HTTP services over a fixed, free HTTPS URL on Cloudflare, without a domain or the `cloudflared` binary.
+- Offer the same abilities as a library, so apps can embed them without running the CLI.
+
 Pre-itemized build history (phases 0–8) lives in [completed phases](docs/roadmap/phases.md).
 
 ## Release readiness
