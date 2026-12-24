@@ -7,6 +7,7 @@ use flareway_edge::EdgeError;
 use flareway_edge::carrier::CarrierError;
 use flareway_edge::ingress::InvalidPathPrefix;
 
+use crate::login::LoginError;
 use crate::origin::OriginAddrError;
 
 /// Convenience result alias using [`Error`].
@@ -43,6 +44,17 @@ pub enum Error {
     Cancelled,
     #[error("credential store failed: {0}")]
     StateStore(String),
+    #[cfg(feature = "relay")]
+    #[error("live access policy updates need a relay tunnel started with an access policy or carrier email rules")]
+    AccessPolicyNotEnabled,
+    #[cfg(feature = "relay")]
+    #[error("the connector enforces the new access policy, but updating the relay Worker failed: {source}")]
+    PolicyRedeploy { source: Box<Self> },
+    #[cfg(feature = "relay")]
+    #[error("the tunnel is stopping or has stopped")]
+    TunnelStopped,
+    #[error(transparent)]
+    Login(#[from] LoginError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

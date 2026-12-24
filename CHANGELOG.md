@@ -11,12 +11,15 @@ versions follow [Semantic Versioning](https://semver.org/).
 - `flareway-protocol` crate: the edge protocol without IO, for hosts that bring their own sockets and tasks (it builds for wasm).
 - `CarrierConnection::into_io` turns a carrier connection, plain or Noise-encrypted, into an in-process `AsyncRead + AsyncWrite` stream without a local listener.
 - `CarrierDialer::tls_config` and `TcpForwarderBuilder::tls_config` accept a caller-supplied `rustls::ClientConfig`; without one, the public web roots are used.
+- `TunnelHandle::update_access_policy` replaces the access policy of a running relay tunnel: revoked streams end at once, and the Worker is redeployed only if its settings changed.
+- `RelayTunnelBuilder::allow_email`, `allow_tcp_email` and `auth` require email OTP on a relay tunnel, and `flareway::login` signs in through the browser (PKCE) with the caller's own launcher and token storage.
 - `flareway::list_workers` and `flareway::cleanup_worker` list an account's flareway-tagged relay Workers and delete one by exact name, refusing untagged Workers unless `OwnershipCheck::IgnoreTag` is passed.
 - `ring` feature on the library crates: replaces AWS-LC (`aws-lc-rs`, still the default) for hosts that cannot build it or already ship `ring`.
 
 ### Changed
 
 - Access policies refuse an Ed25519 public key that encodes no curve point; such a key was accepted before and never verified anything.
+- `flareway serve` runs on the library's relay supervisor. Its validation messages name settings (`allow_tcp_email requires ...`) instead of flags, and its warnings about gaps in the protection appear when the tunnel starts, not at `service install`.
 - Library builds with `default-features = false` must now name a crypto backend, `aws-lc-rs` or `ring`.
 - `flareway_edge::EdgeError` carries protocol failures as `EdgeError::Protocol(ProtocolError)`.
 - Moved the standalone `flareway` CLI binary into `crates/flareway-cli` (`package.name = "flareway-cli"`, `[[bin]] name = "flareway"`), delegating shared runtime logic to the `flareway` library crate.
@@ -24,6 +27,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - A revoked carrier session ends within two seconds even when the local origin or the remote client has stopped reading; it stayed open before.
+- Browser login errors no longer quote an invalid token response, which could contain the token.
 
 ## [0.1.0] - 2026-11-29
 

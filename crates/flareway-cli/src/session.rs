@@ -4,7 +4,6 @@ use anyhow::Context;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-pub type SessionError = flareway::session::SessionError<anyhow::Error>;
 pub use flareway::session::{run, unless_cancelled};
 
 pub async fn until_interrupt<T, F, Fut>(work: F) -> anyhow::Result<T>

@@ -6,37 +6,13 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use flareway_auth::carrier::{CarrierRoute, CarrierScope, CarrierToken, Subject, normalize_authority};
-use serde::{Deserialize, Serialize};
+use flareway::{LoginToken, TokenStore, TokenStoreError};
+use flareway_auth::carrier::{CarrierToken, normalize_authority};
 use sha2::{Digest, Sha256};
 
 use crate::platform;
 
-// Why: renew tokens slightly ahead of exact expiry so SSH/TCP upgrades do not race boundary seconds.
-pub const DEFAULT_EXPIRY_MARGIN_SECS: u64 = 60;
 const MAX_CACHED_TOKEN_FILE_BYTES: u64 = 16 * 1024;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CachedToken {
-    pub host: String,
-    pub sub: Subject,
-    pub exp: u64,
-    pub scopes: Vec<CarrierScope>,
-    pub token: CarrierToken,
-}
-
-impl CachedToken {
-    #[must_use]
-    pub fn permits(&self, host: &str, route: Option<&CarrierRoute>, unix_secs: u64, margin_secs: u64) -> bool {
-        let Ok(expected) = normalize_authority(host) else { return false };
-        let Ok(actual) = normalize_authority(&self.host) else { return false };
-        if actual != expected || self.exp <= unix_secs.saturating_add(margin_secs) {
-            return false;
-        }
-        route.is_none_or(|route| self.scopes.iter().any(|scope| scope.matches_route(route)))
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct TokenCache {
@@ -49,28 +25,9 @@ impl TokenCache {
         Self { dir: root.join("tokens") }
     }
 
-    pub fn load_valid(
-        &self,
-        host: &str,
-        route: Option<&CarrierRoute>,
-        unix_secs: u64,
-        margin_secs: u64,
-    ) -> anyhow::Result<Option<CachedToken>> {
-        let Some(entry) = self.read_host(host)? else {
-            return Ok(None);
-        };
-        if entry.permits(host, route, unix_secs, margin_secs) { Ok(Some(entry)) } else { Ok(None) }
-    }
-
-    pub fn save(&self, entry: &CachedToken) -> anyhow::Result<()> {
+    pub fn save(&self, entry: &LoginToken) -> anyhow::Result<()> {
         let normalized_host = normalize_authority(&entry.host)?;
-        let normalized = CachedToken {
-            host: normalized_host.clone(),
-            sub: entry.sub.clone(),
-            exp: entry.exp,
-            scopes: entry.scopes.clone(),
-            token: entry.token.clone(),
-        };
+        let normalized = LoginToken { host: normalized_host.clone(), ..entry.clone() };
         platform::create_private_directory(&self.dir).context("creating private token cache directory")?;
         let path = self.path_for_normalized(&normalized_host);
         let bytes = serde_json::to_vec_pretty(&normalized).context("serializing cached carrier token")?;
@@ -112,7 +69,7 @@ impl TokenCache {
         Ok(removed)
     }
 
-    fn read_host(&self, host: &str) -> anyhow::Result<Option<CachedToken>> {
+    fn read_host(&self, host: &str) -> anyhow::Result<Option<LoginToken>> {
         let path = self.path_for_host(host)?;
         read_entry(&path)
     }
@@ -132,7 +89,22 @@ impl TokenCache {
     }
 }
 
-fn read_entry(path: &Path) -> anyhow::Result<Option<CachedToken>> {
+impl TokenStore for TokenCache {
+    fn load(&self, host: &str) -> Result<Option<LoginToken>, TokenStoreError> {
+        Ok(self.read_host(host)?)
+    }
+
+    fn save(&self, token: &LoginToken) -> Result<(), TokenStoreError> {
+        Ok(Self::save(self, token)?)
+    }
+
+    fn remove(&self, host: &str, rejected: &CarrierToken) -> Result<(), TokenStoreError> {
+        self.remove_if_matches(host, rejected)?;
+        Ok(())
+    }
+}
+
+fn read_entry(path: &Path) -> anyhow::Result<Option<LoginToken>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -147,7 +119,7 @@ fn read_entry(path: &Path) -> anyhow::Result<Option<CachedToken>> {
         "cached token file exceeds maximum size: {}",
         path.display()
     );
-    let entry: CachedToken =
+    let entry: LoginToken =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing cached token {}", path.display()))?;
     Ok(Some(entry))
 }
@@ -163,9 +135,10 @@ fn remove_if_present(path: &Path) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flareway_auth::carrier::CarrierScope;
 
-    fn sample_token(host: &str, exp: u64, scopes: Vec<CarrierScope>) -> CachedToken {
-        CachedToken {
+    fn sample_token(host: &str, exp: u64, scopes: Vec<CarrierScope>) -> LoginToken {
+        LoginToken {
             host: host.to_owned(),
             sub: "alice@example.com".parse().expect("sub"),
             exp,
@@ -175,40 +148,27 @@ mod tests {
     }
 
     #[test]
-    fn saves_normalizes_validates_scope_margin_and_removes_atomically() {
+    fn saves_under_the_normalized_host_and_removes_only_a_matching_token() {
         let root = tempfile::tempdir().expect("tempdir");
         let cache = TokenCache::open(root.path());
-        assert!(cache.load_valid("box.sub.workers.dev", Some(&CarrierRoute::Ssh), 1_000, 60).expect("empty").is_none());
+        let host = "box.sub.workers.dev";
+        assert!(cache.load(host).expect("empty").is_none());
 
         let entry = sample_token("BOX.sub.workers.dev:443", 2_000, vec![CarrierScope::Tcp("pg".into())]);
         assert!(format!("{entry:?}").contains("[redacted]"));
         cache.save(&entry).expect("save");
 
-        // Normalized host lookup finds matching route with sufficient margin; wrong route or low margin is ignored.
-        let hit = cache
-            .load_valid("box.sub.workers.dev", Some(&CarrierRoute::Tcp("pg".into())), 1_900, 60)
-            .expect("valid read")
-            .expect("cache hit");
-        assert_eq!(hit.host, "box.sub.workers.dev");
+        let hit = cache.load(host).expect("read").expect("cache hit");
+        assert_eq!(hit.host, host);
         assert_eq!(hit.sub.as_str(), "alice@example.com");
-
-        assert!(
-            cache
-                .load_valid("box.sub.workers.dev", Some(&CarrierRoute::Ssh), 1_900, 60)
-                .expect("wrong scope")
-                .is_none()
-        );
-        assert!(
-            cache
-                .load_valid("box.sub.workers.dev", Some(&CarrierRoute::Tcp("pg".into())), 1_940, 60)
-                .expect("margin expired")
-                .is_none()
-        );
+        assert_eq!(hit.exp, 2_000);
+        assert_eq!(hit.scopes, entry.scopes);
+        assert_eq!(hit.token.expose(), entry.token.expose());
 
         // Conditional eviction only removes when token matches the failed value.
         let other: CarrierToken = "other.payload.sig".parse().expect("other");
         assert!(!cache.remove_if_matches("box.sub.workers.dev", &other).expect("mismatch"));
-        assert!(cache.load_valid("box.sub.workers.dev", None, 1_000, 0).expect("still present").is_some());
+        assert!(cache.load(host).expect("still present").is_some());
         assert!(cache.remove_if_matches("box.sub.workers.dev", &entry.token).expect("match"));
         assert!(!cache.remove("box.sub.workers.dev").expect("idempotent remove"));
 
@@ -226,6 +186,6 @@ mod tests {
         std::fs::create_dir_all(root.path().join("tokens")).expect("dir");
         let path = cache.path_for_host("box.sub.workers.dev").expect("path");
         std::fs::write(path, b"{corrupt").expect("write corrupt");
-        assert!(cache.load_valid("box.sub.workers.dev", None, 1_000, 0).is_err());
+        assert!(cache.load("box.sub.workers.dev").is_err());
     }
 }

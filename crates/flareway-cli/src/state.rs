@@ -26,13 +26,6 @@ pub struct ServeState {
     pub e2e_key: Option<NoisePrivateKey>,
 }
 
-impl ServeState {
-    pub fn needs_deploy(&self, fingerprint: &str) -> bool {
-        self.deployed_hostname.as_deref() != Some(self.quick.hostname.as_str())
-            || self.deployed_fingerprint.as_deref() != Some(fingerprint)
-    }
-}
-
 pub struct StateStore {
     path: PathBuf,
     // Why: the OS lock lasts for the serve lifetime and is released even if the process crashes.
@@ -228,7 +221,8 @@ mod tests {
         let store = StateStore::open(directory.path(), Uuid::from_u128(2), &name).expect("reopen");
         let loaded = store.load().expect("read").expect("state");
         assert_eq!(loaded.quick, first.quick);
-        assert!(!loaded.needs_deploy("test-deployment"));
+        assert_eq!(loaded.deployed_hostname, first.deployed_hostname);
+        assert_eq!(loaded.deployed_fingerprint, first.deployed_fingerprint);
         let second = state("second.trycloudflare.com");
         store.save(&second).expect("replace");
         assert_eq!(store.load().expect("read").expect("state").quick, second.quick);
@@ -252,18 +246,6 @@ mod tests {
         assert!(store.load().is_err());
         fs::write(&store.path, serde_json::to_vec(&state("evil.example/path")).expect("json")).expect("write");
         assert!(store.load().is_err());
-    }
-
-    #[test]
-    fn changed_hostname_or_settings_need_deployment() {
-        let mut state = state("first.trycloudflare.com");
-        assert!(state.needs_deploy("test-deployment"));
-        state.deployed_hostname = Some(state.quick.hostname.clone());
-        state.deployed_fingerprint = Some("test-deployment".into());
-        assert!(!state.needs_deploy("test-deployment"));
-        assert!(state.needs_deploy("changed-settings"));
-        state.quick.hostname = "second.trycloudflare.com".into();
-        assert!(state.needs_deploy("test-deployment"));
     }
 
     #[test]
@@ -331,7 +313,7 @@ mod tests {
         object["quick"].as_object_mut().expect("quick").remove("auth_mode");
         let mut state: ServeState = serde_json::from_value(json).expect("old state");
         assert_eq!(state.quick.auth_mode, flareway_edge::quick::AuthMode::Public);
-        assert!(state.needs_deploy("new-script"));
+        assert!(state.deployed_fingerprint.is_none());
         assert!(state.e2e_key.is_none());
         let proof = Secret::random().expect("proof");
         state.relay_secret = Some(proof.clone());

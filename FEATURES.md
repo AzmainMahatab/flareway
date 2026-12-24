@@ -31,6 +31,9 @@
 - **Status:** `flareway status [--account-id ID] [--json]` lists saved tunnels, whether a connector holds each one's lock, live runtime health (`phase`, connected/expected HA count, and active protocol) while running,
   the auth mode, quick hostname and whether the relay points at it, from local state alone.
 - **Health reporting:** `serve` and `quick` accept `--health-addr ADDR` (serving `GET`/`HEAD` `/ready`, `/health`, `/`) and `--health-file PATH` (atomic JSON snapshots flushing `phase: "stopped"` on shutdown, also configurable under `[health]` in `serve --config`) exposing phase, readiness, connection counts, per-connection state, and active protocol (`quic`, `http2`, `mixed`) without credentials.
+- **Email login and live policies from code:** library users can require email OTP on a relay tunnel (`allow_email`,
+  `allow_tcp_email`), sign in through the browser with their own launcher and token storage (`flareway::login`), and
+  replace the access policy while the tunnel runs (`TunnelHandle::update_access_policy`).
 - **Workers from code:** the library offers the same as `flareway::cleanup_worker`, and `flareway::list_workers` lists the
   account's flareway-tagged Workers.
 - **Token files:** `serve` and `cleanup` accept `--api-token-file` as an alternative to argv/environment tokens.

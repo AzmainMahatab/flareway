@@ -9,7 +9,7 @@ use flareway_auth::carrier::{CarrierScope, normalize_authority, normalize_host_p
 use http::Uri;
 use url::Url;
 
-use crate::cli_login::{LOGIN_TIMEOUT, LoginOptions, perform_browser_login};
+use crate::cli_login::browser_login;
 use crate::token_cache::TokenCache;
 use crate::{platform, session};
 
@@ -60,11 +60,9 @@ pub struct LogoutArgs {
 pub async fn run_login(args: LoginArgs) -> anyhow::Result<()> {
     let state_root = platform::state_root()?;
     let cache = TokenCache::open(&state_root);
-    let options = LoginOptions { scope: args.scope.clone(), open_browser: !args.no_browser, timeout: LOGIN_TIMEOUT };
-    let origin = args.target.origin;
-    let entry =
-        session::until_interrupt(|shutdown| async move { perform_browser_login(&origin, options, shutdown).await })
-            .await?;
+    let login = browser_login(&args.target.origin, !args.no_browser)?;
+    let scope = &args.scope;
+    let entry = session::until_interrupt(|shutdown| async move { Ok(login.sign_in(scope, shutdown).await?) }).await?;
     cache.save(&entry)?;
     // Why: sign-in confirmation is the command's own status line on stdout without printing any token secret.
     println!("Signed in to {} as {} (scope: {})", entry.host, entry.sub, args.scope);
@@ -96,7 +94,7 @@ fn logout_in_root(state_root: &Path, target: Option<&RelayHostTarget>) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::token_cache::CachedToken;
+    use flareway::LoginToken;
 
     #[test]
     fn relay_host_target_normalizes_hosts_and_rejects_non_https_or_paths() {
@@ -121,7 +119,7 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let cache = TokenCache::open(root.path());
         cache
-            .save(&CachedToken {
+            .save(&LoginToken {
                 host: "one.workers.dev".into(),
                 sub: "a@example.com".parse().expect("sub"),
                 exp: 5_000,
@@ -130,7 +128,7 @@ mod tests {
             })
             .expect("save 1");
         cache
-            .save(&CachedToken {
+            .save(&LoginToken {
                 host: "two.workers.dev".into(),
                 sub: "b@example.com".parse().expect("sub"),
                 exp: 5_000,

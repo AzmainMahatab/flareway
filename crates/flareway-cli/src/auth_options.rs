@@ -5,27 +5,18 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Args;
-use flareway_auth::broker::Broker;
-use flareway_auth::carrier::{
-    AccessPolicy, CarrierPublicKey, CarrierSigningKey, CarrierToken, MAX_TOKEN_BYTES, effective_policy,
-};
+use flareway::RelayAuth;
+use flareway_auth::carrier::{AccessPolicy, CarrierSigningKey, CarrierToken, MAX_TOKEN_BYTES};
 use flareway_auth::noise::{NoisePrivateKey, NoisePublicKey, ParsedPrivateKey, parse_private_key_pem};
 use flareway_auth::{MailRule, Secret};
 use flareway_edge::carrier::CarrierAuth;
-use flareway_edge::ingress::Ingress;
-use flareway_edge::quick::AuthMode;
-use flareway_edge::service::{CarrierGuardConfig, EmailOtp, GuardedIngress, Service, SessionRegistry};
-use flareway_relay::worker::RelaySettings;
-use http::Uri;
 
 use crate::expose::{AnnouncementSecrets, CarrierHint, ExposeArgs};
-use crate::state::ServeState;
 
 // Why: PKCS#8 Ed25519 PEM files are a few hundred bytes; bound reads against unrelated large files.
 const MAX_PEM_READ_BYTES: usize = 4096;
 // Why: human-formatted policy JSON whose compact form must fit Cloudflare's 5 KB binding budget.
 const MAX_POLICY_READ_BYTES: usize = 128 * 1024;
-const MAX_MAIL_RULES: usize = 100;
 
 #[derive(Args, Default)]
 pub struct AuthArgs {
@@ -103,174 +94,45 @@ impl CarrierAuthArgs {
     }
 }
 
+/// The protections of one `serve` run, with their files read.
 pub struct AuthConfig {
-    http_rules: Vec<MailRule>,
-    tcp_rules: Vec<MailRule>,
-    cli_issuer: Option<Arc<CarrierSigningKey>>,
-    pub tcp_secret: Option<Secret>,
-    pub ssh_secret: Option<Secret>,
+    pub relay: RelayAuth,
     pub access_policy_path: Option<PathBuf>,
-    base_policy: Option<AccessPolicy>,
-    initial_effective_policy: Option<AccessPolicy>,
-    broker: Option<Arc<Broker>>,
+    has_carrier: bool,
 }
 
 impl AuthConfig {
     pub fn load(args: AuthArgs, expose: &ExposeArgs) -> anyhow::Result<Self> {
-        anyhow::ensure!(args.allow_email.len() <= MAX_MAIL_RULES, "at most 100 allowed-mail rules may be supplied");
-        anyhow::ensure!(args.allow_tcp_email.len() <= MAX_MAIL_RULES, "at most 100 allowed-mail rules may be supplied");
-        if !args.allow_tcp_email.is_empty() {
-            anyhow::ensure!(expose.has_carrier(), "--allow-tcp-email requires --ssh or --tcp");
-        }
-        if args.tcp_secret_file.is_some() {
-            anyhow::ensure!(expose.has_carrier(), "--tcp-secret-file requires --ssh or --tcp");
-        }
-        if args.access_policy.is_some() {
-            anyhow::ensure!(expose.has_carrier(), "--access-policy requires --ssh or --tcp");
-        }
-        if args.ssh_secret_file.is_some() {
-            anyhow::ensure!(expose.ssh.is_some(), "--ssh-secret-file requires --ssh");
-        }
-        if !args.allow_email.is_empty() && !args.allow_tcp_email.is_empty() && !expose.has_http() {
-            tracing::warn!("--allow-tcp-email overrides --allow-email for all exposed routes when --http is absent");
-        }
-        if args.ssh_secret_file.is_some() && !expose.tcp.is_empty() && args.tcp_secret_file.is_none() {
-            tracing::warn!(
-                "--ssh-secret-file protects /.flareway/ssh only; pass --tcp-secret-file to also protect --tcp routes"
-            );
-        }
-
-        let http_rules = if expose.has_http() { args.allow_email.clone() } else { Vec::new() };
-        let tcp_rules = if !expose.has_carrier() {
-            Vec::new()
-        } else if !args.allow_tcp_email.is_empty() {
-            args.allow_tcp_email
-        } else {
-            args.allow_email
+        let relay = RelayAuth {
+            allow_email: args.allow_email,
+            allow_tcp_email: args.allow_tcp_email,
+            tcp_secret: args.tcp_secret_file.as_deref().map(read_secret).transpose()?,
+            ssh_secret: args.ssh_secret_file.as_deref().map(read_secret).transpose()?,
+            access_policy: args.access_policy.as_deref().map(read_access_policy).transpose()?,
         };
-
-        let tcp_secret = args.tcp_secret_file.as_deref().map(read_secret).transpose()?;
-        let ssh_secret = args.ssh_secret_file.as_deref().map(read_secret).transpose()?;
-        let base_policy = args.access_policy.as_deref().map(read_access_policy).transpose()?;
-        let cli_issuer = (!tcp_rules.is_empty()).then(|| CarrierSigningKey::generate().map(Arc::new)).transpose()?;
-        let cli_issuer_pub = cli_issuer.as_deref().map(CarrierSigningKey::public_key);
-        let initial_effective_policy = effective_policy(base_policy.as_ref(), cli_issuer_pub.as_ref())
-            .context("merging runtime CLI OTP issuer into access policy")?;
-        let broker = if http_rules.is_empty() && tcp_rules.is_empty() { None } else { Some(Arc::new(Broker::new()?)) };
-        Ok(Self {
-            http_rules,
-            tcp_rules,
-            cli_issuer,
-            tcp_secret,
-            ssh_secret,
-            access_policy_path: args.access_policy,
-            base_policy,
-            initial_effective_policy,
-            broker,
-        })
-    }
-
-    pub fn mode(&self) -> AuthMode {
-        if self.http_rules.is_empty() && self.tcp_rules.is_empty() { AuthMode::Public } else { AuthMode::Otp }
-    }
-
-    pub fn prepare(&self, state: &mut ServeState) -> anyhow::Result<bool> {
-        let protected = !self.http_rules.is_empty()
-            || !self.tcp_rules.is_empty()
-            || self.tcp_secret.is_some()
-            || self.ssh_secret.is_some()
-            || self.initial_effective_policy.is_some();
-        match (protected, state.relay_secret.is_some()) {
-            (true, false) => state.relay_secret = Some(Secret::random()?),
-            (false, true) => state.relay_secret = None,
-            _ => return Ok(false),
-        }
-        Ok(true)
-    }
-
-    #[must_use]
-    pub fn cli_issuer_pubkey(&self) -> Option<CarrierPublicKey> {
-        self.cli_issuer.as_deref().map(CarrierSigningKey::public_key)
-    }
-
-    #[must_use]
-    pub fn initial_policy(&self) -> Option<&AccessPolicy> {
-        self.initial_effective_policy.as_ref()
-    }
-
-    #[must_use]
-    pub fn session_registry(&self) -> SessionRegistry {
-        let policy = self.initial_effective_policy.clone();
-        let required = policy.is_some();
-        SessionRegistry::new(policy, required)
-    }
-
-    pub fn relay_settings(&self, state: &ServeState) -> anyhow::Result<RelaySettings> {
-        self.relay_settings_with_policy(state, self.initial_effective_policy.as_ref())
-    }
-
-    pub fn relay_settings_with_policy(
-        &self,
-        state: &ServeState,
-        policy: Option<&AccessPolicy>,
-    ) -> anyhow::Result<RelaySettings> {
-        let access_policy = policy.map(AccessPolicy::to_worker_binding_json).transpose()?;
-        Ok(RelaySettings {
-            relay_secret: state.relay_secret.clone(),
-            tcp_secret: self.tcp_secret.clone(),
-            ssh_secret: self.ssh_secret.clone(),
-            access_policy,
-        })
+        relay.validate(&expose.route_set())?;
+        Ok(Self { relay, access_policy_path: args.access_policy, has_carrier: expose.has_carrier() })
     }
 
     #[must_use]
     pub fn announcement_secrets(&self) -> AnnouncementSecrets {
+        let relay = &self.relay;
+        let email_login = self.has_carrier && !(relay.allow_email.is_empty() && relay.allow_tcp_email.is_empty());
         let hint = |shared_secret: bool| {
-            if !self.tcp_rules.is_empty() {
+            if email_login {
                 CarrierHint::EmailOtp
             } else if shared_secret {
                 CarrierHint::SharedSecret
-            } else if self.base_policy.is_some() {
+            } else if relay.access_policy.is_some() {
                 CarrierHint::AccessPolicy
             } else {
                 CarrierHint::Public
             }
         };
         AnnouncementSecrets {
-            ssh: hint(self.ssh_secret.is_some() || self.tcp_secret.is_some()),
-            tcp: hint(self.tcp_secret.is_some()),
+            ssh: hint(relay.ssh_secret.is_some() || relay.tcp_secret.is_some()),
+            tcp: hint(relay.tcp_secret.is_some()),
         }
-    }
-
-    /// Builds a protected ingress using the explicitly prepared state and live carrier session registry.
-    ///
-    /// # Panics
-    /// If an email policy exists without the broker allocated by load.
-    pub fn ingress(
-        &self,
-        inner: Ingress,
-        state: &ServeState,
-        relay: &Uri,
-        sessions: &SessionRegistry,
-    ) -> anyhow::Result<Ingress> {
-        let Some(proof) = &state.relay_secret else { return Ok(inner) };
-        let email = if self.http_rules.is_empty() && self.tcp_rules.is_empty() {
-            None
-        } else {
-            Some(EmailOtp::new(
-                self.http_rules.clone(),
-                self.tcp_rules.clone(),
-                self.cli_issuer.clone(),
-                self.broker.as_ref().expect("invariant: an email policy owns a broker").clone(),
-            )?)
-        };
-        let carrier = CarrierGuardConfig {
-            sessions: Some(sessions.clone()),
-            ssh_secret: self.ssh_secret.is_some() || self.tcp_secret.is_some(),
-            tcp_secret: self.tcp_secret.is_some(),
-        };
-        let guard = GuardedIngress::new(inner, proof.clone(), state.quick.hostname.clone(), relay, email, carrier)?;
-        Ok(Ingress::default().fallback(Service::Guarded(guard)))
     }
 }
 
@@ -368,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn tcp_secret_validation_ssh_override_and_access_policy_wire_into_settings() {
+    fn protection_files_are_read_and_need_a_matching_route() {
         let mut tcp_file = tempfile::NamedTempFile::new().expect("tcp file");
         writeln!(tcp_file, "tcp-secret-value-at-least-32-bytes").expect("write");
         let mut ssh_file = tempfile::NamedTempFile::new().expect("ssh file");
@@ -428,85 +290,31 @@ mod tests {
             access_policy: Some(policy_file.path().to_path_buf()),
         };
         let cfg = AuthConfig::load(both_auth, &ssh_and_tcp).expect("combined");
-        let mut state = ServeState {
-            quick: flareway_edge::quick::QuickTunnel {
-                hostname: "x.trycloudflare.com".into(),
-                auth_mode: AuthMode::Public,
-                credentials: flareway_edge::credentials::TunnelCredentials {
-                    account_tag: "acct".into(),
-                    tunnel_id: uuid::Uuid::from_u128(1),
-                    secret: vec![1],
-                },
-            },
-            deployed_hostname: None,
-            relay_secret: None,
-            deployed_fingerprint: None,
-            e2e_key: None,
-        };
-        assert!(cfg.prepare(&mut state).expect("prepare"));
-        let settings = cfg.relay_settings(&state).expect("settings");
-        assert!(settings.relay_secret.is_some());
-        assert!(settings.tcp_secret.as_ref().is_some_and(|s| s.matches("tcp-secret-value-at-least-32-bytes")));
-        assert!(settings.ssh_secret.as_ref().is_some_and(|s| s.matches("ssh-secret-value-at-least-32-bytes")));
-        assert!(settings.access_policy.is_some());
+        let RelayAuth { tcp_secret, ssh_secret, access_policy, .. } = &cfg.relay;
+        assert!(tcp_secret.as_ref().is_some_and(|s| s.matches("tcp-secret-value-at-least-32-bytes")));
+        assert!(ssh_secret.as_ref().is_some_and(|s| s.matches("ssh-secret-value-at-least-32-bytes")));
+        assert_eq!(access_policy, &Some(AccessPolicy::empty()));
+        assert_eq!(cfg.access_policy_path.as_deref(), Some(policy_file.path()));
         assert_eq!(cfg.announcement_secrets().ssh, CarrierHint::SharedSecret);
         assert_eq!(cfg.announcement_secrets().tcp, CarrierHint::SharedSecret);
     }
 
     #[test]
-    fn allow_email_and_allow_tcp_email_configure_broker_and_ephemeral_issuer() {
-        let ssh_only = ExposeArgs { ssh: Some("22".parse().expect("ssh")), ..ExposeArgs::default() };
-        let cfg = AuthConfig::load(
-            AuthArgs { allow_email: vec!["alice@example.com".parse().expect("rule")], ..AuthArgs::default() },
-            &ssh_only,
-        )
-        .expect("ssh with allow-email");
-        assert_eq!(cfg.mode(), AuthMode::Otp);
-        assert_eq!(cfg.http_rules, Vec::<MailRule>::new());
-        assert_eq!(cfg.tcp_rules.len(), 1);
-        assert!(cfg.cli_issuer_pubkey().is_some());
-        assert!(cfg.initial_policy().is_some_and(|p| p.issuers.len() == 1));
-        assert_eq!(cfg.announcement_secrets().ssh, CarrierHint::EmailOtp);
-
-        let http_and_ssh = ExposeArgs {
-            http: vec!["8080".parse().expect("http")],
-            ssh: Some("22".parse().expect("ssh")),
-            ..ExposeArgs::default()
-        };
-        let split = AuthConfig::load(
-            AuthArgs {
-                allow_email: vec!["*@example.com".parse().expect("http rule")],
-                allow_tcp_email: vec!["ops@example.com".parse().expect("tcp rule")],
-                ..AuthArgs::default()
-            },
-            &http_and_ssh,
-        )
-        .expect("split allowlists");
-        assert_eq!(split.http_rules.len(), 1);
-        assert_eq!(split.tcp_rules.len(), 1);
-        assert!(split.cli_issuer_pubkey().is_some());
-
-        let http_only = ExposeArgs { http: vec!["8080".parse().expect("http")], ..ExposeArgs::default() };
-        let web_only = AuthConfig::load(
-            AuthArgs { allow_email: vec!["alice@example.com".parse().expect("rule")], ..AuthArgs::default() },
-            &http_only,
-        )
-        .expect("http-only otp");
-        assert_eq!(web_only.mode(), AuthMode::Otp);
-        assert!(web_only.cli_issuer_pubkey().is_none());
-        assert!(web_only.initial_policy().is_none());
-        assert_eq!(web_only.announcement_secrets().ssh, CarrierHint::Public);
-
-        let strip_only =
-            ExposeArgs { http_strip: vec!["/docs=4000".parse().expect("strip route")], ..ExposeArgs::default() };
-        let strip_web = AuthConfig::load(
-            AuthArgs { allow_email: vec!["alice@example.com".parse().expect("rule")], ..AuthArgs::default() },
-            &strip_only,
-        )
-        .expect("stripped http-only otp");
-        assert_eq!(strip_web.mode(), AuthMode::Otp);
-        assert_eq!(strip_web.http_rules.len(), 1);
-        assert_eq!(strip_web.tcp_rules, Vec::<MailRule>::new());
+    fn mail_rules_announce_email_login_for_carrier_routes_only() {
+        let rule = |rule: &str| vec![rule.parse().expect("rule")];
+        let ssh = || Some("22".parse().expect("ssh"));
+        let http = || vec!["8080".parse().expect("http")];
+        let everywhere = || AuthArgs { allow_email: rule("*@example.com"), ..AuthArgs::default() };
+        let split = AuthArgs { allow_tcp_email: rule("ops@example.com"), ..everywhere() };
+        for (args, expose, expected) in [
+            (everywhere(), ExposeArgs { ssh: ssh(), ..ExposeArgs::default() }, CarrierHint::EmailOtp),
+            (split, ExposeArgs { http: http(), ssh: ssh(), ..ExposeArgs::default() }, CarrierHint::EmailOtp),
+            (everywhere(), ExposeArgs { http: http(), ..ExposeArgs::default() }, CarrierHint::Public),
+        ] {
+            let cfg = AuthConfig::load(args, &expose).expect("valid");
+            assert_eq!(cfg.announcement_secrets().ssh, expected);
+            assert_eq!(cfg.announcement_secrets().tcp, expected);
+        }
     }
 
     #[test]

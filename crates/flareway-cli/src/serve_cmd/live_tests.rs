@@ -6,11 +6,15 @@ use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use clap::Parser;
-use flareway_relay::api::{API_BASE, Credentials};
-use flareway_relay::worker::WORKER_TAG;
+use flareway::ready::{READY_DEADLINE, wait_until_ready};
+use flareway::{Lookup, OwnershipCheck};
+use flareway_edge::quick::AuthMode;
+use flareway_relay::api::{API_BASE, CloudflareApi};
+use flareway_relay::worker::{Relay, WORKER_TAG, relay_url};
+use http::Uri;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, timeout_at};
 use uuid::Uuid;
 
 use super::*;
@@ -189,9 +193,9 @@ async fn run_fixture(authentication: bool) -> anyhow::Result<()> {
 
     let result = async {
         if authentication {
-            exercise_auth(root.path(), account, &name, &url, &http, &relay, &inspector).await?;
+            exercise_auth(root.path(), account, &name, &url, &http, &inspector).await?;
         } else {
-            exercise(root.path(), account, &name, &url, &http, &relay, &inspector).await?;
+            exercise(root.path(), account, &name, &url, &http, &inspector).await?;
         }
         verify_cleanup(root.path(), account, &name, &inspector).await
     }
@@ -201,7 +205,7 @@ async fn run_fixture(authentication: bool) -> anyhow::Result<()> {
         if inspector.exists(&name).await? {
             // Why: a failed ownership-refusal check may leave this exact disposable fixture temporarily untagged.
             inspector.set_tags(&name, &[WORKER_TAG]).await?;
-            flareway::cleanup_worker(http.clone(), credentials, &name, flareway::OwnershipCheck::RequireTag).await?;
+            flareway::cleanup_worker(http.clone(), credentials, &name, OwnershipCheck::RequireTag).await?;
         }
         ensure!(!inspector.exists(&name).await?, "test Worker remains after deletion");
         info!(worker = %name, "test Worker deletion verified");
@@ -263,15 +267,14 @@ async fn exercise(
     name: &WorkerName,
     url: &Uri,
     http: &reqwest::Client,
-    relay: &Relay,
     inspector: &Inspector,
 ) -> anyhow::Result<()> {
-    let initial = run_lifetime(root, account, name, url, http, relay, "initial", None).await?;
+    let initial = run_lifetime(root, account, name, url, http, inspector, "initial", None).await?;
     inspector.check_target(name, &initial).await?;
     let before = inspector.deployments(name).await?;
     ensure!(before.deployments.len() == 1, "initial start should create exactly one deployment");
 
-    let reused = run_lifetime(root, account, name, url, http, relay, "reuse", None).await?;
+    let reused = run_lifetime(root, account, name, url, http, inspector, "reuse", None).await?;
     ensure!(reused.quick.hostname == initial.quick.hostname, "restart changed the quick hostname");
     ensure!(reused.quick.credentials.tunnel_id == initial.quick.credentials.tunnel_id, "restart changed tunnel ID");
     let after = inspector.deployments(name).await?;
@@ -286,7 +289,7 @@ async fn exercise(
         store.save(&injected)?;
     }
     let recovered =
-        run_lifetime(root, account, name, url, http, relay, "recovery", Some(&initial.quick.hostname)).await?;
+        run_lifetime(root, account, name, url, http, inspector, "recovery", Some(&initial.quick.hostname)).await?;
     ensure!(recovered.quick.credentials.tunnel_id != initial.quick.credentials.tunnel_id, "recovery reused tunnel ID");
     inspector.check_target(name, &recovered).await?;
     let final_deployments = inspector.deployments(name).await?;
@@ -306,7 +309,7 @@ async fn run_lifetime(
     name: &WorkerName,
     url: &Uri,
     http: &reqwest::Client,
-    relay: &Relay,
+    inspector: &Inspector,
     phase: &str,
     previous_hostname: Option<&str>,
 ) -> anyhow::Result<ServeState> {
@@ -325,53 +328,46 @@ async fn run_lifetime(
         },
         ip_version: flareway_edge::discovery::IpVersion::Auto,
     };
-    let runtime = Runtime {
-        store: StateStore::open(root, account, name)?,
-        http: http.clone(),
-        relay: relay.clone(),
-        name: name.clone(),
-        expose,
-        public_url: url.clone(),
-        auth,
-        explicit_e2e_key: None,
-        transport,
-        health: crate::health::HealthHandle::detached(crate::health::HealthMeta::serve(name.as_str(), transport)),
-    };
+    let store = Arc::new(StateStore::open(root, account, name)?);
     let shutdown = CancellationToken::new();
     let _cancel_on_exit = shutdown.clone().drop_guard();
-    let running = supervise(&runtime, shutdown.clone());
-    tokio::pin!(running);
+    let credentials = inspector.credentials.clone();
+    let starting = relay_tunnel(credentials, name.clone(), &expose, &auth, None, SavedCheckpoint(Arc::clone(&store)))
+        .transport(transport)
+        .http_client(http.clone())
+        .start(shutdown);
     let deadline = if phase == "otp" && std::env::var_os("FLAREWAY_LIVE_BROWSER").is_some() {
         STARTUP_DEADLINE + BROWSER_DEADLINE
     } else {
         STARTUP_DEADLINE
     };
-    let checks = timeout(deadline, async {
-        check_services(&runtime, phase, previous_hostname).await?;
+    let deadline = tokio::time::Instant::now() + deadline;
+    let tunnel = timeout_at(deadline, starting).await.context("tunnel start exceeded startup deadline")??;
+    ensure!(tunnel.url() == url, "tunnel serves another URL than its relay");
+    let checks = timeout_at(deadline, async {
+        check_services(&store, http, url, phase, previous_hostname).await?;
         if phase == "initial" {
             let output = cleanup_process(root, name, None).await?;
             ensure!(
                 !output.status.success() && String::from_utf8(output.stderr)?.contains("locking the tunnel state"),
                 "cleanup did not refuse the live connector"
             );
-            ensure!(runtime.store.load()?.is_some(), "active cleanup removed state");
+            ensure!(store.load()?.is_some(), "active cleanup removed state");
             info!("cleanup refused the active connector");
         }
         anyhow::Ok(())
     });
     let outcome = tokio::select! {
         biased;
-        result = &mut running => {
-            result?;
+        () = tunnel.stopping() => {
+            tunnel.wait().await?;
             anyhow::bail!("connector stopped before {phase} checks finished");
         }
         result = checks => result.context("live service checks exceeded startup deadline").and_then(|outcome| outcome),
     };
-    shutdown.cancel();
-    let stopped = timeout(SHUTDOWN_DEADLINE, running).await.context("connector exceeded shutdown deadline")?;
-    stopped?;
+    timeout(SHUTDOWN_DEADLINE, tunnel.shutdown()).await.context("connector exceeded shutdown deadline")??;
     outcome?;
-    let state = runtime.store.load()?.context("no persisted state after a successful session")?;
+    let state = store.load()?.context("no persisted state after a successful session")?;
     info!(phase, "HTTP, SSH, SFTP and graceful session completion verified");
     Ok(state)
 }
@@ -382,16 +378,15 @@ async fn exercise_auth(
     name: &WorkerName,
     url: &Uri,
     http: &reqwest::Client,
-    relay: &Relay,
     inspector: &Inspector,
 ) -> anyhow::Result<()> {
-    let public = run_lifetime(root, account, name, url, http, relay, "initial", None).await?;
-    let secret = run_lifetime(root, account, name, url, http, relay, "secret", None).await?;
+    let public = run_lifetime(root, account, name, url, http, inspector, "initial", None).await?;
+    let secret = run_lifetime(root, account, name, url, http, inspector, "secret", None).await?;
     ensure!(secret.quick == public.quick, "SSH protection changed public quick credentials");
     ensure!(secret.relay_secret.is_some(), "SSH protection omitted relay provenance");
     ensure!(secret.deployed_fingerprint != public.deployed_fingerprint, "SSH settings did not redeploy");
     inspector.check_secret_bindings(name, true).await?;
-    let otp = run_lifetime(root, account, name, url, http, relay, "otp", Some(&secret.quick.hostname)).await?;
+    let otp = run_lifetime(root, account, name, url, http, inspector, "otp", Some(&secret.quick.hostname)).await?;
     ensure!(otp.quick.auth_mode == AuthMode::Otp, "OTP was not requested from the broker API");
     ensure!(
         otp.quick.credentials.tunnel_id != public.quick.credentials.tunnel_id,
@@ -399,7 +394,7 @@ async fn exercise_auth(
     );
     inspector.check_target(name, &otp).await?;
     let public_again =
-        run_lifetime(root, account, name, url, http, relay, "public-again", Some(&otp.quick.hostname)).await?;
+        run_lifetime(root, account, name, url, http, inspector, "public-again", Some(&otp.quick.hostname)).await?;
     ensure!(public_again.quick.auth_mode == AuthMode::Public, "disabling OTP retained broker mode");
     ensure!(
         public_again.quick.credentials.tunnel_id != otp.quick.credentials.tunnel_id,
@@ -435,14 +430,20 @@ fn auth_args(phase: &str) -> anyhow::Result<AuthArgs> {
     }
 }
 
-async fn check_services(runtime: &Runtime, phase: &str, previous_hostname: Option<&str>) -> anyhow::Result<()> {
+async fn check_services(
+    store: &StateStore,
+    http: &reqwest::Client,
+    url: &Uri,
+    phase: &str,
+    previous_hostname: Option<&str>,
+) -> anyhow::Result<()> {
     loop {
-        let checkpoint_ready = runtime.store.load()?.is_some_and(|state| {
-            let Ok(settings) = runtime.auth.relay_settings(&state) else { return false };
-            !state.needs_deploy(&settings.fingerprint()) && previous_hostname != Some(state.quick.hostname.as_str())
+        let checkpoint_ready = store.load()?.is_some_and(|state| {
+            state.deployed_hostname.as_deref() == Some(state.quick.hostname.as_str())
+                && previous_hostname != Some(state.quick.hostname.as_str())
         });
         if checkpoint_ready {
-            let response = runtime.http.get(runtime.public_url.to_string()).send().await?;
+            let response = http.get(url.to_string()).send().await?;
             let status = response.status();
             let offline = response.headers().get("x-flareway-offline-reason").cloned();
             let body = response.text().await?;
@@ -453,21 +454,17 @@ async fn check_services(runtime: &Runtime, phase: &str, previous_hostname: Optio
         }
         sleep(POLL_INTERVAL).await;
     }
-    let host = runtime.public_url.host().context("relay URL has no hostname")?;
+    let host = url.host().context("relay URL has no hostname")?;
     wait_until_ready(host, Lookup::System, READY_DEADLINE).await?;
     if matches!(phase, "secret" | "otp") {
-        let state = runtime.store.load()?.context("protected state missing")?;
-        let direct = runtime.http.get(state.quick.url()).send().await?;
+        let state = store.load()?.context("protected state missing")?;
+        let direct = http.get(state.quick.url()).send().await?;
         ensure!(direct.status() == http::StatusCode::FORBIDDEN, "direct quick URL bypassed protection");
     }
     let controller = std::env::var("FLAREWAY_LIVE_CONTROLLER")?.parse::<reqwest::Url>()?;
     ensure!(controller.scheme() == "http" && controller.host_str() == Some("127.0.0.1"), "controller must be local");
-    let response = runtime
-        .http
-        .post(controller)
-        .json(&serde_json::json!({ "url": runtime.public_url.to_string(), "phase": phase }))
-        .send()
-        .await?;
+    let response =
+        http.post(controller).json(&serde_json::json!({ "url": url.to_string(), "phase": phase })).send().await?;
     let status = response.status();
     let body = response.text().await?;
     ensure!(status.is_success() && body == "ok", "{phase} protocol checks failed: {status}, {body}");

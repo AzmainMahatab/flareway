@@ -1,0 +1,735 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use flareway_auth::carrier::{CarrierAuthKind, CarrierIdentity, CarrierSigningKey};
+use flareway_edge::ProtocolError;
+use flareway_edge::tunnel::{Protocol, TunnelEvent};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, mpsc};
+use tokio_util::task::AbortOnDropHandle;
+
+use super::*;
+
+// Why: everything here is loopback IO that finishes in milliseconds; reaching this means a hang.
+const DEADLINE: Duration = Duration::from_secs(20);
+
+async fn bounded<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(DEADLINE, work).await.expect("finished before the deadline")
+}
+
+/// The bindings of one uploaded Worker version.
+struct Upload(Value);
+
+impl Upload {
+    fn binding(&self, name: &str) -> Option<&str> {
+        self.0["bindings"].as_array()?.iter().find(|b| b["name"] == name)?["text"].as_str()
+    }
+
+    fn revoked(&self) -> Vec<String> {
+        let policy: Value = serde_json::from_str(self.binding("ACCESS_POLICY").expect("policy")).expect("JSON");
+        serde_json::from_value(policy["rs"].clone()).expect("subjects")
+    }
+}
+
+/// Answers the requests of a relay deployment for the existing Worker `box`.
+struct Api {
+    relay: Relay,
+    uploads: mpsc::UnboundedReceiver<Upload>,
+    switches: Arc<ApiSwitches>,
+    _server: AbortOnDropHandle<()>,
+}
+
+struct ApiSwitches {
+    refuse_uploads: AtomicBool,
+    // Why: one permit per upload that may be answered, so a test can act while an upload is in flight.
+    answers: Semaphore,
+}
+
+impl Api {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let http = flareway_auth::http_client_builder().expect("backend").no_proxy().build().expect("client");
+        let api = CloudflareApi::with_base(http, credentials(), &base.parse().expect("base"));
+        let switches = Arc::new(ApiSwitches {
+            refuse_uploads: AtomicBool::new(false),
+            answers: Semaphore::new(Semaphore::MAX_PERMITS),
+        });
+        let (seen, uploads) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_api(listener, Arc::clone(&switches), seen));
+        Self { relay: Relay::new(api), uploads, switches, _server: AbortOnDropHandle::new(server) }
+    }
+
+    async fn upload(&mut self) -> Upload {
+        bounded(self.uploads.recv()).await.expect("server runs")
+    }
+
+    fn assert_no_upload(&mut self) {
+        assert!(self.uploads.try_recv().is_err(), "unexpected Worker upload");
+    }
+
+    fn hold_uploads(&self) {
+        self.switches.answers.forget_permits(Semaphore::MAX_PERMITS);
+    }
+
+    fn release_uploads(&self) {
+        self.switches.answers.add_permits(Semaphore::MAX_PERMITS);
+    }
+
+    fn refuse_uploads(&self, refuse: bool) {
+        self.switches.refuse_uploads.store(refuse, Ordering::SeqCst);
+    }
+}
+
+async fn serve_api(listener: TcpListener, switches: Arc<ApiSwitches>, seen: mpsc::UnboundedSender<Upload>) {
+    loop {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let (switches, seen) = (Arc::clone(&switches), seen.clone());
+        tokio::spawn(async move {
+            let (line, body) = read_request(&mut stream).await;
+            let ok = |result: &str| (200, format!(r#"{{"success":true,"errors":[],"result":{result}}}"#));
+            let (status, reply) = match line.as_str() {
+                "GET /accounts/acct/workers/subdomain HTTP/1.1" => ok(r#"{"subdomain":"alice"}"#),
+                "GET /accounts/acct/workers/scripts HTTP/1.1" => ok(r#"[{"id":"box","tags":["flareway"]}]"#),
+                "POST /accounts/acct/workers/scripts/box/versions HTTP/1.1" => {
+                    let start = body.find(r#"{"main_module""#).expect("metadata part");
+                    let metadata = serde_json::Deserializer::from_str(&body[start..]).into_iter().next();
+                    // The test may have ended with an upload still in flight.
+                    let _ = seen.send(Upload(metadata.expect("metadata").expect("JSON")));
+                    switches.answers.acquire().await.expect("open").forget();
+                    if switches.refuse_uploads.load(Ordering::SeqCst) {
+                        (400, r#"{"success":false,"errors":[{"code":1,"message":"refused"}],"result":null}"#.into())
+                    } else {
+                        ok(r#"{"id":"00000000-0000-0000-0000-000000000009"}"#)
+                    }
+                }
+                "POST /accounts/acct/workers/scripts/box/deployments HTTP/1.1"
+                | "POST /accounts/acct/workers/scripts/box/subdomain HTTP/1.1" => ok("null"),
+                other => panic!("unexpected request: {other}"),
+            };
+            let reply = format!(
+                "HTTP/1.1 {status} Reply\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            // The client may have cancelled its request.
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+    }
+}
+
+async fn read_request(stream: &mut TcpStream) -> (String, String) {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.expect("request head"));
+    }
+    let head = String::from_utf8(head).expect("ASCII head");
+    let length = head
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map_or(0, |(_, value)| value.parse().expect("length"));
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).await.expect("body");
+    (head.lines().next().expect("request line").to_owned(), String::from_utf8(body).expect("text parts"))
+}
+
+/// One tunnel lifetime as the edge sees it.
+struct EdgeSession {
+    /// The name given to [`quick`], which travels in the account tag.
+    tunnel: String,
+    events: mpsc::UnboundedSender<TunnelEvent>,
+    end: oneshot::Sender<EdgeError>,
+}
+
+impl EdgeSession {
+    fn connect(&self) {
+        let connected = TunnelEvent::Connected {
+            conn_index: 0,
+            location: "test".into(),
+            edge: "127.0.0.1:7844".parse().expect("edge"),
+            protocol: Protocol::Quic,
+        };
+        self.events.send(connected).expect("session runs");
+    }
+
+    fn refuse(self) {
+        let refused =
+            ProtocolError::Registration { cause: "Tunnel not found".into(), retry_after: None, should_retry: false };
+        self.end.send(refused.into()).expect("session runs");
+    }
+
+    fn fail_transport(self) {
+        self.end.send(EdgeError::Timeout("DNS")).expect("session runs");
+    }
+}
+
+/// Runs the real session driver over an edge connection the test controls.
+struct ScriptedNetwork {
+    sessions: mpsc::UnboundedSender<EdgeSession>,
+    provisioned: Arc<StdMutex<Vec<AuthMode>>>,
+    fresh: StdMutex<VecDeque<&'static str>>,
+}
+
+impl TunnelNetwork for ScriptedNetwork {
+    fn provision(&self, mode: AuthMode) -> impl Future<Output = Result<QuickTunnel>> + Send {
+        self.provisioned.lock().expect("lock").push(mode);
+        let name = self.fresh.lock().expect("lock").pop_front().expect("no further tunnel expected");
+        std::future::ready(Ok(quick(name, mode)))
+    }
+
+    async fn serve<F, Fut>(
+        &self,
+        credentials: TunnelCredentials,
+        _ingress: Ingress,
+        _transport: EdgeTransport,
+        health: &HealthHandle,
+        stop: CancellationToken,
+        publish: F,
+    ) -> Result<(), SessionError>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<()>> + Send,
+    {
+        let (events, events_rx) = mpsc::unbounded_channel();
+        let (end, ended) = oneshot::channel();
+        self.sessions.send(EdgeSession { tunnel: credentials.account_tag, events, end }).expect("test runs");
+        let stop = stop.child_token();
+        let tunnel = async {
+            tokio::select! {
+                () = stop.cancelled() => Ok(()),
+                Ok(err) = ended => Err(err),
+            }
+        };
+        session::drive(tunnel, events_rx, health, stop.clone(), publish).await
+    }
+}
+
+struct Edge {
+    sessions: mpsc::UnboundedReceiver<EdgeSession>,
+    provisioned: Arc<StdMutex<Vec<AuthMode>>>,
+}
+
+impl Edge {
+    fn scripted(fresh: &[&'static str]) -> (ScriptedNetwork, Self) {
+        let (tx, sessions) = mpsc::unbounded_channel();
+        let provisioned = Arc::default();
+        let network = ScriptedNetwork {
+            sessions: tx,
+            provisioned: Arc::clone(&provisioned),
+            fresh: StdMutex::new(fresh.iter().copied().collect()),
+        };
+        (network, Self { sessions, provisioned })
+    }
+
+    async fn session(&mut self) -> EdgeSession {
+        bounded(self.sessions.recv()).await.expect("supervisor runs")
+    }
+
+    fn provisioned(&self) -> Vec<AuthMode> {
+        self.provisioned.lock().expect("lock").clone()
+    }
+}
+
+#[derive(Clone, Default)]
+struct SharedStore(Arc<MemoryCredentialStore>);
+
+impl CredentialStore for SharedStore {
+    fn load(&self) -> Result<Option<RelayCheckpoint>> {
+        self.0.load()
+    }
+
+    fn save(&self, checkpoint: &RelayCheckpoint) -> Result<()> {
+        self.0.save(checkpoint)
+    }
+}
+
+impl SharedStore {
+    fn holding(name: &str) -> Self {
+        let store = Self::default();
+        let saved = RelayCheckpoint {
+            quick: quick(name, AuthMode::Public),
+            deployed_hostname: None,
+            relay_secret: None,
+            deployed_fingerprint: None,
+            e2e_key: None,
+        };
+        store.save(&saved).expect("save");
+        store
+    }
+
+    fn saved(&self) -> RelayCheckpoint {
+        self.load().expect("load").expect("saved checkpoint")
+    }
+}
+
+fn credentials() -> Credentials {
+    Credentials { account_id: "acct".into(), api_token: "test-token".into() }
+}
+
+fn quick(name: &str, auth_mode: AuthMode) -> QuickTunnel {
+    QuickTunnel {
+        hostname: format!("{name}.trycloudflare.com"),
+        auth_mode,
+        credentials: TunnelCredentials {
+            account_tag: name.into(),
+            tunnel_id: "00000000-0000-0000-0000-000000000001".parse().expect("id"),
+            secret: vec![1],
+        },
+    }
+}
+
+fn builder() -> RelayTunnelBuilder {
+    RelayTunnelBuilder::new(credentials(), "box")
+        .expect("name")
+        .tcp("pg", "5432")
+        .expect("route")
+        .skip_readiness_check()
+}
+
+/// Starts a tunnel whose first edge connection is accepted.
+async fn start(builder: RelayTunnelBuilder, network: ScriptedNetwork, edge: &mut Edge, api: &Api) -> Running {
+    let (tunnel, session) = bounded(async {
+        tokio::join!(builder.start_on(network, api.relay.clone(), CancellationToken::new()), async {
+            let session = edge.session().await;
+            session.connect();
+            session
+        })
+    })
+    .await;
+    Running { tunnel: tunnel.expect("tunnel is live"), session }
+}
+
+struct Running {
+    tunnel: TunnelHandle,
+    session: EdgeSession,
+}
+
+struct Issuer {
+    kid: String,
+    policy: AccessPolicy,
+}
+
+impl Issuer {
+    fn new() -> Self {
+        let key = CarrierSigningKey::generate().expect("key").public_key();
+        let mut policy = AccessPolicy::empty();
+        policy.add_issuer(key.clone()).expect("issuer");
+        Self { kid: key.key_id(), policy }
+    }
+
+    fn revoking(&self, subs: &[&str]) -> AccessPolicy {
+        revoking(&self.policy, subs)
+    }
+}
+
+fn revoking(policy: &AccessPolicy, subs: &[&str]) -> AccessPolicy {
+    let mut policy = policy.clone();
+    for sub in subs {
+        policy.revoke_sub(sub.parse().expect("subject")).expect("revoke");
+    }
+    policy
+}
+
+fn token_identity(sub: &str, kid: &str) -> CarrierIdentity {
+    CarrierIdentity {
+        sub: Some(sub.parse().expect("subject")),
+        auth: CarrierAuthKind::Token,
+        jti: Some(format!("jti-of-{}", sub.replace(['@', '.'], "-")).parse().expect("token ID")),
+        kid: Some(kid.into()),
+        iat: Some(1_000),
+    }
+}
+
+/// Admits a stream the way the connector's TCP origin does; the returned token cancels its pipe.
+fn open_stream(tunnel: &TunnelHandle, sub: &str, kid: &str) -> std::result::Result<Stream, &'static str> {
+    let sessions = tunnel.policy.as_ref().expect("relay tunnel").sessions();
+    let route = flareway_auth::carrier::CarrierRoute::Tcp("pg".into());
+    let (guard, cancelled) = sessions.register_if_permitted(route, token_identity(sub, kid))?;
+    Ok(Stream { _open: Box::new(guard), cancelled })
+}
+
+struct Stream {
+    _open: Box<dyn std::any::Any + Send>,
+    cancelled: CancellationToken,
+}
+
+#[tokio::test]
+async fn an_update_cancels_revoked_streams_before_the_worker_is_redeployed_once() {
+    let mut api = Api::start().await;
+    let (network, mut edge) = Edge::scripted(&["first"]);
+    let issuer = Issuer::new();
+    let running = start(builder().access_policy(issuer.policy.clone()), network, &mut edge, &api).await;
+    let initial = api.upload().await;
+    assert_eq!(initial.binding("TARGET"), Some("https://first.trycloudflare.com"));
+    assert_eq!(initial.revoked(), [] as [&str; 0]);
+    let alice = open_stream(&running.tunnel, "alice", &issuer.kid).expect("admitted");
+    let bob = open_stream(&running.tunnel, "bob", &issuer.kid).expect("admitted");
+
+    running.tunnel.update_access_policy(&issuer.policy).await.expect("unchanged policy");
+    api.assert_no_upload();
+
+    api.hold_uploads();
+    let revoked = issuer.revoking(&["alice"]);
+    let update = running.tunnel.update_access_policy(&revoked);
+    let mut update = Box::pin(update);
+    let redeploy = tokio::select! {
+        _ = &mut update => panic!("finished before the Worker was redeployed"),
+        upload = api.upload() => upload,
+    };
+    assert!(alice.cancelled.is_cancelled());
+    assert!(!bob.cancelled.is_cancelled());
+    assert!(open_stream(&running.tunnel, "alice", &issuer.kid).is_err());
+    assert_eq!(redeploy.revoked(), ["alice"]);
+    api.release_uploads();
+    bounded(update).await.expect("redeployed");
+
+    running.tunnel.update_access_policy(&revoked).await.expect("already deployed");
+    api.assert_no_upload();
+    bounded(running.tunnel.shutdown()).await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn a_failed_redeploy_reports_a_stale_worker_keeps_the_policy_enforced_and_can_be_retried() {
+    let mut api = Api::start().await;
+    let (network, mut edge) = Edge::scripted(&["first"]);
+    let store = SharedStore::default();
+    let issuer = Issuer::new();
+    let tunnel = builder().access_policy(issuer.policy.clone()).credential_store(store.clone());
+    let running = start(tunnel, network, &mut edge, &api).await;
+    api.upload().await;
+    let deployed = store.saved().deployed_fingerprint.expect("deployed");
+    let alice = open_stream(&running.tunnel, "alice", &issuer.kid).expect("admitted");
+
+    api.refuse_uploads(true);
+    let revoked = issuer.revoking(&["alice"]);
+    let outcome = bounded(running.tunnel.update_access_policy(&revoked)).await;
+    assert!(
+        matches!(&outcome, Err(Error::PolicyRedeploy { source }) if matches!(**source, Error::Relay(ApiError::Refused { .. }))),
+        "{outcome:?}"
+    );
+    assert!(alice.cancelled.is_cancelled());
+    assert!(open_stream(&running.tunnel, "alice", &issuer.kid).is_err());
+    assert_eq!(store.saved().deployed_fingerprint.as_ref(), Some(&deployed), "a failed deployment must stay pending");
+    api.upload().await;
+
+    api.refuse_uploads(false);
+    bounded(running.tunnel.update_access_policy(&revoked)).await.expect("retried");
+    assert_eq!(api.upload().await.revoked(), ["alice"]);
+    assert_ne!(store.saved().deployed_fingerprint.as_ref(), Some(&deployed));
+}
+
+#[tokio::test]
+async fn concurrent_updates_never_deploy_an_older_policy_after_a_newer_one() {
+    let mut api = Api::start().await;
+    let (network, mut edge) = Edge::scripted(&["first"]);
+    let issuer = Issuer::new();
+    let running = start(builder().access_policy(issuer.policy.clone()), network, &mut edge, &api).await;
+    api.upload().await;
+
+    api.hold_uploads();
+    let (one, two, three) =
+        (issuer.revoking(&["alice"]), issuer.revoking(&["alice", "bob"]), issuer.revoking(&["carol"]));
+    let first = running.tunnel.update_access_policy(&one);
+    tokio::pin!(first);
+    let in_flight = tokio::select! {
+        _ = &mut first => panic!("finished before the Worker was redeployed"),
+        upload = api.upload() => upload,
+    };
+    assert_eq!(in_flight.revoked(), ["alice"]);
+    // `join!` polls in order, so the policies are applied in this order while the first upload is held.
+    let later = async {
+        tokio::join!(
+            biased;
+            running.tunnel.update_access_policy(&two),
+            running.tunnel.update_access_policy(&three),
+            async { api.release_uploads() },
+        )
+    };
+    let (first, (second, third, ())) = bounded(async { tokio::join!(first, later) }).await;
+    first.and(second).and(third).expect("all converged");
+    assert_eq!(api.upload().await.revoked(), ["carol"], "the superseded policy is skipped");
+    api.assert_no_upload();
+}
+
+#[tokio::test]
+async fn a_replaced_tunnel_deploys_the_policy_updated_while_it_connects() {
+    let mut api = Api::start().await;
+    let (network, mut edge) = Edge::scripted(&["first", "second"]);
+    let issuer = Issuer::new();
+    let running = start(builder().access_policy(issuer.policy.clone()), network, &mut edge, &api).await;
+    api.upload().await;
+
+    running.session.refuse();
+    let replacement = edge.session().await;
+    assert_eq!(replacement.tunnel, "second");
+    let revoked = issuer.revoking(&["alice"]);
+    let (outcome, ()) = bounded(async {
+        tokio::join!(biased; running.tunnel.update_access_policy(&revoked), async { replacement.connect() })
+    })
+    .await;
+    outcome.expect("deployed with the replacement");
+    let upload = api.upload().await;
+    assert_eq!(upload.binding("TARGET"), Some("https://second.trycloudflare.com"));
+    assert_eq!(upload.revoked(), ["alice"]);
+    api.assert_no_upload();
+    assert!(open_stream(&running.tunnel, "alice", &issuer.kid).is_err());
+}
+
+#[tokio::test]
+async fn an_update_interrupted_by_a_replacement_completes_on_the_next_tunnel() {
+    let mut api = Api::start().await;
+    let (network, mut edge) = Edge::scripted(&["first", "second"]);
+    let issuer = Issuer::new();
+    let running = start(builder().access_policy(issuer.policy.clone()), network, &mut edge, &api).await;
+    api.upload().await;
+
+    api.hold_uploads();
+    let revoked = issuer.revoking(&["alice"]);
+    let update = running.tunnel.update_access_policy(&revoked);
+    let interrupt = async {
+        api.upload().await;
+        running.session.refuse();
+        let replacement = edge.session().await;
+        api.release_uploads();
+        replacement.connect();
+        replacement
+    };
+    let (outcome, _replacement) = bounded(async { tokio::join!(update, interrupt) }).await;
+    outcome.expect("deployed with the replacement");
+    let upload = api.upload().await;
+    assert_eq!(upload.binding("TARGET"), Some("https://second.trycloudflare.com"));
+    assert_eq!(upload.revoked(), ["alice"]);
+}
+
+#[tokio::test]
+async fn updates_fail_once_the_tunnel_stops_even_while_waiting() {
+    let mut api = Api::start().await;
+    let (network, mut edge) = Edge::scripted(&["first"]);
+    let issuer = Issuer::new();
+    let running = start(builder().access_policy(issuer.policy.clone()), network, &mut edge, &api).await;
+    api.upload().await;
+
+    api.hold_uploads();
+    let revoked = issuer.revoking(&["alice"]);
+    let (waiting, ()) = bounded(async {
+        tokio::join!(running.tunnel.update_access_policy(&revoked), async {
+            api.upload().await;
+            running.tunnel.cancel();
+        })
+    })
+    .await;
+    assert!(matches!(waiting, Err(Error::TunnelStopped)), "{waiting:?}");
+    bounded(running.tunnel.stopping()).await;
+    let late = bounded(running.tunnel.update_access_policy(&issuer.policy)).await;
+    assert!(matches!(late, Err(Error::TunnelStopped)), "{late:?}");
+    api.assert_no_upload();
+}
+
+#[tokio::test]
+async fn an_invalid_policy_changes_nothing() {
+    let mut api = Api::start().await;
+    let (network, mut edge) = Edge::scripted(&["first"]);
+    let issuer = Issuer::new();
+    let running = start(builder().access_policy(issuer.policy.clone()), network, &mut edge, &api).await;
+    api.upload().await;
+    let alice = open_stream(&running.tunnel, "alice", &issuer.kid).expect("admitted");
+
+    let mut unsupported = issuer.revoking(&["alice"]);
+    unsupported.version = 2;
+    let outcome = bounded(running.tunnel.update_access_policy(&unsupported)).await;
+    assert!(matches!(outcome, Err(Error::Auth(_))), "{outcome:?}");
+    assert!(!alice.cancelled.is_cancelled());
+    api.assert_no_upload();
+}
+
+#[tokio::test]
+async fn a_tunnel_started_without_a_carrier_policy_refuses_updates() {
+    let web_login = RelayTunnelBuilder::new(credentials(), "box")
+        .and_then(|b| b.http("/", "8080"))
+        .and_then(|b| b.allow_email("*@example.com"))
+        .expect("builder")
+        .skip_readiness_check();
+    for (tunnel, mode) in [(builder(), AuthMode::Public), (web_login, AuthMode::Otp)] {
+        let mut api = Api::start().await;
+        let (network, mut edge) = Edge::scripted(&["first"]);
+        let running = start(tunnel, network, &mut edge, &api).await;
+        assert_eq!(edge.provisioned(), [mode]);
+        let upload = api.upload().await;
+        assert_eq!(upload.binding("RELAY_SECRET").is_some(), mode == AuthMode::Otp);
+        assert_eq!(upload.binding("ACCESS_POLICY"), None);
+        let outcome = bounded(running.tunnel.update_access_policy(&AccessPolicy::empty())).await;
+        assert!(matches!(outcome, Err(Error::AccessPolicyNotEnabled)), "{outcome:?}");
+        api.assert_no_upload();
+    }
+}
+
+#[tokio::test]
+async fn carrier_email_login_keeps_its_issuer_across_updates_that_revoke_a_user() {
+    let mut api = Api::start().await;
+    let (network, mut edge) = Edge::scripted(&["first"]);
+    let tunnel = builder().allow_tcp_email("*@example.com").expect("rule");
+    let running = start(tunnel, network, &mut edge, &api).await;
+    assert_eq!(edge.provisioned(), [AuthMode::Otp]);
+    let deployed: Value =
+        serde_json::from_str(api.upload().await.binding("ACCESS_POLICY").expect("policy")).expect("JSON");
+    let issuers = deployed["i"].as_object().expect("issuers").clone();
+    let kid = issuers.keys().next().expect("login token issuer").clone();
+    let ops = open_stream(&running.tunnel, "ops@example.com", &kid).expect("admitted");
+    let dev = open_stream(&running.tunnel, "dev@example.com", &kid).expect("admitted");
+
+    let revoked = revoking(&AccessPolicy::empty(), &["ops@example.com"]);
+    bounded(running.tunnel.update_access_policy(&revoked)).await.expect("redeployed");
+    assert!(ops.cancelled.is_cancelled());
+    assert!(!dev.cancelled.is_cancelled());
+    let redeployed: Value =
+        serde_json::from_str(api.upload().await.binding("ACCESS_POLICY").expect("policy")).expect("JSON");
+    assert_eq!(redeployed["i"].as_object(), Some(&issuers));
+    assert_eq!(redeployed["rs"], serde_json::json!(["ops@example.com"]));
+}
+
+#[tokio::test]
+async fn a_restart_reuses_the_saved_tunnel_without_deploying() {
+    let mut api = Api::start().await;
+    let store = SharedStore::holding("saved");
+    for expected_uploads in [1, 0] {
+        let (network, mut edge) = Edge::scripted(&[]);
+        let running = start(builder().credential_store(store.clone()), network, &mut edge, &api).await;
+        assert_eq!(running.session.tunnel, "saved");
+        assert_eq!(edge.provisioned(), []);
+        for _ in 0..expected_uploads {
+            assert_eq!(api.upload().await.binding("TARGET"), Some("https://saved.trycloudflare.com"));
+        }
+        api.assert_no_upload();
+        bounded(running.tunnel.shutdown()).await.expect("clean stop");
+    }
+    assert_eq!(store.saved().deployed_hostname.as_deref(), Some("saved.trycloudflare.com"));
+}
+
+#[tokio::test]
+async fn changing_the_broker_mode_replaces_the_saved_tunnel_before_serving() {
+    let api = Api::start().await;
+    let store = SharedStore::holding("saved");
+    let (network, mut edge) = Edge::scripted(&["login"]);
+    let tunnel = builder().allow_email("*@example.com").expect("rule").credential_store(store.clone());
+    let running = start(tunnel, network, &mut edge, &api).await;
+    assert_eq!(edge.provisioned(), [AuthMode::Otp]);
+    assert_eq!(running.session.tunnel, "login");
+    assert_eq!(store.saved().quick.auth_mode, AuthMode::Otp);
+}
+
+#[tokio::test]
+async fn a_refused_saved_tunnel_is_replaced_once_and_a_refused_fresh_one_stops() {
+    let mut api = Api::start().await;
+    let store = SharedStore::holding("saved");
+    let (network, mut edge) = Edge::scripted(&["fresh"]);
+    let starting =
+        builder().credential_store(store.clone()).start_on(network, api.relay.clone(), CancellationToken::new());
+    let (outcome, ()) = bounded(async {
+        tokio::join!(starting, async {
+            for expected in ["saved", "fresh"] {
+                let session = edge.session().await;
+                assert_eq!(session.tunnel, expected);
+                session.refuse();
+            }
+        })
+    })
+    .await;
+    assert!(matches!(outcome.map(drop), Err(Error::Edge(_))));
+    assert_eq!(edge.provisioned(), [AuthMode::Public]);
+    api.assert_no_upload();
+}
+
+#[tokio::test]
+async fn a_fresh_tunnel_refused_after_connecting_is_replaced() {
+    let mut api = Api::start().await;
+    let (network, mut edge) = Edge::scripted(&["first", "second"]);
+    let running = start(builder(), network, &mut edge, &api).await;
+    api.upload().await;
+    running.session.refuse();
+    let replacement = edge.session().await;
+    replacement.connect();
+    assert_eq!(api.upload().await.binding("TARGET"), Some("https://second.trycloudflare.com"));
+    bounded(running.tunnel.shutdown()).await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn deploy_transport_and_store_failures_do_not_provision_replacements() {
+    struct BrokenStore;
+    impl CredentialStore for BrokenStore {
+        fn load(&self) -> Result<Option<RelayCheckpoint>> {
+            Err(Error::StateStore("corrupt state".into()))
+        }
+        fn save(&self, _: &RelayCheckpoint) -> Result<()> {
+            panic!("a corrupt store must not be overwritten")
+        }
+    }
+
+    let api = Api::start().await;
+    api.refuse_uploads(true);
+    let store = SharedStore::holding("saved");
+    let attempt = |session_ends: fn(EdgeSession) -> Option<EdgeSession>| {
+        let (network, mut edge) = Edge::scripted(&[]);
+        let starting =
+            builder().credential_store(store.clone()).start_on(network, api.relay.clone(), CancellationToken::new());
+        bounded(async move {
+            tokio::join!(starting, async { session_ends(edge.session().await) }).0.map(drop).expect_err("must fail")
+        })
+    };
+    let refused_deploy = attempt(|session| {
+        session.connect();
+        Some(session)
+    })
+    .await;
+    assert!(matches!(refused_deploy, Error::Relay(ApiError::Refused { .. })), "{refused_deploy:?}");
+    assert_eq!(store.saved().deployed_hostname, None, "a failed deployment must stay pending");
+    let unreachable_edge = attempt(|session| {
+        session.fail_transport();
+        None
+    })
+    .await;
+    assert!(matches!(unreachable_edge, Error::Edge(EdgeError::Timeout(_))), "{unreachable_edge:?}");
+
+    let (network, edge) = Edge::scripted(&[]);
+    let starting =
+        builder().credential_store(BrokenStore).start_on(network, api.relay.clone(), CancellationToken::new());
+    assert!(matches!(bounded(starting).await.map(drop), Err(Error::StateStore(_))));
+    assert_eq!(edge.provisioned(), []);
+}
+
+#[tokio::test]
+async fn a_generated_e2e_key_survives_restarts_and_an_explicit_key_does_not_replace_it() {
+    let api = Api::start().await;
+    let store = SharedStore::holding("saved");
+    let explicit = NoisePrivateKey::generate().expect("key");
+    let mut served = Vec::new();
+    for tunnel in [builder().e2e_ephemeral(), builder().e2e_key(explicit.clone()), builder().e2e_ephemeral()] {
+        let (network, mut edge) = Edge::scripted(&[]);
+        let running = start(tunnel.credential_store(store.clone()), network, &mut edge, &api).await;
+        served.push(running.tunnel.e2e_public_key().expect("E2E key").clone());
+        bounded(running.tunnel.shutdown()).await.expect("clean stop");
+    }
+    assert_eq!(served[0], served[2]);
+    assert_eq!(served[1], explicit.public_key());
+    assert_ne!(served[0], served[1]);
+}
+
+#[tokio::test]
+async fn the_builder_rejects_invalid_names_rules_and_protections_without_a_route() {
+    assert!(RelayTunnelBuilder::new(credentials(), "INVALID_NAME").is_err());
+    assert!(builder().allow_email("not an address").is_err());
+    assert!(builder().allow_tcp_email("*@").is_err());
+    let web = || RelayTunnelBuilder::new(credentials(), "box").expect("name").http("/", "8080").expect("route");
+    for refused in [
+        web().tcp_secret(Secret::random().expect("secret")),
+        web().ssh_secret(Secret::random().expect("secret")),
+        web().access_policy(AccessPolicy::empty()),
+        web().allow_tcp_email("ops@example.com").expect("rule"),
+        web().e2e_ephemeral(),
+    ] {
+        // Validation precedes every request: these credentials would be refused with another error.
+        let outcome = bounded(refused.start(CancellationToken::new())).await;
+        assert!(matches!(outcome.map(drop), Err(Error::InvalidConfig(_))));
+    }
+}

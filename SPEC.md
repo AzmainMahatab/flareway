@@ -210,6 +210,17 @@ both directions. End of file means the peer closed the WebSocket; a lost connect
 cancellation is an I/O error whose source is the `CarrierError`. Dropping or cancelling the stream ends its background
 task within two seconds.
 
+### Live access policy (library)
+
+`TunnelHandle::update_access_policy` enforces the policy in the connector first, ending revoked streams, and then
+redeploys the Worker if its settings changed.
+
+- **Failed redeploy:** `PolicyRedeploy`. The connector keeps the new policy; calling again retries.
+- **Concurrent updates:** each deployment carries the newest policy, so superseded ones may never be deployed.
+- **Refused:** an invalid or oversized policy, and any policy on a tunnel started without an access policy or email
+  rules for SSH and TCP (`AccessPolicyNotEnabled`). Nothing changes.
+- **Stopping tunnel:** enforced on streams that are still draining, then `TunnelStopped`.
+
 ### `flareway login` and `flareway logout`
 
 - `flareway login TARGET [--scope SCOPE] [--no-browser]` (`TARGET` is `HOST[:PORT]` or `https://...`; `--scope`

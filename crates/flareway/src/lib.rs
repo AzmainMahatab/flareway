@@ -26,6 +26,7 @@
 pub mod carrier;
 pub mod error;
 pub mod health;
+pub mod login;
 pub mod origin;
 pub mod ready;
 pub mod retry;
@@ -49,12 +50,13 @@ pub use health::{
     ActiveProtocol, ConnectionState, ConnectionStatus, HealthHandle, HealthMeta, HealthMode, HealthPhase,
     HealthSnapshot, HealthTracker, ProtocolSummary,
 };
+pub use login::{BrowserLogin, LoginError, LoginToken, TokenSource, TokenStore, TokenStoreError};
 pub use origin::{HttpOriginTarget, HttpRoute, OriginAddr, OriginAddrError, RouteSet, TcpName, TcpRoute};
 pub use ready::{Lookup, READY_DEADLINE, wait_until_ready};
 pub use target::{CarrierTarget, ForwardTarget};
 pub use transport::EdgeTransport;
 #[cfg(feature = "relay")]
-pub use tunnel::{CredentialStore, MemoryCredentialStore, RelayCheckpoint, RelayTunnelBuilder};
+pub use tunnel::{CredentialStore, MemoryCredentialStore, RelayAuth, RelayCheckpoint, RelayTunnelBuilder};
 pub use tunnel::{QuickTunnelBuilder, TunnelHandle, default_http_client};
 #[cfg(feature = "relay")]
 pub use workers::{Cleanup, DeployedWorker, OwnershipCheck, WorkerName, cleanup_worker, list_workers};
