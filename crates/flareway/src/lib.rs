@@ -41,6 +41,7 @@ pub use flareway_relay as relay;
 
 pub use carrier::{CarrierConnection, CarrierDialer, TcpForwarder, TcpForwarderBuilder};
 pub use error::{Error, Result};
+pub use flareway_edge::carrier::CarrierStream;
 pub use flareway_edge::service::AUDIT_TARGET;
 pub use health::{
     ActiveProtocol, ConnectionState, ConnectionStatus, HealthHandle, HealthMeta, HealthMode, HealthPhase,

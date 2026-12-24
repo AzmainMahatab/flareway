@@ -82,6 +82,17 @@ println!("live at {}", tunnel.url());
 tunnel.shutdown().await?;
 ```
 
+A carrier session can also feed an SSH or HTTP client in the same process, without a local port. Hosts with their own
+trust store (Android, private CAs) pass a `rustls::ClientConfig`:
+
+```rust
+let stream = flareway::carrier("mybox.example.workers.dev")?
+    .tls_config(tls) // optional; the public web roots are used without it
+    .connect(shutdown.clone())
+    .await?
+    .into_io(shutdown); // AsyncRead + AsyncWrite
+```
+
 Post-quantum key exchange with the edge needs the default `aws-lc-rs` backend; `ring` uses standard TLS 1.3 and 1.2
 ([ADR 016](docs/adr/016-selectable-crypto-backend.md)).
 

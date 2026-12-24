@@ -9,6 +9,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - `flareway` facade library crate (`crates/flareway`) for embedding quick tunnels, relay-backed tunnels (optional default-on `relay` feature), carrier clients, TCP forwarders, origin routing, and health tracking without CLI dependencies, process-signal handlers, or global logging sinks.
 - `flareway-protocol` crate: the edge protocol without IO, for hosts that bring their own sockets and tasks (it builds for wasm).
+- `CarrierConnection::into_io` turns a carrier connection, plain or Noise-encrypted, into an in-process `AsyncRead + AsyncWrite` stream without a local listener.
+- `CarrierDialer::tls_config` and `TcpForwarderBuilder::tls_config` accept a caller-supplied `rustls::ClientConfig`; without one, the public web roots are used.
 - `ring` feature on the library crates: replaces AWS-LC (`aws-lc-rs`, still the default) for hosts that cannot build it or already ship `ring`.
 
 ### Changed
@@ -17,6 +19,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Library builds with `default-features = false` must now name a crypto backend, `aws-lc-rs` or `ring`.
 - `flareway_edge::EdgeError` carries protocol failures as `EdgeError::Protocol(ProtocolError)`.
 - Moved the standalone `flareway` CLI binary into `crates/flareway-cli` (`package.name = "flareway-cli"`, `[[bin]] name = "flareway"`), delegating shared runtime logic to the `flareway` library crate.
+
+### Fixed
+
+- A revoked carrier session ends within two seconds even when the local origin or the remote client has stopped reading; it stayed open before.
 
 ## [0.1.0] - 2026-11-29
 

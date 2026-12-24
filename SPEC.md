@@ -203,6 +203,13 @@ accepted TCP connection over its own carrier WebSocket. With `--login`, interact
 - **Output and exit:** prints `Listening on LOCAL_ADDR -> URL` on stdout once bound; Ctrl-C drains/cancels active
   sessions and exits 0. Bind or configuration failures exit non-zero.
 
+### In-process carrier stream (library)
+
+`CarrierConnection::into_io` has no half-close: `shutdown` sends the remaining bytes and a WebSocket close, which ends
+both directions. End of file means the peer closed the WebSocket; a lost connection, a decryption failure or a
+cancellation is an I/O error whose source is the `CarrierError`. Dropping or cancelling the stream ends its background
+task within two seconds.
+
 ### `flareway login` and `flareway logout`
 
 - `flareway login TARGET [--scope SCOPE] [--no-browser]` (`TARGET` is `HOST[:PORT]` or `https://...`; `--scope`

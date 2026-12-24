@@ -33,6 +33,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::tls::crypto_provider;
 
+mod stream;
+
+pub use stream::CarrierStream;
+
 // Why: cloudflared pings every 9/10 of its 60 s pong wait (`websocket/connection.go`); idle SSH sessions through
 // the edge and the relay Worker stay open with this cadence (verified for 6+ minutes idle).
 const PING_PERIOD: Duration = Duration::from_secs(54);
@@ -40,7 +44,7 @@ const PING_PERIOD: Duration = Duration::from_secs(54);
 const READ_CHUNK: usize = 32 * 1024;
 const _: () = assert!(READ_CHUNK <= MAX_NOISE_PLAINTEXT_BYTES);
 const HTTPS_PORT: u16 = 443;
-// Why: a revoked session must close promptly even if the remote peer stalls WebSocket frame drainage.
+// Why: a revoked session must close promptly even if the remote peer or the origin stops reading.
 const CANCEL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const E2E_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -56,6 +60,8 @@ pub enum CarrierError {
     Auth(#[from] AuthError),
     #[error("E2E encryption failed: {0}")]
     E2e(&'static str),
+    #[error("carrier session cancelled")]
+    Cancelled,
 }
 
 impl CarrierError {
@@ -116,6 +122,14 @@ impl CarrierClient {
     #[must_use]
     pub fn new(auth: CarrierAuth) -> Self {
         Self { tls: public_tls_config(), auth }
+    }
+
+    /// Verifies the relay with `tls` instead of the public web roots.
+    ///
+    /// The carrier is an HTTP/1.1 WebSocket upgrade, so `tls` must not offer `h2` in its ALPN protocols.
+    #[must_use]
+    pub const fn with_tls_config(auth: CarrierAuth, tls: Arc<ClientConfig>) -> Self {
+        Self { tls, auth }
     }
 
     pub async fn connect(&self, url: &Uri) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
@@ -375,7 +389,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    pipe_with_codec(socket, read, write, FrameCodec::Plain, cancel).await
+    pipe_with_codec(socket, read, write, FrameCodec::Plain, cancel, CancellationToken::new()).await
 }
 
 /// Carries Noise-encrypted binary messages between `socket` and a plaintext byte stream until EOF or `cancel`.
@@ -394,15 +408,19 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    pipe_with_codec(socket, read, write, FrameCodec::Noise(Arc::new(Mutex::new(transport))), cancel).await
+    let codec = FrameCodec::Noise(Arc::new(Mutex::new(transport)));
+    pipe_with_codec(socket, read, write, codec, cancel, CancellationToken::new()).await
 }
 
+/// The framing core of every carrier session; `close_sent` fires once the outbound direction has ended without a
+/// failure, its last bytes and close frame flushed.
 async fn pipe_with_codec<S, R, W>(
     socket: WebSocketStream<S>,
     read: R,
     write: W,
     codec: FrameCodec,
     cancel: CancellationToken,
+    close_sent: CancellationToken,
 ) -> Result<PipeStats, CarrierError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -414,10 +432,26 @@ where
     // flush them, and tells it once the peer has finished so it stops reading a byte stream nobody will receive.
     let (pong_due, pong_requests) = mpsc::channel(1);
     let peer_done = CancellationToken::new();
-    let (bytes_in, bytes_out) = tokio::try_join!(
-        inbound(&mut stream, write, codec.clone(), pong_due, peer_done.clone(), cancel.clone()),
-        outbound(read, &mut sink, codec, pong_requests, peer_done, cancel.clone())
-    )?;
+    let directions = async {
+        tokio::try_join!(
+            inbound(&mut stream, write, codec.clone(), pong_due, peer_done.clone(), cancel.clone()),
+            async {
+                let total = outbound(read, &mut sink, codec, pong_requests, peer_done, cancel.clone()).await?;
+                close_sent.cancel();
+                Ok(total)
+            }
+        )
+    };
+    // Why: a direction blocked in a write, because the origin or the peer stopped reading, does not see `cancel`.
+    let stalled_after_cancel = async {
+        cancel.cancelled().await;
+        tokio::time::sleep(CANCEL_CLOSE_TIMEOUT).await;
+    };
+    let (bytes_in, bytes_out) = tokio::select! {
+        biased;
+        ended = directions => ended?,
+        () = stalled_after_cancel => return Err(CarrierError::Cancelled),
+    };
     // Why: end the transport explicitly (HTTP/2 END_STREAM, TLS close_notify). Dropping an h2 stream resets it, and
     // a reset discards frames still queued for sending, which lost the final WebSocket close frame.
     let socket = sink.reunite(stream).expect("invariant: both halves come from the same split");
@@ -639,6 +673,27 @@ mod tests {
         assert_eq!(client_stats.bytes_in, 5);
         assert_eq!(server_stats.bytes_in, 200_000);
         assert_eq!(server_stats.bytes_out, 5);
+    }
+
+    // The paused clock advances only once every task is blocked, so the pipe is stalled when the time limit runs.
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_ends_a_pipe_whose_origin_stopped_reading() {
+        let (peer_io, carrier_io) = duplex(16 * 1024);
+        let mut peer = WebSocketStream::from_raw_socket(peer_io, Role::Client, None).await;
+        let carrier = WebSocketStream::from_raw_socket(carrier_io, Role::Server, None).await;
+        // An origin that accepts one byte and never reads it.
+        let (mut origin, origin_end) = duplex(1);
+        let (read, write) = tokio::io::split(origin_end);
+        let cancel = CancellationToken::new();
+        let session = tokio::spawn(pipe_cancellable(carrier, read, write, cancel.clone()));
+        peer.send(Message::Binary(Bytes::from_static(b"unread"))).await.expect("sent");
+        // Seeing the first byte proves the pipe is writing; the remaining ones do not fit.
+        assert_eq!(origin.read_u8().await.expect("first byte"), b'u');
+
+        cancel.cancel();
+        let ended =
+            tokio::time::timeout(Duration::from_secs(5), session).await.expect("the session ends").expect("task");
+        assert!(matches!(ended, Err(CarrierError::Cancelled)), "{ended:?}");
     }
 
     #[tokio::test]

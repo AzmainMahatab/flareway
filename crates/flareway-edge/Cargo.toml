@@ -59,4 +59,4 @@ webpki-roots.workspace = true
 capnp.workspace = true
 flareway-proto.workspace = true
 rcgen.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

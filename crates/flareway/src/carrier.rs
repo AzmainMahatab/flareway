@@ -7,8 +7,9 @@ use std::sync::Arc;
 use flareway_auth::Secret;
 use flareway_auth::carrier::{CarrierRoute, CarrierSigningKey, CarrierToken};
 use flareway_auth::noise::{E2E_SUBPROTOCOL, NoisePublicKey, NoiseTransport};
-use flareway_edge::carrier::{self, CarrierAuth, CarrierClient, CarrierSocket, PipeStats};
+use flareway_edge::carrier::{self, CarrierAuth, CarrierClient, CarrierSocket, CarrierStream, PipeStats};
 use http::Uri;
+use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
@@ -25,6 +26,7 @@ pub struct CarrierDialer {
     target: Uri,
     auth: CarrierAuth,
     e2e_pubkey: Option<NoisePublicKey>,
+    tls: Option<Arc<ClientConfig>>,
 }
 
 impl CarrierDialer {
@@ -37,7 +39,7 @@ impl CarrierDialer {
     /// Creates a dialer directly from a validated `https://` carrier [`Uri`].
     #[must_use]
     pub const fn from_uri(target: Uri) -> Self {
-        Self { target, auth: CarrierAuth::None, e2e_pubkey: None }
+        Self { target, auth: CarrierAuth::None, e2e_pubkey: None, tls: None }
     }
 
     #[must_use]
@@ -71,10 +73,19 @@ impl CarrierDialer {
         self
     }
 
+    /// Verifies the relay's certificate with `tls` instead of the built-in public web roots.
+    ///
+    /// The carrier is an HTTP/1.1 WebSocket upgrade, so `tls` must not offer `h2` in its ALPN protocols.
+    #[must_use]
+    pub fn tls_config(mut self, tls: Arc<ClientConfig>) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
     /// Validates E2E route compatibility and opens the authenticated carrier connection.
     pub async fn connect(&self, shutdown: CancellationToken) -> Result<CarrierConnection> {
         let e2e = resolve_e2e_route(&self.target, self.e2e_pubkey.as_ref())?;
-        let client = CarrierClient::new(CarrierAuth::None);
+        let client = carrier_client(self.tls.clone());
         let subprotocol = e2e.as_ref().map(|_| E2E_SUBPROTOCOL);
         let mut socket = client.connect_with_auth_and_subprotocol(&self.target, &self.auth, subprotocol).await?;
         if let Some((pubkey, route)) = e2e {
@@ -110,6 +121,20 @@ impl CarrierConnection {
             None => Ok(carrier::pipe_cancellable(self.socket, read, write, shutdown).await?),
         }
     }
+
+    /// Turns this connection into an in-process byte stream, without a local listener.
+    ///
+    /// See [`CarrierStream`] for how it closes, fails and reacts to `shutdown`.
+    ///
+    /// # Panics
+    /// Outside a Tokio runtime, which the stream's background task needs.
+    #[must_use]
+    pub fn into_io(self, shutdown: CancellationToken) -> CarrierStream {
+        match self.transport {
+            Some(transport) => CarrierStream::encrypted(self.socket, transport, shutdown),
+            None => CarrierStream::plain(self.socket, shutdown),
+        }
+    }
 }
 
 /// Builder for a local TCP listener forwarding each accepted connection over a flareway TCP carrier route.
@@ -118,6 +143,7 @@ pub struct TcpForwarderBuilder {
     listen: OriginAddr,
     auth: CarrierAuth,
     e2e_pubkey: Option<NoisePublicKey>,
+    tls: Option<Arc<ClientConfig>>,
 }
 
 impl TcpForwarderBuilder {
@@ -130,7 +156,7 @@ impl TcpForwarderBuilder {
     /// Creates a forwarder directly from a validated `https://` carrier [`Uri`].
     #[must_use]
     pub fn from_uri(target: Uri) -> Self {
-        Self { target, listen: OriginAddr::loopback(0), auth: CarrierAuth::None, e2e_pubkey: None }
+        Self { target, listen: OriginAddr::loopback(0), auth: CarrierAuth::None, e2e_pubkey: None, tls: None }
     }
 
     /// Sets the local listen address (`PORT` binds `127.0.0.1:PORT`, or `HOST:PORT`; defaults to `127.0.0.1:0`).
@@ -177,6 +203,15 @@ impl TcpForwarderBuilder {
         self
     }
 
+    /// Verifies the relay's certificate with `tls` instead of the built-in public web roots.
+    ///
+    /// The carrier is an HTTP/1.1 WebSocket upgrade, so `tls` must not offer `h2` in its ALPN protocols.
+    #[must_use]
+    pub fn tls_config(mut self, tls: Arc<ClientConfig>) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
     /// Binds the local TCP listener and starts forwarding accepted connections until `shutdown` is cancelled.
     pub async fn start(self, shutdown: CancellationToken) -> Result<TcpForwarder> {
         let e2e = resolve_e2e_route(&self.target, self.e2e_pubkey.as_ref())?;
@@ -185,7 +220,7 @@ impl TcpForwarderBuilder {
         let stop = shutdown.child_token();
         let target = self.target;
         let auth = self.auth;
-        let client = CarrierClient::new(CarrierAuth::None);
+        let client = carrier_client(self.tls);
         let task_stop = stop.clone();
         let task_target = target.clone();
         info!(listen = %local_addr, target = %target, e2e = e2e.is_some(), "forwarding TCP connections");
@@ -260,6 +295,13 @@ pub fn resolve_e2e_route(url: &Uri, pubkey: Option<&NoisePublicKey>) -> Result<O
         return Err(Error::InvalidConfig(format!("E2E encryption only supports TCP routes, not {}", route.label())));
     }
     Ok(Some((key.clone(), route)))
+}
+
+fn carrier_client(tls: Option<Arc<ClientConfig>>) -> CarrierClient {
+    match tls {
+        Some(tls) => CarrierClient::with_tls_config(CarrierAuth::None, tls),
+        None => CarrierClient::new(CarrierAuth::None),
+    }
 }
 
 async fn forward_one(
