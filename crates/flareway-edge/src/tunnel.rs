@@ -553,7 +553,7 @@ mod tests {
     #[ignore = "uses real Cloudflare quick tunnel; injects an incompatible QUIC ALPN to verify HTTP/2 fallback"]
     async fn live_auto_fallback_after_quic_handshake_rejection() {
         let deadline = Duration::from_mins(2);
-        let http = reqwest::Client::builder().timeout(deadline).build().expect("HTTP client");
+        let http = flareway_auth::http_client_builder().expect("TLS").timeout(deadline).build().expect("HTTP client");
         let quick = crate::quick::provision(&http, crate::quick::AuthMode::Public).await.expect("quick tunnel");
         let edges = discover(IpVersion::V4).await.expect("edge discovery");
         let credentials = Arc::new(quick.credentials);
@@ -599,7 +599,7 @@ mod tests {
         use std::time::Instant;
 
         let deadline = Duration::from_mins(2);
-        let http = reqwest::Client::builder().timeout(deadline).build().expect("HTTP client");
+        let http = flareway_auth::http_client_builder().expect("TLS").timeout(deadline).build().expect("HTTP client");
         let quick = crate::quick::provision(&http, crate::quick::AuthMode::Public).await.expect("quick tunnel");
         let discovered = discover(IpVersion::V4).await.expect("edge discovery");
         let real_edge = discovered.pick_family(0, IpFamily::V4, 0).expect("IPv4 edge address");

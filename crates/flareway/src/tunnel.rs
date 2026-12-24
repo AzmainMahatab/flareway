@@ -51,7 +51,7 @@ const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Builds the default HTTP client used for Cloudflare API and quick-tunnel calls.
 pub fn default_http_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(flareway_auth::http_client_builder()?
         .user_agent(concat!("flareway/", env!("CARGO_PKG_VERSION")))
         .timeout(API_REQUEST_TIMEOUT)
         .build()?)

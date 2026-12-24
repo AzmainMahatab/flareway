@@ -10,15 +10,31 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["aws-lc-rs"]
+aws-lc-rs = [
+    "dep:aws-lc-rs",
+    "jsonwebtoken/aws_lc_rs",
+    "reqwest/rustls",
+    "rustls/aws_lc_rs",
+    "rustls/prefer-post-quantum",
+    "rcgen/aws_lc_rs",
+]
+ring = ["dep:ring", "dep:rustls-platform-verifier", "rustls/ring", "rcgen/ring"]
+
 [dependencies]
-aws-lc-rs.workspace = true
+aws-lc-rs = { workspace = true, optional = true }
 base64.workspace = true
 cookie.workspace = true
+curve25519-dalek.workspace = true
 email_address.workspace = true
 getrandom = { workspace = true, features = ["std"] }
 http.workspace = true
-jsonwebtoken = { workspace = true, features = ["aws_lc_rs"] }
-reqwest = { workspace = true, features = ["rustls"] }
+jsonwebtoken.workspace = true
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+ring = { workspace = true, optional = true }
+rustls.workspace = true
+rustls-platform-verifier = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -33,3 +49,6 @@ subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 zeroize.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

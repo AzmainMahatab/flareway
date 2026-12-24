@@ -5,9 +5,11 @@ The ordinary suite needs no network or account. Run it before every commit:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo clippy --locked -p flareway --no-default-features --all-targets -- -D warnings
+cargo clippy --locked -p flareway --no-default-features --features aws-lc-rs --all-targets -- -D warnings
+cargo clippy --locked -p flareway-auth -p flareway-edge -p flareway-relay -p flareway --no-default-features --features flareway/ring,flareway/relay --all-targets -- -D warnings
 cargo test --locked --workspace
-cargo test --locked -p flareway --no-default-features
+cargo test --locked -p flareway --no-default-features --features aws-lc-rs
+cargo test --locked -p flareway-auth -p flareway-edge -p flareway-relay -p flareway --no-default-features --features flareway/ring,flareway/relay
 cargo build --locked -p flareway-protocol --target wasm32-unknown-unknown
 bun install --cwd ./crates/flareway-relay --frozen-lockfile
 bun test --cwd ./crates/flareway-relay

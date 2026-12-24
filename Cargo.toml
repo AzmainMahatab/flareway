@@ -34,15 +34,16 @@ clap = "4.6.10"
 clap_complete = "4.6.12"
 clap_mangen = "0.3.4"
 cookie = "0.18.4"
+curve25519-dalek = { version = "5.1.0", default-features = false }
 dirs = "7.0.0"
 email_address = "0.3.1"
 fastrand = "2.5.0"
 flareway = { path = "crates/flareway" }
-flareway-auth = { path = "crates/flareway-auth" }
-flareway-edge = { path = "crates/flareway-edge" }
+flareway-auth = { path = "crates/flareway-auth", default-features = false }
+flareway-edge = { path = "crates/flareway-edge", default-features = false }
 flareway-proto = { path = "crates/flareway-proto" }
 flareway-protocol = { path = "crates/flareway-protocol" }
-flareway-relay = { path = "crates/flareway-relay" }
+flareway-relay = { path = "crates/flareway-relay", default-features = false }
 futures-util = "0.3.34"
 getrandom = "0.4.4"
 h2 = "0.4.21"
@@ -58,7 +59,8 @@ open = "5.4.5"
 quinn = { version = "0.11.12", default-features = false }
 rcgen = { version = "0.14.12", default-features = false }
 reqwest = { version = "0.13.5", default-features = false }
-rustls = "0.23.49"
+ring = { version = "0.17.14", features = ["std"] }
+rustls = { version = "0.23.49", default-features = false, features = ["logging", "std", "tls12"] }
 rustls-pki-types = "1.16.0"
 rustls-platform-verifier = "0.7.1"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -70,7 +72,7 @@ subtle = "2.6.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = "1.55.0"
-tokio-rustls = "0.26.6"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "tls12"] }
 tokio-tungstenite = "0.30.0"
 tokio-util = "0.7.20"
 toml = { version = "1.2.3", default-features = false }

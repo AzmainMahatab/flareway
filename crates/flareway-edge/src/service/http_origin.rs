@@ -441,10 +441,10 @@ fn build_origin_tls_config(tls: &OriginTlsConfig) -> Result<ClientConfig, EdgeEr
     if tls.no_tls_verify && tls.ca_pem.is_some() {
         return Err(EdgeError::InvalidConfig("no_tls_verify and ca_pem cannot both be set for an HTTPS origin"));
     }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = crate::tls::crypto_provider();
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
-        .expect("invariant: AWS-LC supports default TLS versions");
+        .expect("invariant: the crypto backend supports default TLS versions");
     let mut config = if tls.no_tls_verify {
         builder
             .dangerous()
@@ -866,13 +866,12 @@ mod tests {
         let cert_pem = format!("-----BEGIN CERTIFICATE-----\n{cert_b64}\n-----END CERTIFICATE-----\n").into_bytes();
         let key_der = rustls_pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).expect("key der");
 
-        let server_cfg =
-            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("tls versions")
-                .with_no_client_auth()
-                .with_single_cert(vec![cert_der], key_der)
-                .expect("server cert");
+        let server_cfg = rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("tls versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .expect("server cert");
         (tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg)), cert_pem)
     }
 

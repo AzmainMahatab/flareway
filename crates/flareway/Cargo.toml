@@ -11,8 +11,12 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["relay"]
+default = ["aws-lc-rs", "relay"]
 relay = ["dep:flareway-relay"]
+# The crypto backend: enable one of these two. `aws-lc-rs` offers the edge a post-quantum key exchange; `ring` needs no
+# C toolchain for AWS-LC and suits hosts that already use it. With both enabled, `aws-lc-rs` is used.
+aws-lc-rs = ["flareway-auth/aws-lc-rs", "flareway-edge/aws-lc-rs", "flareway-relay?/aws-lc-rs", "rcgen/aws_lc_rs"]
+ring = ["flareway-auth/ring", "flareway-edge/ring", "flareway-relay?/ring", "rcgen/ring"]
 
 [dependencies]
 backon = { workspace = true, features = ["std", "tokio-sleep"] }
@@ -22,14 +26,19 @@ flareway-relay = { workspace = true, optional = true }
 futures-util.workspace = true
 hickory-resolver.workspace = true
 http.workspace = true
-reqwest = { workspace = true, features = ["rustls"] }
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "sync", "time", "io-util", "macros"] }
 tokio-util.workspace = true
 tracing.workspace = true
+url.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+rcgen.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 toml = { workspace = true, features = ["std", "parse", "serde"] }

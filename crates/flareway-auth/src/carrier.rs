@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
-use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, ParsedPublicKey};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use http::{HeaderMap, HeaderValue};
@@ -12,6 +11,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, deco
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
+use crate::backend::{self, Ed25519Pair};
 use crate::{
     AuthError, CLIENT_AUTH_HEADER, CLIENT_IAT_HEADER, CLIENT_JTI_HEADER, CLIENT_KID_HEADER, CLIENT_SUB_HEADER,
 };
@@ -95,9 +95,11 @@ pub fn normalize_host_port(host: &str, port: Option<u16>) -> Result<String, Auth
 pub struct CarrierPublicKey([u8; PUBLIC_KEY_BYTES]);
 
 impl CarrierPublicKey {
-    /// Constructs from 32 raw Ed25519 public-key bytes, validating key geometry via AWS-LC.
+    /// Constructs from 32 raw Ed25519 public-key bytes, refusing bytes that encode no curve point.
     pub fn from_raw_bytes(raw: [u8; PUBLIC_KEY_BYTES]) -> Result<Self, AuthError> {
-        ParsedPublicKey::new(&ED25519, raw).map_err(|_| AuthError::Crypto("invalid Ed25519 public key"))?;
+        if !backend::is_ed25519_public_key(&raw) {
+            return Err(AuthError::Crypto("invalid Ed25519 public key"));
+        }
         Ok(Self(raw))
     }
 
@@ -122,8 +124,8 @@ impl CarrierPublicKey {
         if signature.len() != SIGNATURE_BYTES {
             return Err(AuthError::Crypto("invalid Ed25519 signature length"));
         }
-        let parsed = ParsedPublicKey::new(&ED25519, self.0).map_err(|_| AuthError::Crypto("invalid Ed25519 key"))?;
-        parsed.verify_sig(message, signature).map_err(|_| AuthError::Crypto("Ed25519 signature verification failed"))
+        backend::verify_ed25519(&self.0, message, signature)
+            .map_err(|_| AuthError::Crypto("Ed25519 signature verification failed"))
     }
 }
 
@@ -168,28 +170,27 @@ impl<'de> Deserialize<'de> for CarrierPublicKey {
 }
 
 /// Private Ed25519 signing key stored in PKCS#8 PEM files and kept redacted in logs.
-pub struct CarrierSigningKey(Ed25519KeyPair);
+pub struct CarrierSigningKey(Ed25519Pair);
 
 impl CarrierSigningKey {
     pub fn generate() -> Result<Self, AuthError> {
-        let pair = Ed25519KeyPair::generate().map_err(|_| AuthError::Crypto("failed to generate Ed25519 key pair"))?;
+        let pair = Ed25519Pair::generate().map_err(|_| AuthError::Crypto("failed to generate Ed25519 key pair"))?;
         Ok(Self(pair))
     }
 
     /// Returns the matching Ed25519 public verification key.
     ///
     /// # Panics
-    /// Never in practice: AWS-LC always returns a 32-byte Ed25519 public key.
+    /// Never in practice: both crypto backends return a 32-byte Ed25519 public key.
     #[must_use]
     pub fn public_key(&self) -> CarrierPublicKey {
         let raw: [u8; PUBLIC_KEY_BYTES] =
-            self.0.public_key().as_ref().try_into().expect("invariant: Ed25519 public key is 32 bytes");
+            self.0.public_key().try_into().expect("invariant: Ed25519 public key is 32 bytes");
         CarrierPublicKey(raw)
     }
 
     pub fn pkcs8_der(&self) -> Result<Vec<u8>, AuthError> {
-        let doc = self.0.to_pkcs8().map_err(|_| AuthError::Crypto("failed to serialize Ed25519 PKCS#8 key"))?;
-        Ok(doc.as_ref().to_vec())
+        self.0.pkcs8_der().map_err(|_| AuthError::Crypto("failed to serialize Ed25519 PKCS#8 key"))
     }
 
     /// Serializes the private key as an RFC 7468 PKCS#8 PEM document.
@@ -207,7 +208,7 @@ impl CarrierSigningKey {
     }
 
     pub(crate) fn from_pkcs8_der(der: &[u8]) -> Result<Self, AuthError> {
-        let pair = Ed25519KeyPair::from_pkcs8(der)
+        let pair = Ed25519Pair::from_pkcs8(der)
             .map_err(|_| AuthError::Invalid("PKCS#8 private key is not a valid Ed25519 key"))?;
         Ok(Self(pair))
     }
@@ -215,7 +216,7 @@ impl CarrierSigningKey {
     /// Signs an arbitrary message byte slice with Ed25519.
     ///
     /// # Panics
-    /// Never in practice: AWS-LC always returns a 64-byte Ed25519 signature.
+    /// Never in practice: both crypto backends return a 64-byte Ed25519 signature.
     #[must_use]
     pub fn sign(&self, message: &[u8]) -> [u8; SIGNATURE_BYTES] {
         self.0.sign(message).as_ref().try_into().expect("invariant: Ed25519 signature is 64 bytes")
@@ -952,6 +953,7 @@ pub fn mint_token(signing_key: &CarrierSigningKey, claims: &TokenClaims) -> Resu
     header.typ = Some(TOKEN_TYP.to_owned());
     header.kid = Some(signing_key.public_key().key_id());
     let der = signing_key.pkcs8_der()?;
+    backend::prepare_jwt();
     let encoded = encode(&header, claims, &EncodingKey::from_ed_der(&der))?;
     encoded.parse()
 }
@@ -989,6 +991,7 @@ pub fn verify_token(
     validation.set_required_spec_claims(&["exp", "iss", "aud", "sub", "jti", "iat"]);
     // Why: clock enters explicitly so boundary tests remain deterministic without wall-clock sleeps.
     validation.validate_exp = false;
+    backend::prepare_jwt();
     let claims = decode::<TokenClaims>(parsed.expose(), &decoding_key, &validation)?.claims;
 
     if claims.exp <= unix_seconds
@@ -1394,6 +1397,14 @@ mod tests {
         let mut dup = headers;
         dup.append(CLIENT_SUB_HEADER, HeaderValue::from_static("bob"));
         assert!(CarrierIdentity::from_relay_headers(&dup).is_err());
+    }
+
+    #[test]
+    fn a_public_key_must_encode_a_curve_point() {
+        // RFC 8032 5.1.3: y = 2 has no matching x, so these 32 bytes are no key.
+        let mut no_point = [0; 32];
+        no_point[0] = 2;
+        assert!(CarrierPublicKey::from_raw_bytes(no_point).is_err());
     }
 
     #[test]

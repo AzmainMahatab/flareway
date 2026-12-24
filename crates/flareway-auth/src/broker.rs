@@ -91,7 +91,7 @@ pub struct Broker {
 
 impl Broker {
     pub fn new() -> Result<Self, AuthError> {
-        let http = reqwest::Client::builder()
+        let http = crate::http_client_builder()?
             .user_agent(concat!("flareway/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             .timeout(BROKER_TIMEOUT)
@@ -202,6 +202,7 @@ fn decode_claims(assertion: &str, key: &DecodingKey) -> Result<Claims, AuthError
     validation.set_required_spec_claims(&["exp", "iss", "aud"]);
     // Why: time comes from the adapter so claim boundaries can be tested with a controlled clock.
     validation.validate_exp = false;
+    crate::backend::prepare_jwt();
     Ok(decode::<Claims>(assertion, key, &validation)?.claims)
 }
 
@@ -239,19 +240,20 @@ fn validate_claims(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
     use jsonwebtoken::{EncodingKey, encode};
     use serde_json::{Value, json};
     use std::sync::LazyLock;
 
-    fn signing_key() -> &'static EcdsaKeyPair {
-        static KEY: LazyLock<EcdsaKeyPair> =
-            LazyLock::new(|| EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).expect("test P-256 key pair"));
+    // Why rcgen: it generates P-256 keys on whichever crypto backend the tests run with.
+    fn signing_key() -> &'static rcgen::KeyPair {
+        static KEY: LazyLock<rcgen::KeyPair> = LazyLock::new(|| {
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test P-256 key pair")
+        });
         &KEY
     }
 
     fn jwk() -> Value {
-        let point = signing_key().public_key().as_ref();
+        let point = signing_key().public_key_raw();
         json!({"kty":"EC", "crv":"P-256", "alg":"ES256", "use":"sig", "kid":"test-key",
             "x":URL_SAFE_NO_PAD.encode(&point[1..33]), "y":URL_SAFE_NO_PAD.encode(&point[33..65])})
     }
@@ -263,8 +265,8 @@ mod tests {
     }
 
     fn token(claims: &Value, header: &Header) -> String {
-        let der = signing_key().to_pkcs8v1().expect("DER");
-        encode(header, claims, &EncodingKey::from_ec_der(der.as_ref())).expect("sign")
+        crate::backend::prepare_jwt();
+        encode(header, claims, &EncodingKey::from_ec_der(&signing_key().serialize_der())).expect("sign")
     }
 
     fn verify(claims: &Value, header: &Header, state: &Secret, now: u64) -> Result<Identity, AuthError> {
@@ -286,8 +288,8 @@ mod tests {
         assert_eq!(id.email, "dev@example.com");
         assert_eq!(id.expires_at, 20_000);
         let mut key = jwk();
-        let different_pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).expect("key");
-        let different = different_pair.public_key().as_ref();
+        let different_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+        let different = different_pair.public_key_raw();
         key["x"] = URL_SAFE_NO_PAD.encode(&different[1..33]).into();
         key["y"] = URL_SAFE_NO_PAD.encode(&different[33..65]).into();
         let keys = parse_keys(&serde_json::to_vec(&json!({"keys":[key]})).expect("JSON")).expect("keys");
@@ -348,8 +350,7 @@ mod tests {
         }
         let mut symmetric = Header::new(Algorithm::HS256);
         symmetric.kid = Some("test-key".into());
-        let assertion =
-            encode(&symmetric, &claims(&state), &EncodingKey::from_secret(b"test-key").expect("secret")).expect("sign");
+        let assertion = format!("{}.e30.c2ln", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&symmetric).expect("JSON")));
         assert!(assertion_header(&assertion).is_err());
     }
 

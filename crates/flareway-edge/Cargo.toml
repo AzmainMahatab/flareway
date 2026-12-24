@@ -10,6 +10,17 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["aws-lc-rs"]
+aws-lc-rs = [
+    "flareway-auth/aws-lc-rs",
+    "hickory-resolver/tls-aws-lc-rs",
+    "quinn/rustls-aws-lc-rs",
+    "rcgen/aws_lc_rs",
+    "reqwest/rustls",
+]
+ring = ["flareway-auth/ring", "hickory-resolver/tls-ring", "quinn/rustls-ring", "rcgen/ring"]
+
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
@@ -18,15 +29,15 @@ flareway-auth.workspace = true
 flareway-protocol.workspace = true
 futures-util.workspace = true
 h2.workspace = true
-hickory-resolver = { workspace = true, features = ["tls-aws-lc-rs", "webpki-roots"] }
+hickory-resolver = { workspace = true, features = ["webpki-roots"] }
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
 mime.workspace = true
-quinn = { workspace = true, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-reqwest = { workspace = true, features = ["json", "rustls"] }
+quinn = { workspace = true, features = ["runtime-tokio"] }
+reqwest = { workspace = true, features = ["json", "rustls-no-provider"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 rustls-platform-verifier.workspace = true
@@ -47,5 +58,5 @@ webpki-roots.workspace = true
 [dev-dependencies]
 capnp.workspace = true
 flareway-proto.workspace = true
-rcgen = { workspace = true, features = ["aws_lc_rs"] }
+rcgen.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

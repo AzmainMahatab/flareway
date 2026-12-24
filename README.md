@@ -65,7 +65,9 @@ Add the CLI-free `flareway` facade crate (`#![forbid(unsafe_code)]`, typed `flar
 [dependencies]
 flareway = { git = "https://github.com/AzmainMahatab/flareway" }
 # Or omit the fixed workers.dev relay client (`flareway-relay`):
-# flareway = { git = "https://github.com/AzmainMahatab/flareway", default-features = false }
+# flareway = { git = "https://github.com/AzmainMahatab/flareway", default-features = false, features = ["aws-lc-rs"] }
+# Or use `ring` instead of AWS-LC, for hosts that already ship it (Android, for example):
+# flareway = { git = "https://github.com/AzmainMahatab/flareway", default-features = false, features = ["ring", "relay"] }
 ```
 
 ```rust
@@ -79,6 +81,9 @@ let tunnel = flareway::quick()
 println!("live at {}", tunnel.url());
 tunnel.shutdown().await?;
 ```
+
+Post-quantum key exchange with the edge needs the default `aws-lc-rs` backend; `ring` uses standard TLS 1.3 and 1.2
+([ADR 016](docs/adr/016-selectable-crypto-backend.md)).
 
 If something does not work, see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 

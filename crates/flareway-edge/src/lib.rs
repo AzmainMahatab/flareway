@@ -13,7 +13,7 @@ pub mod ingress;
 mod quic_connection;
 pub mod quick;
 pub mod service;
-mod tls;
+pub mod tls;
 pub mod transport;
 pub mod tunnel;
 

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::tunnel::Protocol;
 use flareway_protocol::endpoint::{CLOUDFLARE_ROOTS_PEM, HTTP2_SERVER_NAME, QUIC_ALPN};
+use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName};
@@ -17,16 +18,22 @@ fn cloudflare_roots() -> impl Iterator<Item = CertificateDer<'static>> {
         .map(|cert| cert.expect("invariant: the embedded Cloudflare root PEM is well-formed (checked by tests)"))
 }
 
-pub fn edge_client_config(protocol: Protocol) -> Arc<ClientConfig> {
+/// The TLS crypto backend this build was compiled with.
+#[must_use]
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    flareway_auth::tls_provider()
+}
+
+pub(crate) fn edge_client_config(protocol: Protocol) -> Arc<ClientConfig> {
     let mut roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let (added, _ignored) = roots.add_parsable_certificates(cloudflare_roots());
     assert!(added > 0, "invariant: at least one embedded Cloudflare root parses");
-    let builder = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let builder = ClientConfig::builder_with_provider(crypto_provider());
     let builder = match protocol {
         Protocol::Http2 => builder.with_safe_default_protocol_versions(),
         Protocol::Quic => builder.with_protocol_versions(&[&rustls::version::TLS13]),
     }
-    .expect("invariant: AWS-LC supports the selected TLS versions");
+    .expect("invariant: the crypto backend supports the selected TLS versions");
     let mut config = builder.with_root_certificates(roots).with_no_client_auth();
     if protocol == Protocol::Quic {
         config.alpn_protocols = vec![QUIC_ALPN.to_vec()];
@@ -34,7 +41,7 @@ pub fn edge_client_config(protocol: Protocol) -> Arc<ClientConfig> {
     Arc::new(config)
 }
 
-pub fn http2_server_name() -> ServerName<'static> {
+pub(crate) fn http2_server_name() -> ServerName<'static> {
     ServerName::try_from(HTTP2_SERVER_NAME).expect("invariant: the edge SNI constant is a valid DNS name")
 }
 

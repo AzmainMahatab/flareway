@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod backend;
 pub mod broker;
 pub mod carrier;
 pub mod cookies;
@@ -11,6 +12,7 @@ pub mod pkce;
 pub mod recipient;
 pub mod secret;
 
+pub use backend::{http_client_builder, tls_provider};
 pub use recipient::MailRule;
 pub use secret::Secret;
 
@@ -70,6 +72,8 @@ pub enum AuthError {
     Network(#[from] reqwest::Error),
     #[error("invalid broker response: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("the platform's TLS trust store cannot be used: {0}")]
+    Tls(#[from] rustls::Error),
     #[error("randomness unavailable: {0}")]
     Random(#[from] getrandom::Error),
     #[error("authentication request body is too large")]

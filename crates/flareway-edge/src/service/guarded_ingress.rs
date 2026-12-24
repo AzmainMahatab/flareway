@@ -561,7 +561,7 @@ fn error_response(error: &AuthError) -> Response<Bytes> {
         AuthError::Capacity => StatusCode::TOO_MANY_REQUESTS,
         AuthError::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         AuthError::Network(_) | AuthError::Json(_) | AuthError::Key => StatusCode::SERVICE_UNAVAILABLE,
-        AuthError::Random(_) | AuthError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        AuthError::Random(_) | AuthError::Io(_) | AuthError::Tls(_) => StatusCode::INTERNAL_SERVER_ERROR,
         AuthError::Invalid(_)
         | AuthError::Crypto(_)
         | AuthError::Pending

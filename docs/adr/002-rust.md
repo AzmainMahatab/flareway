@@ -10,7 +10,7 @@ Both ends must be trivial to install. The connector is a long-running daemon.
 ## Decision
 
 - Rust, on the current stable toolchain.
-- tokio, rustls (aws-lc-rs, post-quantum key exchange preferred) and h2.
+- tokio, rustls (aws-lc-rs by default, post-quantum key exchange preferred; see [ADR 016](016-selectable-crypto-backend.md)) and h2.
 - hyper for the origin client.
 - tokio-tungstenite for WebSockets.
 - The generated `capnp` codec.

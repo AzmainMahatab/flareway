@@ -29,7 +29,8 @@ async fn live_quic_graceful_shutdown_and_credential_reuse() {
 }
 
 async fn credential_reuse(protocol: ProtocolMode) {
-    let http = reqwest::Client::builder().timeout(STARTUP_DEADLINE).build().expect("HTTP client");
+    let http =
+        flareway_auth::http_client_builder().expect("TLS").timeout(STARTUP_DEADLINE).build().expect("HTTP client");
     let quick = quick::provision(&http, quick::AuthMode::Public).await.expect("provisioned quick tunnel");
     run_lifetime(quick.credentials.clone(), protocol).await;
     run_lifetime(quick.credentials, protocol).await;

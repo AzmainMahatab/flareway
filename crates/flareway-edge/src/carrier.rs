@@ -31,6 +31,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_util::sync::CancellationToken;
 
+use crate::tls::crypto_provider;
+
 // Why: cloudflared pings every 9/10 of its 60 s pong wait (`websocket/connection.go`); idle SSH sessions through
 // the edge and the relay Worker stay open with this cadence (verified for 6+ minutes idle).
 const PING_PERIOD: Duration = Duration::from_secs(54);
@@ -229,9 +231,9 @@ fn handshake_request(
 
 fn public_tls_config() -> Arc<ClientConfig> {
     let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    let config = ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
-        .expect("invariant: AWS-LC supports default TLS versions")
+        .expect("invariant: the crypto backend supports default TLS versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
     Arc::new(config)

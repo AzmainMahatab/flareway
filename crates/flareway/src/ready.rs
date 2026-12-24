@@ -84,7 +84,7 @@ impl Streak {
 fn probe_client(lookup: Lookup) -> Result<reqwest::Client> {
     // Why: the stability window was measured with a new connection per probe; pooling would keep probing one
     // connection's route and could hide a colo that has not converged yet.
-    let mut client = reqwest::Client::builder()
+    let mut client = flareway_auth::http_client_builder()?
         .timeout(PROBE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(0);
