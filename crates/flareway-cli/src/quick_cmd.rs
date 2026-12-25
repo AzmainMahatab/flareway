@@ -48,7 +48,7 @@ async fn run_command(args: QuickArgs, shutdown: CancellationToken) -> anyhow::Re
         let http = http_client()?;
         let Some(quick) = session::unless_cancelled(&shutdown, async {
             retry::transient("provisioning a quick tunnel", EdgeError::is_transient_api_failure, || {
-                quick::provision(&http, quick::AuthMode::Public)
+                quick::provision(&http, quick::QUICK_TUNNEL_API, quick::AuthMode::Public)
             })
             .await
             .context("provisioning a quick tunnel")
@@ -60,8 +60,8 @@ async fn run_command(args: QuickArgs, shutdown: CancellationToken) -> anyhow::Re
         info!(hostname = %quick.hostname, "quick tunnel provisioned");
         let public_url: http::Uri = quick.url().parse().context("quick tunnel URL")?;
         health.set_public_url(public_url.to_string());
-        let credentials = quick.credentials.clone();
-        session::run(credentials, ingress, transport, &health, shutdown, move || async move {
+        let config = transport.tunnel_config(quick.credentials.clone(), ingress, quick.hostname.as_str());
+        session::run(config, &health, shutdown, move || async move {
             wait_until_ready(&quick.hostname, Lookup::Cloudflare, READY_DEADLINE).await?;
             for line in args.expose.announcement(&public_url, AnnouncementSecrets::default(), e2e_pubkey.as_ref())? {
                 // Why: URL and SSH announcements are the command's data output, separate from diagnostics.

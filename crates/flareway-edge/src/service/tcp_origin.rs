@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use flareway_auth::CLIENT_IP_HEADER;
-use flareway_auth::carrier::{CarrierIdentity, CarrierRoute, TokenId};
+use flareway_auth::carrier::{CarrierIdentity, CarrierRoute};
 use flareway_auth::noise::{E2E_SUBPROTOCOL, NoisePrivateKey};
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use tokio::net::TcpStream;
@@ -15,11 +15,12 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
-use super::sessions::{AUDIT_TARGET, ActiveSessionGuard, SessionRegistry};
+use super::audit::{CarrierAudit, SessionEnd};
+use super::sessions::{ActiveSessionGuard, SessionRegistry};
 use super::{CONNECT_TIMEOUT, EdgeRequest, Exchange, respond_with_status};
-use crate::carrier;
+use crate::carrier::{self, PipeStats};
 use crate::transport::duplex;
 
 /// A local TCP service (`sshd` or a named `--tcp` target), addressed as `host:port`.
@@ -75,8 +76,16 @@ impl TcpOrigin {
             req.request.extensions().get::<CarrierIdentity>().cloned().unwrap_or_else(CarrierIdentity::public);
         let client_ip =
             req.request.headers().get(CLIENT_IP_HEADER).and_then(|value| value.to_str().ok()).map(str::to_owned);
+        let tunnel = Arc::clone(&req.tunnel);
+        let audit = CarrierAudit {
+            tunnel: &tunnel,
+            route: &self.route,
+            origin: &self.address,
+            identity: &identity,
+            client_ip: client_ip.as_deref(),
+        };
         if self.e2e.is_some() && !requests_subprotocol(req.request.headers(), E2E_SUBPROTOCOL) {
-            audit_denied(&self.route, &self.address, &identity, client_ip.as_deref(), "e2e_required");
+            audit.denied("e2e_required");
             return respond_with_status(req.respond, StatusCode::BAD_REQUEST).await;
         }
 
@@ -84,7 +93,7 @@ impl TcpOrigin {
             Some(registry) => match registry.register_if_permitted(self.route.clone(), identity.clone()) {
                 Ok((guard, cancel)) => (Some(guard), cancel),
                 Err(reason) => {
-                    audit_denied(&self.route, &self.address, &identity, client_ip.as_deref(), reason);
+                    audit.denied(reason);
                     return respond_with_status(req.respond, StatusCode::FORBIDDEN).await;
                 }
             },
@@ -94,7 +103,7 @@ impl TcpOrigin {
         let connected = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                audit_denied(&self.route, &self.address, &identity, client_ip.as_deref(), "revoked_before_origin_connect");
+                audit.denied("revoked_before_origin_connect");
                 return respond_with_status(req.respond, StatusCode::FORBIDDEN).await;
             }
             dial = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&self.address)) => dial,
@@ -113,7 +122,7 @@ impl TcpOrigin {
         if let Err(err) = tcp.set_nodelay(true) {
             debug!(%err, "could not disable Nagle on the origin socket");
         }
-        self.handshake_and_pipe(req, tcp, accept, &identity, client_ip.as_deref(), cancel).await;
+        self.handshake_and_pipe(req, tcp, accept, audit, cancel).await;
     }
 
     async fn handshake_and_pipe(
@@ -121,8 +130,7 @@ impl TcpOrigin {
         req: EdgeRequest,
         tcp: TcpStream,
         accept: HeaderValue,
-        identity: &CarrierIdentity,
-        client_ip: Option<&str>,
+        audit: CarrierAudit<'_>,
         cancel: CancellationToken,
     ) {
         let respond = req.respond;
@@ -137,17 +145,16 @@ impl TcpOrigin {
 
         let recv = req.request.into_body();
         let mut socket = WebSocketStream::from_raw_socket(duplex(recv, send), Role::Server, None).await;
-        let Some(transport) = self.complete_e2e_handshake(&mut socket, identity, client_ip, &cancel).await else {
+        let Some(transport) = self.complete_e2e_handshake(&mut socket, audit, &cancel).await else {
             return;
         };
-        pipe_upgraded_session(&self.address, &self.route, socket, tcp, transport, identity, client_ip, cancel).await;
+        pipe_upgraded_session(socket, tcp, transport, audit, cancel).await;
     }
 
     async fn complete_e2e_handshake<S>(
         &self,
         socket: &mut WebSocketStream<S>,
-        identity: &CarrierIdentity,
-        client_ip: Option<&str>,
+        audit: CarrierAudit<'_>,
         cancel: &CancellationToken,
     ) -> Option<Option<flareway_auth::noise::NoiseTransport>>
     where
@@ -160,45 +167,24 @@ impl TcpOrigin {
                 let reason =
                     if cancel.is_cancelled() { "revoked_during_e2e_handshake" } else { "e2e_handshake_failed" };
                 debug!(%err, origin = %self.address, "E2E handshake failed");
-                audit_denied(&self.route, &self.address, identity, client_ip, reason);
+                audit.denied(reason);
                 None
             }
         }
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "preserves structured audit context alongside connected streams")]
 async fn pipe_upgraded_session<S>(
-    address: &str,
-    route: &CarrierRoute,
     socket: WebSocketStream<S>,
     tcp: TcpStream,
     transport: Option<flareway_auth::noise::NoiseTransport>,
-    identity: &CarrierIdentity,
-    client_ip: Option<&str>,
+    audit: CarrierAudit<'_>,
     cancel: CancellationToken,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let route_label = route.label();
-    let jti = identity.jti.as_ref().map_or("-", TokenId::as_str);
-    let kid = identity.kid.as_deref().unwrap_or("-");
-    let ip = client_ip.unwrap_or("-");
     let e2e = transport.is_some();
-    info!(
-        target: AUDIT_TARGET,
-        event = "carrier_connect",
-        route = %route_label,
-        origin = %address,
-        sub = %identity.sub_label(),
-        auth = identity.auth.as_str(),
-        jti,
-        kid,
-        client_ip = ip,
-        e2e,
-        "carrier session opened"
-    );
-
+    audit.opened(e2e);
     let started = Instant::now();
     let (tcp_read, tcp_write) = tcp.into_split();
     let result = match transport {
@@ -207,53 +193,18 @@ async fn pipe_upgraded_session<S>(
         }
         None => carrier::pipe_cancellable(socket, tcp_read, tcp_write, cancel.clone()).await,
     };
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (bytes_in, bytes_out, outcome) = match result {
-        Ok(stats) => (stats.bytes_in, stats.bytes_out, if stats.cancelled { "revoked" } else { "closed" }),
+    let duration = started.elapsed();
+    let (stats, outcome) = match result {
+        Ok(stats) => {
+            let outcome = if stats.cancelled { "revoked" } else { "closed" };
+            (stats, outcome)
+        }
         Err(err) => {
-            debug!(%err, origin = %address, "TCP-over-WebSocket session ended with an error");
-            (0, 0, if cancel.is_cancelled() { "revoked" } else { "error" })
+            debug!(%err, origin = audit.origin, "TCP-over-WebSocket session ended with an error");
+            (PipeStats::default(), if cancel.is_cancelled() { "revoked" } else { "error" })
         }
     };
-    info!(
-        target: AUDIT_TARGET,
-        event = "carrier_disconnect",
-        route = %route_label,
-        origin = %address,
-        sub = %identity.sub_label(),
-        auth = identity.auth.as_str(),
-        jti,
-        kid,
-        client_ip = ip,
-        e2e,
-        duration_ms,
-        bytes_in,
-        bytes_out,
-        outcome,
-        "carrier session closed"
-    );
-}
-
-pub(super) fn audit_denied(
-    route: &CarrierRoute,
-    origin: &str,
-    identity: &CarrierIdentity,
-    client_ip: Option<&str>,
-    reason: &str,
-) {
-    warn!(
-        target: AUDIT_TARGET,
-        event = "carrier_denied",
-        route = %route.label(),
-        origin,
-        sub = %identity.sub_label(),
-        auth = identity.auth.as_str(),
-        jti = identity.jti.as_ref().map_or("-", TokenId::as_str),
-        kid = identity.kid.as_deref().unwrap_or("-"),
-        client_ip = client_ip.unwrap_or("-"),
-        reason,
-        "carrier request denied"
-    );
+    audit.closed(e2e, &SessionEnd { duration, stats, outcome });
 }
 
 fn requests_subprotocol(headers: &HeaderMap, expected: &str) -> bool {
@@ -340,7 +291,9 @@ mod tests {
                 let request = request.map(crate::transport::EdgeBody::http2);
                 let respond = crate::transport::EdgeResponder::Http2(respond);
                 tokio::spawn(async move {
-                    origin.serve(EdgeRequest { exchange: Exchange::WebSocket, request, respond }).await;
+                    origin
+                        .serve(EdgeRequest { exchange: Exchange::WebSocket, request, respond, tunnel: "test".into() })
+                        .await;
                 });
             }
             while let Some(next) = connection.accept().await {
@@ -467,7 +420,9 @@ mod tests {
                 let respond = crate::transport::EdgeResponder::Http2(respond);
                 let origin = origin.clone();
                 tokio::spawn(async move {
-                    origin.serve(EdgeRequest { exchange: Exchange::WebSocket, request, respond }).await;
+                    origin
+                        .serve(EdgeRequest { exchange: Exchange::WebSocket, request, respond, tunnel: "test".into() })
+                        .await;
                 });
             }
         });

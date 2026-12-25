@@ -1,6 +1,6 @@
 //! Listing and deleting the relay Workers deployed to a Cloudflare account.
 
-use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use flareway_relay::api::{ApiError, CloudflareApi, Credentials};
 use flareway_relay::worker::Relay;
@@ -51,14 +51,14 @@ async fn list(relay: &Relay) -> Result<Vec<DeployedWorker>> {
 async fn cleanup(relay: &Relay, name: &WorkerName, check: OwnershipCheck) -> Result<Cleanup> {
     // Why: each attempt lists the Workers first, so a retry after an unanswered delete sees the absence and succeeds;
     // remembering that the Worker was there keeps that retry from reporting that nothing was deleted.
-    let found = Cell::new(false);
+    let found = AtomicBool::new(false);
     retry::transient("deleting the relay Worker", ApiError::is_transient, || async {
         let Some(worker) = relay.find_deletable(name, check).await? else { return Ok(()) };
-        found.set(true);
+        found.store(true, Ordering::Relaxed);
         worker.delete().await
     })
     .await?;
-    Ok(if found.get() { Cleanup::Deleted } else { Cleanup::AlreadyAbsent })
+    Ok(if found.into_inner() { Cleanup::Deleted } else { Cleanup::AlreadyAbsent })
 }
 
 #[cfg(test)]
@@ -176,8 +176,10 @@ mod tests {
     #[tokio::test]
     async fn cleanup_of_an_absent_worker_succeeds_without_a_delete_request() {
         let cloudflare = FakeCloudflare::start(vec![Reply::Json(200, NO_WORKERS)]).await;
-        let outcome = cleanup(&cloudflare.relay, &box_name(), OwnershipCheck::RequireTag).await.expect("absent");
-        assert_eq!(outcome, Cleanup::AlreadyAbsent);
+        let relay = cloudflare.relay.clone();
+        // Spawned, because embedders run cleanups in tasks of their own.
+        let outcome = tokio::spawn(async move { cleanup(&relay, &box_name(), OwnershipCheck::RequireTag).await });
+        assert_eq!(outcome.await.expect("task").expect("absent"), Cleanup::AlreadyAbsent);
         assert_eq!(cloudflare.requests().await, [LIST]);
     }
 

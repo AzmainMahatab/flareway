@@ -83,6 +83,22 @@ pins a current stable `workerd` because stable Miniflare bundles a binary older 
 The controller accepts `--protocol auto|quic|http2`. In public HTTP modes it also checks byte-identical 2 MiB
 fixed-length and chunked uploads/responses, HEAD semantics, and text/binary application WebSockets.
 
+### Android
+
+`tools/probes/android` is an app without Java code, so nothing in it can give the library a `Context`. It serves a quick
+and a fixed tunnel, proxies an HTTPS origin, signs in and deletes its own `flareway-test-` Worker, while the script checks
+the public URLs from this machine. It needs the Android SDK and NDK, `cargo-ndk`, `JAVA_HOME` and a running x86_64
+emulator:
+
+```sh
+uv run tools/probes/android/run.py --token-file PATH_TO_TOKEN_FILE
+```
+
+It sends no email: it answers the login with an invented code, which the relay must refuse. To sign in for real, add
+`--email YOUR_AUTHORIZED_EMAIL`, open the printed address on the same machine and enter the emailed code.
+
+### Broker login
+
 For the real broker login, add `--browser-email YOUR_AUTHORIZED_EMAIL`. Once the fixture is ready,
 `browser-login.json` in its log directory contains the test URL. Open it in a browser, enter the email code, and
 leave the browser at the returned test page. The fixture waits up to eight minutes for that authenticated origin

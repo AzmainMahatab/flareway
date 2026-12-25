@@ -7,9 +7,6 @@ use std::sync::{Arc, Mutex};
 use flareway_auth::carrier::{AccessPolicy, CarrierAuthKind, CarrierIdentity, CarrierRoute, Subject};
 use tokio_util::sync::CancellationToken;
 
-/// Dedicated tracing target routed into the connector's rotating JSONL audit log.
-pub const AUDIT_TARGET: &str = "flareway::audit";
-
 #[derive(Default)]
 struct RegistryState {
     policy: Option<AccessPolicy>,

@@ -11,10 +11,12 @@ pub mod noise;
 pub mod pkce;
 pub mod recipient;
 pub mod secret;
+mod tls;
 
-pub use backend::{http_client_builder, tls_provider};
+pub use backend::tls_provider;
 pub use recipient::MailRule;
 pub use secret::Secret;
+pub use tls::{client_tls_config, http_client_builder};
 
 pub const CALLBACK_PATH: &str = "/.cloudflared/qt-auth/callback";
 pub const FINISH_PATH: &str = "/.flareway/auth/finish";

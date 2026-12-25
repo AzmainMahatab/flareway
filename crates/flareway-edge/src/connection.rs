@@ -48,6 +48,7 @@ pub(crate) struct Connector {
     pub credentials: Arc<TunnelCredentials>,
     pub identity: Arc<ClientIdentity>,
     pub ingress: Arc<Ingress>,
+    pub hostname: Arc<str>,
     pub active_quic: Arc<AtomicUsize>,
 }
 
@@ -215,11 +216,13 @@ impl Connector {
             }
             EdgeStream::Request(asked) => {
                 let ingress = Arc::clone(&self.ingress);
+                let tunnel = Arc::clone(&self.hostname);
                 streams.spawn(async move {
                     let request = EdgeRequest {
                         exchange: asked.exchange,
                         request: asked.request.map(EdgeBody::http2),
                         respond: EdgeResponder::Http2(asked.respond),
+                        tunnel,
                     };
                     ingress.resolve(request.request.uri().path()).serve(request).await;
                 });
@@ -292,7 +295,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let edge = listener.local_addr().expect("address");
         let connector = Connector {
-            tls: crate::tls::edge_client_config(Protocol::Http2),
+            tls: crate::tls::edge_client_config(Protocol::Http2, &[]).expect("TLS"),
             protocol: Protocol::Http2,
             credentials: Arc::new(TunnelCredentials {
                 account_tag: "test".into(),
@@ -301,6 +304,7 @@ mod tests {
             }),
             identity: Arc::new(identity_of_this_process()),
             ingress: Arc::new(Ingress::default()),
+            hostname: "test".into(),
             active_quic: Arc::new(AtomicUsize::new(0)),
         };
         let shutdown = CancellationToken::new();

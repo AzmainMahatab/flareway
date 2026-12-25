@@ -1,8 +1,6 @@
 //! Tunnel session driver: coordinates the edge supervisor, publish future, health tracker, and cancellation.
 
 use flareway_edge::EdgeError;
-use flareway_edge::credentials::TunnelCredentials;
-use flareway_edge::ingress::Ingress;
 use flareway_edge::tunnel::{self, TunnelConfig, TunnelEvent};
 use futures_util::future::OptionFuture;
 use tokio::sync::mpsc;
@@ -10,7 +8,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::Error;
 use crate::health::HealthHandle;
-use crate::transport::EdgeTransport;
 
 /// Outcome error of a single tunnel session attempt.
 #[derive(Debug, thiserror::Error)]
@@ -46,9 +43,7 @@ pub async fn unless_cancelled<T, E>(
 
 /// Runs one tunnel lifetime against Cloudflare's edge, invoking `publish` once after the first connection registers.
 pub async fn run<E, F, Fut>(
-    credentials: TunnelCredentials,
-    ingress: Ingress,
-    transport: EdgeTransport,
+    config: TunnelConfig,
     health: &HealthHandle,
     shutdown: CancellationToken,
     publish: F,
@@ -59,9 +54,6 @@ where
 {
     let (events_tx, events) = mpsc::unbounded_channel();
     let stop = shutdown.child_token();
-    let mut config = TunnelConfig::new(credentials, ingress);
-    config.protocol = transport.protocol;
-    config.ip_version = transport.ip_version;
     health.mark_connecting();
     let tunnel = tunnel::run(config, events_tx, stop.clone());
     drive(tunnel, events, health, stop, publish).await
@@ -138,6 +130,7 @@ where
 mod tests {
     use super::*;
     use crate::health::{HealthMeta, HealthPhase};
+    use crate::transport::EdgeTransport;
     use flareway_edge::ProtocolError;
     use std::cell::Cell;
 

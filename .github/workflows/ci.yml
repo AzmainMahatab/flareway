@@ -131,6 +131,42 @@ jobs:
       - name: Build for wasm
         run: cargo build --locked -p flareway-protocol --target wasm32-unknown-unknown
 
+  android:
+    name: Lint for Android
+    if: github.event_name == 'pull_request' || github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      ANDROID_TARGET: aarch64-linux-android
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain
+        run: |
+          rustup toolchain install
+          rustup target add "$ANDROID_TARGET"
+
+      - name: Restore Build Cache
+        uses: Swatinem/rust-cache@v2
+
+      # `ring` compiles C code, so the lint needs the runner image's NDK compiler.
+      - name: Select the NDK compiler
+        run: |
+          tools="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$tools/aarch64-linux-android28-clang"
+          echo "CC_aarch64_linux_android=$tools/aarch64-linux-android28-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$tools/llvm-ar" >> "$GITHUB_ENV"
+
+      - name: Library
+        run: cargo clippy --locked -p flareway-auth -p flareway-edge -p flareway-relay -p flareway --no-default-features --features flareway/ring,flareway/relay --target "$ANDROID_TARGET" -- -D warnings
+
+      - name: Probe app
+        working-directory: tools/probes/android
+        run: cargo clippy --locked --target "$ANDROID_TARGET" -- -D warnings
+
   worker:
     name: Worker runtime
     if: github.event_name == 'pull_request' || github.actor == github.repository_owner

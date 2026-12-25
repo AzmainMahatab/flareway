@@ -14,6 +14,7 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use crate::endpoints::CloudflareEndpoints;
 use crate::error::{Error, Result};
 use crate::health::{HealthHandle, HealthMeta, HealthSnapshot};
 use crate::origin::{HttpRoute, RouteSet, parse_prefixed_http_route};
@@ -59,6 +60,8 @@ pub struct QuickTunnelBuilder {
     transport: EdgeTransport,
     ready_deadline: Option<Duration>,
     http: Option<reqwest::Client>,
+    endpoints: CloudflareEndpoints,
+    health: Option<HealthHandle>,
 }
 
 impl Default for QuickTunnelBuilder {
@@ -76,6 +79,8 @@ impl QuickTunnelBuilder {
             transport: EdgeTransport { protocol: ProtocolMode::Auto, ip_version: IpVersion::Auto },
             ready_deadline: Some(READY_DEADLINE),
             http: None,
+            endpoints: CloudflareEndpoints::cloudflare(),
+            health: None,
         }
     }
 
@@ -168,6 +173,20 @@ impl QuickTunnelBuilder {
         self
     }
 
+    /// Reports into an existing handle, whose subscribers then also see the phases before the tunnel is live.
+    #[must_use]
+    pub fn health_handle(mut self, health: HealthHandle) -> Self {
+        self.health = Some(health);
+        self
+    }
+
+    /// Talks to `endpoints` instead of Cloudflare's servers.
+    #[must_use]
+    pub fn endpoints(mut self, endpoints: CloudflareEndpoints) -> Self {
+        self.endpoints = endpoints;
+        self
+    }
+
     /// Validates configuration, provisions a quick tunnel, waits until live, and returns a running [`TunnelHandle`].
     pub async fn start(self, shutdown: CancellationToken) -> Result<TunnelHandle> {
         self.routes.validate()?;
@@ -180,7 +199,7 @@ impl QuickTunnelBuilder {
         };
         let Some(quick) = session::unless_cancelled(&shutdown, async {
             retry::transient("provisioning a quick tunnel", EdgeError::is_transient_api_failure, || {
-                quick::provision(&http, AuthMode::Public)
+                quick::provision(&http, self.endpoints.quick_api(), AuthMode::Public)
             })
             .await
             .map_err(Error::from)
@@ -195,7 +214,7 @@ impl QuickTunnelBuilder {
             .parse()
             .map_err(|_| Error::InvalidConfig(format!("invalid quick tunnel URL: {}", quick.url())))?;
         let hostname = quick.hostname.clone();
-        let health = HealthHandle::detached(HealthMeta::quick(self.transport));
+        let health = self.health.unwrap_or_else(|| HealthHandle::detached(HealthMeta::quick(self.transport)));
         health.set_public_url(url.to_string());
 
         let stop = shutdown.child_token();
@@ -204,13 +223,13 @@ impl QuickTunnelBuilder {
         let task_stop = stop.clone();
         let task_hostname = hostname.clone();
         let ready_deadline = self.ready_deadline;
-        let transport = self.transport;
-        let credentials = quick.credentials;
+        let mut config = self.transport.tunnel_config(quick.credentials, ingress, hostname.as_str());
+        config.edge = self.endpoints.edge;
 
         let task = tokio::spawn(async move {
             let _stopping = task_stop.clone().drop_guard();
             let mut ready_tx = Some(ready_tx);
-            let outcome = session::run(credentials, ingress, transport, &task_health, task_stop, move || async move {
+            let outcome = session::run(config, &task_health, task_stop, move || async move {
                 if let Some(deadline) = ready_deadline {
                     wait_until_ready(&task_hostname, Lookup::Cloudflare, deadline).await?;
                 }

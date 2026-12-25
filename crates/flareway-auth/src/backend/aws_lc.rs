@@ -6,7 +6,6 @@ use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, ParsedPublicKey};
 use rustls::crypto::CryptoProvider;
 
 use super::Rejected;
-use crate::AuthError;
 
 pub(crate) struct Ed25519Pair(Ed25519KeyPair);
 
@@ -44,9 +43,4 @@ pub(crate) const fn prepare_jwt() {}
 #[must_use]
 pub fn tls_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
-}
-
-/// Starts an HTTP client that verifies servers with the operating system's trust store.
-pub fn http_client_builder() -> Result<reqwest::ClientBuilder, AuthError> {
-    Ok(reqwest::Client::builder())
 }

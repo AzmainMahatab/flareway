@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod carrier;
+pub mod endpoints;
 pub mod error;
 pub mod health;
 pub mod login;
@@ -43,6 +44,7 @@ pub use flareway_edge as edge;
 pub use flareway_relay as relay;
 
 pub use carrier::{CarrierConnection, CarrierDialer, TcpForwarder, TcpForwarderBuilder};
+pub use endpoints::CloudflareEndpoints;
 pub use error::{Error, Result};
 pub use flareway_edge::carrier::CarrierStream;
 pub use flareway_edge::service::AUDIT_TARGET;

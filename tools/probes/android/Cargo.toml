@@ -1,0 +1,24 @@
+# Its own workspace: it builds only for Android and needs `unsafe` for the entry point the system calls.
+[workspace]
+
+[package]
+name = "flareway-android-probe"
+description = "An Android app without Java code that serves flareway tunnels and signs in"
+version = "0.0.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+name = "flareway_probe"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1.0.105"
+flareway = { path = "../../../crates/flareway", default-features = false, features = ["ring", "relay"] }
+ndk-sys = "0.6.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["io-util", "net", "rt-multi-thread", "time"] }
+tokio-util = "0.7.20"
+tracing-subscriber = "0.3.24"

@@ -31,7 +31,9 @@ async fn live_quic_graceful_shutdown_and_credential_reuse() {
 async fn credential_reuse(protocol: ProtocolMode) {
     let http =
         flareway_auth::http_client_builder().expect("TLS").timeout(STARTUP_DEADLINE).build().expect("HTTP client");
-    let quick = quick::provision(&http, quick::AuthMode::Public).await.expect("provisioned quick tunnel");
+    let quick = quick::provision(&http, quick::QUICK_TUNNEL_API, quick::AuthMode::Public)
+        .await
+        .expect("provisioned quick tunnel");
     run_lifetime(quick.credentials.clone(), protocol).await;
     run_lifetime(quick.credentials, protocol).await;
 }
@@ -40,7 +42,7 @@ async fn run_lifetime(credentials: TunnelCredentials, protocol: ProtocolMode) {
     let shutdown = CancellationToken::new();
     let _cancel_on_exit = shutdown.clone().drop_guard();
     let (tx, mut events) = mpsc::unbounded_channel();
-    let mut config = TunnelConfig::new(credentials, Ingress::default());
+    let mut config = TunnelConfig::new(credentials, Ingress::default(), "test");
     config.protocol = protocol;
     let running = tunnel::run(config, tx, shutdown.clone());
     tokio::pin!(running);

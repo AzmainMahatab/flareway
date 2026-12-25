@@ -49,8 +49,8 @@ the prior deployment checkpoint until remote upload succeeds, while keeping acti
 transient API failures). Invalid edits warn and retain the last valid policy.
 
 `serve` and `quick` route `flareway::audit` tracing events (`carrier_connect`, `carrier_disconnect` with duration, byte
-counts and `closed`/`revoked`/`error` outcome, and `carrier_denied`) into daily rotating JSONL `audit.log.<UTC-date>`
-files under `--log-dir`, bound by `--log-retain`.
+counts and `closed`/`revoked`/`error` outcome, and `carrier_denied`), each with the tunnel's public hostname, into
+daily rotating JSONL `audit.log.<UTC-date>` files under `--log-dir`, bound by `--log-retain`.
 
 ## Consequences and limits
 

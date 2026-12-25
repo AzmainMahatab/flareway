@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use flareway_auth::carrier::{CarrierAuthKind, CarrierIdentity, CarrierSigningKey};
 use flareway_edge::ProtocolError;
+use flareway_edge::credentials::TunnelCredentials;
 use flareway_edge::tunnel::{Protocol, TunnelEvent};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -181,9 +182,7 @@ impl TunnelNetwork for ScriptedNetwork {
 
     async fn serve<F, Fut>(
         &self,
-        credentials: TunnelCredentials,
-        _ingress: Ingress,
-        _transport: EdgeTransport,
+        config: TunnelConfig,
         health: &HealthHandle,
         stop: CancellationToken,
         publish: F,
@@ -193,8 +192,9 @@ impl TunnelNetwork for ScriptedNetwork {
         Fut: Future<Output = Result<()>> + Send,
     {
         let (events, events_rx) = mpsc::unbounded_channel();
+        assert_eq!(&*config.hostname, "box.alice.workers.dev", "audit events name the relay, not the tunnel behind it");
         let (end, ended) = oneshot::channel();
-        self.sessions.send(EdgeSession { tunnel: credentials.account_tag, events, end }).expect("test runs");
+        self.sessions.send(EdgeSession { tunnel: config.credentials.account_tag, events, end }).expect("test runs");
         let stop = stop.child_token();
         let tunnel = async {
             tokio::select! {

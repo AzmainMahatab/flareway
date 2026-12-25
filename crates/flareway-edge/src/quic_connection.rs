@@ -251,7 +251,7 @@ pub(crate) async fn serve(
             next = transport.connection.accept_bi(), if !edge_closed => match next {
                 Ok((send, recv)) => {
                     let ingress = Arc::clone(&connector.ingress);
-                    streams.spawn(serve_stream(send, recv, ingress));
+                    streams.spawn(serve_stream(send, recv, ingress, Arc::clone(&connector.hostname)));
                 }
                 Err(err) if draining => { debug!(%err, "QUIC edge closed while draining"); edge_closed = true; }
                 Err(err) => return Err(err.into()),
@@ -264,6 +264,7 @@ async fn serve_stream(
     send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     ingress: Arc<Ingress>,
+    tunnel: Arc<str>,
 ) -> Result<(), EdgeError> {
     let mut send = QuicWriter::new(send);
     let head = timeout(REGISTRATION_TIMEOUT, async {
@@ -287,7 +288,7 @@ async fn serve_stream(
         Connect::Http { exchange, request } => {
             let respond = EdgeResponder::Quic(send);
             let request = request.map(|()| EdgeBody::quic(recv));
-            ingress.resolve(request.uri().path()).serve(EdgeRequest { exchange, request, respond }).await;
+            ingress.resolve(request.uri().path()).serve(EdgeRequest { exchange, request, respond, tunnel }).await;
         }
     }
     Ok(())
@@ -305,7 +306,7 @@ mod tests {
     async fn shutdown_cancels_an_in_progress_quic_handshake() {
         let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("listener");
         let connector = Connector {
-            tls: edge_client_config(Protocol::Quic),
+            tls: edge_client_config(Protocol::Quic, &[]).expect("TLS"),
             protocol: Protocol::Quic,
             credentials: Arc::new(TunnelCredentials {
                 account_tag: "test".into(),
@@ -314,6 +315,7 @@ mod tests {
             }),
             identity: Arc::new(identity_of_this_process()),
             ingress: Arc::new(Ingress::default()),
+            hostname: "test".into(),
             active_quic: Arc::new(AtomicUsize::new(0)),
         };
         let dial = Dial { conn_index: 0, edge: listener.local_addr().expect("address"), previous_attempts: 0 };

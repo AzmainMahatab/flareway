@@ -80,6 +80,8 @@
 - **Shell completions and manual page:** `flareway completions SHELL` and `flareway man`, generated from the CLI.
 - **Post-quantum TLS** to the edge (X25519MLKEM768 is preferred), with the default `aws-lc-rs` backend. Library users can choose `ring` instead, which
   has no post-quantum key exchange.
+- **Android apps:** the library serves tunnels and signs in by email inside an app without an Android `Context`
+  ([ADR 017](docs/adr/017-android-without-a-context.md)).
 - **Automation definitions:** CI, weekly upstream drift/live-edge checks, and release archives/checksums are supplied
   in `.github/workflows/`, with Linux, macOS and Windows CI plus Linux and macOS live runtime verification proven; see [docs/CI.md](docs/CI.md).
 

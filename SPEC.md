@@ -296,7 +296,7 @@ non-blockingly and releases it at once.
 - **File directory:** `--log-dir` / `FLAREWAY_LOG_DIR`, default `<state-root>/logs`.
 - **Rotation:** daily files named `<command>.log.<UTC-date>`. `serve` and `quick` also write daily JSONL files named
   `audit.log.<UTC-date>` capturing structured `flareway::audit` events (`carrier_connect`, `carrier_disconnect`,
-  `carrier_denied`, `carrier_token_issued`). `--log-retain` / `FLAREWAY_LOG_RETAIN` retains at most that many matching files per stream
+  `carrier_denied`, `carrier_token_issued`), each naming its tunnel's public hostname in `tunnel`. `--log-retain` / `FLAREWAY_LOG_RETAIN` retains at most that many matching files per stream
   (default 7, minimum 1). There is no per-file byte limit.
 - Invalid configuration or file IO errors fail explicitly. Announcements (`serve`/`quick`/`forward`) and `proxy`'s
   carrier bytes are stdout data output; runtime diagnostics use the logger and runtime failures exit non-zero.
@@ -305,7 +305,8 @@ non-blockingly and releases it at once.
 
 Each connection resolves the edge addresses before its first dial, querying `_v2-origintunneld._tcp.argotunnel.com`
 through the system resolver and automatically falling back to Cloudflare DNS-over-TLS (`cloudflare-dns.com:853`, 15 s
-timeout) if system DNS fails. A discovery failure at startup is retried with
+timeout) if system DNS fails. On Android, whose system resolvers need a Java `Context`, it asks DNS-over-TLS first (5 s
+timeout) and falls back to plain DNS on the same resolvers. A discovery failure at startup is retried with
 reconnect backoff exactly like later rediscovery, so a connector started before the network is up waits for it
 instead of exiting. Each connection rotates through its assigned region's addresses. After one full cycle of failed registrations,
 it re-runs SRV and address discovery before its next dial. A successful registration resets this failure cycle.

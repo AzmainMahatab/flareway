@@ -19,9 +19,9 @@ pub(crate) use self::ring::{Ed25519Pair, prepare_jwt, verify_ed25519};
 pub(crate) use aws_lc::{Ed25519Pair, prepare_jwt, verify_ed25519};
 
 #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-pub use self::ring::{http_client_builder, tls_provider};
+pub use self::ring::tls_provider;
 #[cfg(feature = "aws-lc-rs")]
-pub use aws_lc::{http_client_builder, tls_provider};
+pub use aws_lc::tls_provider;
 
 /// The backend refused a key or an operation; the callers' typed errors say which one.
 #[derive(Debug)]

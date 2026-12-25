@@ -728,10 +728,15 @@ name = "flareway"
 version = "0.1.0"
 dependencies = [
  "backon",
+ "bytes",
+ "capnp",
  "flareway-auth",
  "flareway-edge",
+ "flareway-proto",
+ "flareway-protocol",
  "flareway-relay",
  "futures-util",
+ "h2",
  "hickory-resolver",
  "http",
  "rcgen",
@@ -746,6 +751,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "tracing-subscriber",
  "url",
 ]
 
@@ -773,6 +779,7 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+ "webpki-roots",
  "zeroize",
 ]
 
@@ -840,7 +847,6 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-pki-types",
- "rustls-platform-verifier",
  "serde",
  "serde_json",
  "serde_urlencoded",

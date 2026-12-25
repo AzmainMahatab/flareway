@@ -15,7 +15,7 @@ use flareway_protocol::credentials::TunnelCredentials;
 
 use crate::EdgeError;
 use crate::connection::{Connector, Dial, identity_of_this_process};
-use crate::discovery::{EdgeAddresses, IpFamily, IpVersion, discover};
+use crate::discovery::{EdgeAddresses, EdgeEndpoint, IpFamily, IpVersion, discover};
 use crate::ingress::Ingress;
 use crate::tls::edge_client_config;
 
@@ -62,20 +62,26 @@ pub enum TunnelEvent {
 pub struct TunnelConfig {
     pub credentials: TunnelCredentials,
     pub ingress: Ingress,
+    /// The tunnel's public hostname, which names it in audit events.
+    pub hostname: Arc<str>,
     pub ha_connections: u8,
     pub ip_version: IpVersion,
     pub protocol: ProtocolMode,
+    /// The edge to dial; `None` discovers Cloudflare's.
+    pub edge: Option<EdgeEndpoint>,
 }
 
 impl TunnelConfig {
     #[must_use]
-    pub fn new(credentials: TunnelCredentials, ingress: Ingress) -> Self {
+    pub fn new(credentials: TunnelCredentials, ingress: Ingress, hostname: impl Into<Arc<str>>) -> Self {
         Self {
             credentials,
             ingress,
+            hostname: hostname.into(),
             ha_connections: DEFAULT_HA_CONNECTIONS,
             ip_version: IpVersion::Auto,
             protocol: ProtocolMode::Auto,
+            edge: None,
         }
     }
 }
@@ -91,25 +97,31 @@ pub async fn run(
         return Err(EdgeError::InvalidConfig("at least one HA connection is required"));
     }
     let protocol = config.protocol.initial();
+    let extra_roots = config.edge.as_ref().map_or(&[][..], |edge| &edge.extra_roots);
     let active_quic = Arc::new(AtomicUsize::new(0));
     let connector = Arc::new(Connector {
-        tls: edge_client_config(protocol),
+        tls: edge_client_config(protocol, extra_roots)?,
         protocol,
         credentials: Arc::new(config.credentials),
         identity: Arc::new(identity_of_this_process()),
         ingress: Arc::new(config.ingress),
+        hostname: config.hostname,
         active_quic: Arc::clone(&active_quic),
     });
-    let fallback = (config.protocol == ProtocolMode::Auto).then(|| {
-        Arc::new(Connector {
-            tls: edge_client_config(Protocol::Http2),
+    let fallback = if config.protocol == ProtocolMode::Auto {
+        Some(Arc::new(Connector {
+            tls: edge_client_config(Protocol::Http2, extra_roots)?,
             protocol: Protocol::Http2,
             credentials: Arc::clone(&connector.credentials),
             identity: Arc::clone(&connector.identity),
             ingress: Arc::clone(&connector.ingress),
+            hostname: Arc::clone(&connector.hostname),
             active_quic: Arc::clone(&active_quic),
-        })
-    });
+        }))
+    } else {
+        None
+    };
+    let fixed_edge = config.edge.map(|edge| edge.addresses);
     let stop = shutdown.child_token();
     let mut connections = JoinSet::new();
     for conn_index in 0..config.ha_connections {
@@ -120,6 +132,7 @@ pub async fn run(
             quic_endpoint: crate::quic_connection::EndpointSlot::default(),
             policy: DialPolicy::undiscovered(conn_index, config.protocol),
             ip_version: config.ip_version,
+            fixed_edge: fixed_edge.clone(),
             conn_index,
             events: events.clone(),
             stop: stop.clone(),
@@ -151,6 +164,7 @@ struct Keeper {
     quic_endpoint: crate::quic_connection::EndpointSlot,
     policy: DialPolicy,
     ip_version: IpVersion,
+    fixed_edge: Option<EdgeAddresses>,
     conn_index: u8,
     events: mpsc::UnboundedSender<TunnelEvent>,
     stop: CancellationToken,
@@ -166,7 +180,7 @@ impl Keeper {
                 let discovered = tokio::select! {
                     biased;
                     () = self.stop.cancelled() => return Ok(()),
-                    result = discover(self.ip_version) => result,
+                    result = self.find_edge() => result,
                 };
                 match discovered {
                     Ok(edges) => self.policy.apply_discovery(edges),
@@ -211,6 +225,13 @@ impl Keeper {
                 }
                 NextAction::WaitRetry { failures } => self.wait_to_retry(&err, failures).await,
             }
+        }
+    }
+
+    async fn find_edge(&self) -> Result<EdgeAddresses, EdgeError> {
+        match &self.fixed_edge {
+            Some(addresses) => Ok(addresses.clone()),
+            None => discover(self.ip_version).await,
         }
     }
 
@@ -515,6 +536,7 @@ mod tests {
             quic_endpoint: crate::quic_connection::EndpointSlot::default(),
             policy: DialPolicy::with_edges(edges, 0, ProtocolMode::Auto),
             ip_version: IpVersion::V4,
+            fixed_edge: None,
             conn_index: 0,
             events: tx,
             stop: stop.clone(),
@@ -554,12 +576,14 @@ mod tests {
     async fn live_auto_fallback_after_quic_handshake_rejection() {
         let deadline = Duration::from_mins(2);
         let http = flareway_auth::http_client_builder().expect("TLS").timeout(deadline).build().expect("HTTP client");
-        let quick = crate::quick::provision(&http, crate::quick::AuthMode::Public).await.expect("quick tunnel");
+        let quick = crate::quick::provision(&http, crate::quick::QUICK_TUNNEL_API, crate::quick::AuthMode::Public)
+            .await
+            .expect("quick tunnel");
         let edges = discover(IpVersion::V4).await.expect("edge discovery");
         let credentials = Arc::new(quick.credentials);
         let ingress = Arc::new(Ingress::default());
         let identity = Arc::new(identity_of_this_process());
-        let mut tls = (*edge_client_config(Protocol::Quic)).clone();
+        let mut tls = (*edge_client_config(Protocol::Quic, &[]).expect("TLS")).clone();
         tls.alpn_protocols = vec![b"flareway-test-incompatible".to_vec()];
         let active_quic = Arc::new(AtomicUsize::new(0));
         let connector = Arc::new(Connector {
@@ -568,14 +592,16 @@ mod tests {
             credentials: Arc::clone(&credentials),
             identity: Arc::clone(&identity),
             ingress: Arc::clone(&ingress),
+            hostname: "test".into(),
             active_quic: Arc::clone(&active_quic),
         });
         let fallback = Arc::new(Connector {
-            tls: edge_client_config(Protocol::Http2),
+            tls: edge_client_config(Protocol::Http2, &[]).expect("TLS"),
             protocol: Protocol::Http2,
             credentials,
             identity,
             ingress,
+            hostname: "test".into(),
             active_quic,
         });
         let _location = assert_live_fallback_to_http2(edges, connector, fallback, deadline).await;
@@ -600,7 +626,9 @@ mod tests {
 
         let deadline = Duration::from_mins(2);
         let http = flareway_auth::http_client_builder().expect("TLS").timeout(deadline).build().expect("HTTP client");
-        let quick = crate::quick::provision(&http, crate::quick::AuthMode::Public).await.expect("quick tunnel");
+        let quick = crate::quick::provision(&http, crate::quick::QUICK_TUNNEL_API, crate::quick::AuthMode::Public)
+            .await
+            .expect("quick tunnel");
         let discovered = discover(IpVersion::V4).await.expect("edge discovery");
         let real_edge = discovered.pick_family(0, IpFamily::V4, 0).expect("IPv4 edge address");
 
@@ -657,19 +685,21 @@ mod tests {
         let identity = Arc::new(identity_of_this_process());
         let active_quic = Arc::new(AtomicUsize::new(0));
         let connector = Arc::new(Connector {
-            tls: edge_client_config(Protocol::Quic),
+            tls: edge_client_config(Protocol::Quic, &[]).expect("TLS"),
             protocol: Protocol::Quic,
             credentials: Arc::clone(&credentials),
             identity: Arc::clone(&identity),
             ingress: Arc::clone(&ingress),
+            hostname: "test".into(),
             active_quic: Arc::clone(&active_quic),
         });
         let fallback = Arc::new(Connector {
-            tls: edge_client_config(Protocol::Http2),
+            tls: edge_client_config(Protocol::Http2, &[]).expect("TLS"),
             protocol: Protocol::Http2,
             credentials,
             identity,
             ingress,
+            hostname: "test".into(),
             active_quic,
         });
 
@@ -943,6 +973,7 @@ mod tests {
         let config = TunnelConfig::new(
             TunnelCredentials { account_tag: "test".into(), tunnel_id: uuid::Uuid::from_u128(1), secret: vec![1] },
             Ingress::default().fallback(crate::service::Service::Status(http::StatusCode::NO_CONTENT)),
+            "test",
         );
         run(config, events, shutdown).await.expect("cancelled cleanly");
     }
@@ -953,6 +984,7 @@ mod tests {
         let mut config = TunnelConfig::new(
             TunnelCredentials { account_tag: "test".into(), tunnel_id: uuid::Uuid::from_u128(1), secret: vec![1] },
             Ingress::default(),
+            "test",
         );
         config.ha_connections = 0;
         assert!(matches!(run(config, events, CancellationToken::new()).await, Err(EdgeError::InvalidConfig(_))));

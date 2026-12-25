@@ -19,7 +19,6 @@ use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signat
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -44,7 +43,7 @@ pub struct OriginTlsConfig {
     pub no_tls_verify: bool,
     /// Override TLS SNI server name (defaults to the origin authority's host).
     pub server_name: Option<String>,
-    /// Custom PEM CA certificate bundle to trust instead of the OS root store.
+    /// Custom PEM CA certificate bundle to trust instead of the OS root store (on Android, the public web roots).
     pub ca_pem: Option<Vec<u8>>,
 }
 
@@ -464,10 +463,7 @@ fn build_origin_tls_config(tls: &OriginTlsConfig) -> Result<ClientConfig, EdgeEr
         }
         builder.with_root_certificates(roots).with_no_client_auth()
     } else {
-        builder
-            .with_platform_verifier()
-            .map_err(|_| EdgeError::InvalidConfig("failed to initialize platform TLS verifier for HTTPS origin"))?
-            .with_no_client_auth()
+        flareway_auth::client_tls_config().map_err(EdgeError::OriginTrust)?
     };
     // Why: HttpOrigin proxies HTTP/1.1 (including WebSocket upgrades); advertising only http/1.1 avoids h2 ALPN mismatch.
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -679,7 +675,7 @@ mod tests {
             if let Some(Ok((request, respond))) = connection.accept().await {
                 let request = request.map(EdgeBody::http2);
                 let respond = EdgeResponder::Http2(respond);
-                service.serve(EdgeRequest { exchange, request, respond }).await;
+                service.serve(EdgeRequest { exchange, request, respond, tunnel: "test".into() }).await;
             }
             while let Some(next) = connection.accept().await {
                 next.expect("stream");

@@ -15,8 +15,8 @@
 
 - `aws-lc-rs` (default) and `ring` are features of `flareway`, `flareway-auth`, `flareway-edge` and `flareway-relay`.
   A build with neither fails to compile. With both, which feature unification can cause, AWS-LC is used.
-- `flareway-auth`'s `backend` module is the only place that knows the backend. It provides Ed25519 keys, the rustls
-  provider (`tls_provider`) and the HTTP client builder (`http_client_builder`); the other crates ask it.
+- `flareway-auth`'s `backend` module is the only place that knows the backend. It provides Ed25519 keys and the
+  rustls provider (`tls_provider`); the other crates ask it.
 - On `ring`, `flareway-auth` gives `jsonwebtoken` a small provider for the two algorithms flareway uses, `EdDSA` and
   `ES256`. It installs it only when the process has none.
 - Ed25519 public keys are checked with `curve25519-dalek` (already present through `snow`) on both backends, because

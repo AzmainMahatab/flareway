@@ -1,5 +1,6 @@
 //! Origin services: what an edge stream is proxied to.
 
+mod audit;
 mod guarded_ingress;
 mod http_origin;
 mod sessions;
@@ -7,15 +8,17 @@ mod tcp_origin;
 #[cfg(test)]
 mod user_headers;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use flareway_protocol::request::Exchange;
 use http::{Request, StatusCode};
 use tracing::debug;
 
+pub use audit::AUDIT_TARGET;
 pub use guarded_ingress::{CarrierGuardConfig, EmailOtp, GuardedIngress};
 pub use http_origin::{HttpOrigin, HttpOriginOptions, OriginTlsConfig, validate_origin_server_name};
-pub use sessions::{AUDIT_TARGET, SessionRegistry};
+pub use sessions::SessionRegistry;
 pub use tcp_origin::TcpOrigin;
 
 pub const SSH_PATH: &str = "/.flareway/ssh";
@@ -33,6 +36,8 @@ pub struct EdgeRequest {
     pub exchange: Exchange,
     pub request: Request<EdgeBody>,
     pub respond: EdgeResponder,
+    /// The public hostname of the tunnel it arrived through.
+    pub tunnel: Arc<str>,
 }
 
 #[derive(Debug, Clone)]

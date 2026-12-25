@@ -9,11 +9,9 @@ use jsonwebtoken::{Algorithm, AlgorithmFamily, DecodingKey, EncodingKey};
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED, ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use rustls::crypto::CryptoProvider;
-use rustls_platform_verifier::BuilderVerifierExt;
 use zeroize::Zeroizing;
 
 use super::Rejected;
-use crate::AuthError;
 
 pub(crate) struct Ed25519Pair {
     pair: Ed25519KeyPair,
@@ -134,21 +132,6 @@ impl JwtVerifier for RingVerifier {
 )]
 pub fn tls_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
-}
-
-/// Starts an HTTP client that verifies servers with the operating system's trust store.
-///
-/// # Panics
-/// Never in practice: `ring` supports the default TLS versions.
-pub fn http_client_builder() -> Result<reqwest::ClientBuilder, AuthError> {
-    // Why: reqwest compiled without AWS-LC panics unless it is given a provider, and a library must not install one
-    // process-wide for its host.
-    let tls = rustls::ClientConfig::builder_with_provider(tls_provider())
-        .with_safe_default_protocol_versions()
-        .expect("invariant: ring supports the default TLS versions")
-        .with_platform_verifier()?
-        .with_no_client_auth();
-    Ok(reqwest::Client::builder().tls_backend_preconfigured(tls))
 }
 
 #[cfg(test)]

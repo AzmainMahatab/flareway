@@ -93,6 +93,13 @@ let stream = flareway::carrier("mybox.example.workers.dev")?
     .into_io(shutdown); // AsyncRead + AsyncWrite
 ```
 
+On Android the library needs no `Context`: it trusts the public web roots compiled into it and finds the edge through
+Cloudflare's resolvers ([ADR 017](docs/adr/017-android-without-a-context.md)).
+
+To test your own server without Cloudflare, pass `CloudflareEndpoints` to a tunnel builder's `endpoints`: the quick
+tunnel API, the account API and the edge can each be a server on loopback
+([example](crates/flareway/tests/loopback_tunnel.rs)).
+
 Post-quantum key exchange with the edge needs the default `aws-lc-rs` backend; `ring` uses standard TLS 1.3 and 1.2
 ([ADR 016](docs/adr/016-selectable-crypto-backend.md)).
 

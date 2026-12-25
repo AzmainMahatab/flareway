@@ -20,7 +20,7 @@ aws-lc-rs = [
     "rustls/prefer-post-quantum",
     "rcgen/aws_lc_rs",
 ]
-ring = ["dep:ring", "dep:rustls-platform-verifier", "rustls/ring", "rcgen/ring"]
+ring = ["dep:ring", "rustls/ring", "rcgen/ring"]
 
 [dependencies]
 aws-lc-rs = { workspace = true, optional = true }
@@ -34,7 +34,6 @@ jsonwebtoken.workspace = true
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 ring = { workspace = true, optional = true }
 rustls.workspace = true
-rustls-platform-verifier = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -49,6 +48,12 @@ subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 zeroize.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+webpki-roots.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rustls-platform-verifier.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true

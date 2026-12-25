@@ -6,7 +6,7 @@ The repository follows the `trusted-repo` baseline ([R28](roadmap/R28.md#r28-ado
 
 | File | Trigger | Work |
 |---|---|---|
-| [`ci.yml`](../.github/workflows/ci.yml) | Owner branch pushes, PRs into `main`, manual dispatch | Rustfmt, `cargo-deny` (`deny.toml`), Clippy/tests on Ubuntu 24.04, Windows x64, Windows 11 ARM64 and macOS 15; Bun/workerd tests; Ruff and actionlint |
+| [`ci.yml`](../.github/workflows/ci.yml) | Owner branch pushes, PRs into `main`, manual dispatch | Rustfmt, `cargo-deny` (`deny.toml`), Clippy/tests on Ubuntu 24.04, Windows x64, Windows 11 ARM64 and macOS 15; Clippy for Android; Bun/workerd tests; Ruff and actionlint |
 | [`release.yml`](../.github/workflows/release.yml) | `v*` tag push or manual dispatch (`draft`, `prerelease`) | Read version from `Cargo.toml`, tag/changelog (`github-tag-action@v7`), build 5 native release targets, smoke test per architecture, Sigstore build provenance + `gh attestation verify`, LF `SHA256SUMS.txt` + `sha256sum -c`, publish GitHub Release |
 | [`upstream-drift.yml`](../.github/workflows/upstream-drift.yml) | Monday 04:23 UTC or manual dispatch | Compare current cloudflared source against the reviewed revision |
 | [`live-edge.yml`](../.github/workflows/live-edge.yml) | Monday 04:41 UTC or manual dispatch (`include_relay`, `protocol`) | Ubuntu 24.04 & macOS 15 real HTTP/2 and QUIC reuse/fallback + live `quick`/`proxy`/SSH-alias checks; optional manual `relay` job runs account-backed `serve`/cleanup checks |

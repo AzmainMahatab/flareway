@@ -19,8 +19,8 @@ use http_body_util::BodyExt;
 use serde::Deserialize;
 use url::Url;
 
-use super::sessions::{AUDIT_TARGET, SessionRegistry};
-use super::tcp_origin::audit_denied;
+use super::audit::{AUDIT_TARGET, CarrierAudit};
+use super::sessions::SessionRegistry;
 use super::{EdgeRequest, Exchange, READY_PATH, Service};
 use crate::ingress::Ingress;
 use crate::transport::{EdgeBody, EdgeResponder};
@@ -198,15 +198,14 @@ impl GuardedIngress {
     ) -> Option<Response<Bytes>> {
         let client_ip =
             req.request.headers().get(CLIENT_IP_HEADER).and_then(|value| value.to_str().ok()).map(str::to_owned);
+        let tunnel = Arc::clone(&req.tunnel);
+        let denied = |identity: &CarrierIdentity, reason| {
+            let client_ip = client_ip.as_deref();
+            CarrierAudit { tunnel: &tunnel, route, origin: origin_addr, identity, client_ip }.denied(reason);
+        };
         let parsed = CarrierIdentity::from_relay_headers(req.request.headers());
         let Ok(maybe_identity) = parsed else {
-            audit_denied(
-                route,
-                origin_addr,
-                &CarrierIdentity::public(),
-                client_ip.as_deref(),
-                "malformed_identity_headers",
-            );
+            denied(&CarrierIdentity::public(), "malformed_identity_headers");
             return Some(text_response(StatusCode::FORBIDDEN, "carrier authentication required\n"));
         };
 
@@ -219,13 +218,7 @@ impl GuardedIngress {
 
         let Some(identity) = maybe_identity else {
             if auth_required {
-                audit_denied(
-                    route,
-                    origin_addr,
-                    &CarrierIdentity::public(),
-                    client_ip.as_deref(),
-                    "missing_carrier_identity",
-                );
+                denied(&CarrierIdentity::public(), "missing_carrier_identity");
                 return Some(text_response(StatusCode::FORBIDDEN, "carrier authentication required\n"));
             }
             req.request.extensions_mut().insert(CarrierIdentity::public());
@@ -246,7 +239,7 @@ impl GuardedIngress {
                 CarrierAuthKind::SharedSecret => "shared_secret_disabled",
                 CarrierAuthKind::Token | CarrierAuthKind::Pubkey | CarrierAuthKind::Public => "revoked_or_unauthorized",
             };
-            audit_denied(route, origin_addr, &identity, client_ip.as_deref(), reason);
+            denied(&identity, reason);
             return Some(text_response(StatusCode::FORBIDDEN, "carrier authentication required\n"));
         }
         req.request.extensions_mut().insert(identity);
@@ -383,7 +376,14 @@ impl GuardedIngress {
             let route = audit_route_for_scope(&grant.scope);
             let identity =
                 CarrierIdentity { sub: Some(sub), auth: CarrierAuthKind::Token, jti: None, kid: None, iat: None };
-            audit_denied(&route, "cli-otp", &identity, client_ip.as_deref(), "revoked_sub");
+            CarrierAudit {
+                tunnel: &req.tunnel,
+                route: &route,
+                origin: "cli-otp",
+                identity: &identity,
+                client_ip: client_ip.as_deref(),
+            }
+            .denied("revoked_sub");
             return Err(AuthError::Recipient);
         }
 
@@ -408,6 +408,7 @@ impl GuardedIngress {
         tracing::info!(
             target: AUDIT_TARGET,
             event = "carrier_token_issued",
+            tunnel = &*req.tunnel,
             sub = %sub,
             auth = "email-otp",
             jti = %jti,

@@ -1,4 +1,5 @@
 /target/
+/tools/probes/android/target/
 
 # Local spikes, live tests, logs and credentials
 /scratch/

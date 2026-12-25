@@ -8,11 +8,10 @@ use flareway_auth::carrier::AccessPolicy;
 use flareway_auth::noise::NoisePrivateKey;
 use flareway_auth::{MailRule, Secret};
 use flareway_edge::EdgeError;
-use flareway_edge::credentials::TunnelCredentials;
-use flareway_edge::discovery::IpVersion;
+use flareway_edge::discovery::{EdgeEndpoint, IpVersion};
 use flareway_edge::ingress::Ingress;
 use flareway_edge::quick::{self, AuthMode, QuickTunnel};
-use flareway_edge::tunnel::ProtocolMode;
+use flareway_edge::tunnel::{ProtocolMode, TunnelConfig};
 use flareway_relay::api::{ApiError, CloudflareApi, Credentials};
 use flareway_relay::worker::{Relay, RelaySettings, WorkerName, relay_url};
 use http::Uri;
@@ -24,6 +23,7 @@ use tracing::{info, warn};
 use super::live_policy::{LivePolicy, PolicyRequests};
 use super::relay_auth::{RelayAuth, ResolvedAuth};
 use super::{E2eOption, TunnelHandle, await_ready, default_http_client};
+use crate::endpoints::CloudflareEndpoints;
 use crate::error::{Error, Result};
 use crate::health::{HealthHandle, HealthMeta};
 use crate::origin::{HttpRoute, RouteSet, TcpRoute, parse_prefixed_http_route};
@@ -88,6 +88,8 @@ pub struct RelayTunnelBuilder {
     http: Option<reqwest::Client>,
     store: Box<dyn CredentialStore>,
     health: Option<HealthHandle>,
+    // Why boxed: the builder is copied through nested futures, which are large already.
+    endpoints: Box<CloudflareEndpoints>,
 }
 
 impl RelayTunnelBuilder {
@@ -110,6 +112,7 @@ impl RelayTunnelBuilder {
             http: None,
             store: Box::new(MemoryCredentialStore::default()),
             health: None,
+            endpoints: Box::default(),
         }
     }
 
@@ -247,14 +250,30 @@ impl RelayTunnelBuilder {
         self
     }
 
+    /// Talks to `endpoints` instead of Cloudflare's servers.
+    #[must_use]
+    pub fn endpoints(mut self, endpoints: CloudflareEndpoints) -> Self {
+        self.endpoints = Box::new(endpoints);
+        self
+    }
+
     /// Deploys or reuses the relay Worker, starts auto-recovering tunnel supervision, and returns [`TunnelHandle`] once live.
     pub async fn start(mut self, shutdown: CancellationToken) -> Result<TunnelHandle> {
         let http = match self.http.take() {
             Some(client) => client,
             None => default_http_client()?,
         };
-        let relay = Relay::new(CloudflareApi::new(http.clone(), self.credentials.clone()));
-        self.start_on(CloudflareNetwork { http }, relay, shutdown).await
+        let credentials = self.credentials.clone();
+        let api = match &self.endpoints.account_api {
+            Some(base) => CloudflareApi::with_base(http.clone(), credentials, base),
+            None => CloudflareApi::new(http.clone(), credentials),
+        };
+        let network = CloudflareNetwork {
+            http,
+            quick_api: self.endpoints.quick_api().to_owned(),
+            edge: self.endpoints.edge.take(),
+        };
+        self.start_on(network, Relay::new(api), shutdown).await
     }
 
     async fn start_on(
@@ -325,9 +344,7 @@ trait TunnelNetwork: Send + Sync + 'static {
     /// Serves one tunnel lifetime like [`session::run`].
     fn serve<F, Fut>(
         &self,
-        credentials: TunnelCredentials,
-        ingress: Ingress,
-        transport: EdgeTransport,
+        config: TunnelConfig,
         health: &HealthHandle,
         stop: CancellationToken,
         publish: F,
@@ -339,21 +356,21 @@ trait TunnelNetwork: Send + Sync + 'static {
 
 struct CloudflareNetwork {
     http: reqwest::Client,
+    quick_api: String,
+    edge: Option<EdgeEndpoint>,
 }
 
 impl TunnelNetwork for CloudflareNetwork {
     async fn provision(&self, mode: AuthMode) -> Result<QuickTunnel> {
         Ok(retry::transient("provisioning a quick tunnel", EdgeError::is_transient_api_failure, || {
-            quick::provision(&self.http, mode)
+            quick::provision(&self.http, &self.quick_api, mode)
         })
         .await?)
     }
 
     async fn serve<F, Fut>(
         &self,
-        credentials: TunnelCredentials,
-        ingress: Ingress,
-        transport: EdgeTransport,
+        config: TunnelConfig,
         health: &HealthHandle,
         stop: CancellationToken,
         publish: F,
@@ -362,7 +379,8 @@ impl TunnelNetwork for CloudflareNetwork {
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
     {
-        session::run(credentials, ingress, transport, health, stop, publish).await
+        let config = TunnelConfig { edge: self.edge.clone(), ..config };
+        session::run(config, health, stop, publish).await
     }
 }
 
@@ -427,9 +445,11 @@ impl<N: TunnelNetwork> RelaySupervisor<N> {
             let checkpoint = checkpoint.lock().await;
             (checkpoint.quick.credentials.clone(), self.build_ingress(&checkpoint).map_err(SessionError::Setup)?)
         };
+        // Why the relay's name: the quick tunnel behind it is replaced when it expires, and users only know the relay.
+        let config = self.transport.tunnel_config(credentials, ingress, self.hostname.as_str());
         let deployed = Notify::new();
         self.health.reset_for_reconnect();
-        let session = self.network.serve(credentials, ingress, self.transport, &self.health, stop.clone(), || async {
+        let session = self.network.serve(config, &self.health, stop.clone(), || async {
             self.update_worker(&mut *checkpoint.lock().await).await?;
             deployed.notify_one();
             if let Some(deadline) = self.ready_deadline {

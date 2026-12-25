@@ -19,11 +19,17 @@ pub enum EdgeError {
     #[error("QUIC TLS configuration error: {0}")]
     QuicTls(#[from] quinn::crypto::rustls::NoInitialCipherSuite),
 
+    #[error("invalid edge root certificate: {0}")]
+    EdgeRoot(#[from] rustls::Error),
+
     #[error("DNS lookup failed: {0}")]
     Dns(#[from] hickory_resolver::net::NetError),
 
     #[error("quick tunnel API request failed: {0}")]
     QuickApi(#[from] reqwest::Error),
+
+    #[error("cannot verify HTTPS origins: {0}")]
+    OriginTrust(#[source] flareway_auth::AuthError),
 
     #[error("edge discovery returned no addresses")]
     NoEdgeAddresses,

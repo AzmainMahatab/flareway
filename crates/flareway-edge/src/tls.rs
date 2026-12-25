@@ -24,10 +24,17 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
     flareway_auth::tls_provider()
 }
 
-pub(crate) fn edge_client_config(protocol: Protocol) -> Arc<ClientConfig> {
+/// Verifies the edge with Cloudflare's roots, the public web roots and `extra_roots`.
+pub(crate) fn edge_client_config(
+    protocol: Protocol,
+    extra_roots: &[CertificateDer<'static>],
+) -> Result<Arc<ClientConfig>, rustls::Error> {
     let mut roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let (added, _ignored) = roots.add_parsable_certificates(cloudflare_roots());
     assert!(added > 0, "invariant: at least one embedded Cloudflare root parses");
+    for root in extra_roots {
+        roots.add(root.clone())?;
+    }
     let builder = ClientConfig::builder_with_provider(crypto_provider());
     let builder = match protocol {
         Protocol::Http2 => builder.with_safe_default_protocol_versions(),
@@ -38,7 +45,7 @@ pub(crate) fn edge_client_config(protocol: Protocol) -> Arc<ClientConfig> {
     if protocol == Protocol::Quic {
         config.alpn_protocols = vec![QUIC_ALPN.to_vec()];
     }
-    Arc::new(config)
+    Ok(Arc::new(config))
 }
 
 pub(crate) fn http2_server_name() -> ServerName<'static> {

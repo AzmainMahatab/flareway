@@ -8,12 +8,18 @@ use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{CLOUDFLARE, LookupIpStrategy, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::RData;
+use rustls_pki_types::CertificateDer;
 use tracing::warn;
 
 use crate::EdgeError;
 
 // Why: matches cloudflared's `dotTimeout` (`edgediscovery/allregions/discovery.go`).
+#[cfg(any(not(target_os = "android"), test))]
 const DOT_FALLBACK_TIMEOUT: Duration = Duration::from_secs(15);
+// Why: on Android DNS-over-TLS comes first, so a network that drops port 853 delays every start by each try; a reachable
+// resolver answers within a second. This is also hickory's own default.
+#[cfg(target_os = "android")]
+const DOT_PRIMARY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IpVersion {
@@ -162,10 +168,33 @@ impl EdgeAddresses {
     }
 }
 
+/// Edge servers to dial instead of discovering Cloudflare's, such as an edge a test runs on loopback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeEndpoint {
+    /// Dialed as given, whatever [`IpVersion`] is chosen.
+    pub addresses: EdgeAddresses,
+    /// Trusted in addition to Cloudflare's roots. The certificate must name [`HTTP2_SERVER_NAME`] or
+    /// [`QUIC_SERVER_NAME`], depending on the protocol.
+    ///
+    /// [`HTTP2_SERVER_NAME`]: flareway_protocol::endpoint::HTTP2_SERVER_NAME
+    /// [`QUIC_SERVER_NAME`]: flareway_protocol::endpoint::QUIC_SERVER_NAME
+    pub extra_roots: Vec<CertificateDer<'static>>,
+}
+
 /// Resolves the edge SRV record with the system resolver, falling back to Cloudflare DNS-over-TLS (`1.1.1.1:853`)
 /// when system DNS fails (for example, resolvers that drop or mangle SRV responses).
+#[cfg(not(target_os = "android"))]
 pub async fn discover(ip_version: IpVersion) -> Result<EdgeAddresses, EdgeError> {
-    discover_with(|| discover_via_system(ip_version), || discover_via_dot(ip_version)).await
+    discover_with(|| discover_via_system(ip_version), || discover_via_dot(ip_version, DOT_FALLBACK_TIMEOUT)).await
+}
+
+/// Resolves the edge SRV record through Cloudflare DNS-over-TLS (`1.1.1.1:853`), falling back to plain DNS on the same
+/// resolvers where a network blocks that port.
+// Why: Android hands out its resolvers only through Java with the app's `Context`, which a native library may never be
+// given; asking for them without it panics.
+#[cfg(target_os = "android")]
+pub async fn discover(ip_version: IpVersion) -> Result<EdgeAddresses, EdgeError> {
+    discover_with(|| discover_via_dot(ip_version, DOT_PRIMARY_TIMEOUT), || discover_via_plain_dns(ip_version)).await
 }
 
 async fn discover_with<F, Fut, G, Gut>(primary: F, fallback: G) -> Result<EdgeAddresses, EdgeError>
@@ -178,12 +207,12 @@ where
     match primary().await {
         Ok(edges) => Ok(edges),
         Err(primary_err) => {
-            warn!(%primary_err, "system DNS edge discovery failed; falling back to DNS-over-TLS (cloudflare-dns.com:853)");
+            warn!(%primary_err, "edge discovery failed; falling back to Cloudflare's resolvers (cloudflare-dns.com)");
             match fallback().await {
                 Ok(edges) => Ok(edges),
                 Err(fallback_err) => {
-                    warn!(%fallback_err, "DNS-over-TLS fallback edge discovery also failed");
-                    // Why: preserve the original system DNS error like cloudflared so local resolver misconfiguration stays obvious.
+                    warn!(%fallback_err, "fallback edge discovery also failed");
+                    // Why: preserve the original error like cloudflared so local resolver misconfiguration stays obvious.
                     Err(primary_err)
                 }
             }
@@ -191,6 +220,7 @@ where
     }
 }
 
+#[cfg(not(target_os = "android"))]
 async fn discover_via_system(ip_version: IpVersion) -> Result<EdgeAddresses, EdgeError> {
     let mut builder = TokioResolver::builder_tokio()?;
     builder.options_mut().ip_strategy = ip_version.lookup_strategy();
@@ -198,12 +228,22 @@ async fn discover_via_system(ip_version: IpVersion) -> Result<EdgeAddresses, Edg
     lookup_edges(&resolver, ip_version).await
 }
 
-async fn discover_via_dot(ip_version: IpVersion) -> Result<EdgeAddresses, EdgeError> {
+async fn discover_via_dot(ip_version: IpVersion, timeout: Duration) -> Result<EdgeAddresses, EdgeError> {
     let mut builder =
         TokioResolver::builder_with_config(ResolverConfig::tls(&CLOUDFLARE), TokioRuntimeProvider::default());
     let options = builder.options_mut();
     options.ip_strategy = ip_version.lookup_strategy();
-    options.timeout = DOT_FALLBACK_TIMEOUT;
+    options.timeout = timeout;
+    let resolver = builder.build()?;
+    lookup_edges(&resolver, ip_version).await
+}
+
+// Why unauthenticated answers are enough: the edge still has to prove itself with a certificate from Cloudflare's roots.
+#[cfg(any(target_os = "android", test))]
+async fn discover_via_plain_dns(ip_version: IpVersion) -> Result<EdgeAddresses, EdgeError> {
+    let mut builder =
+        TokioResolver::builder_with_config(ResolverConfig::udp_and_tcp(&CLOUDFLARE), TokioRuntimeProvider::default());
+    builder.options_mut().ip_strategy = ip_version.lookup_strategy();
     let resolver = builder.build()?;
     lookup_edges(&resolver, ip_version).await
 }
@@ -387,13 +427,16 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "queries Cloudflare DNS-over-TLS (cloudflare-dns.com:853) directly"]
-    async fn live_dot_fallback_discovers_real_edge_regions() {
-        let edges = discover_via_dot(IpVersion::Auto).await.expect("DoT edge discovery");
-        assert!(edges.regions().len() >= 2, "expected multiple edge regions, got {:?}", edges.regions());
-        for region in edges.regions() {
-            assert!(!region.addrs.is_empty(), "region {} had no addresses", region.name);
-            assert!(region.addrs.iter().all(|addr| addr.port() == 7844), "unexpected port in {:?}", region.addrs);
+    #[ignore = "queries Cloudflare's resolvers over TLS (cloudflare-dns.com:853) and plain DNS directly"]
+    async fn live_cloudflare_resolvers_discover_real_edge_regions() {
+        let over_tls = discover_via_dot(IpVersion::Auto, DOT_FALLBACK_TIMEOUT).await.expect("DoT edge discovery");
+        let plain = discover_via_plain_dns(IpVersion::Auto).await.expect("plain DNS edge discovery");
+        for edges in [over_tls, plain] {
+            assert!(edges.regions().len() >= 2, "expected multiple edge regions, got {:?}", edges.regions());
+            for region in edges.regions() {
+                assert!(!region.addrs.is_empty(), "region {} had no addresses", region.name);
+                assert!(region.addrs.iter().all(|addr| addr.port() == 7844), "unexpected port in {:?}", region.addrs);
+            }
         }
     }
 
