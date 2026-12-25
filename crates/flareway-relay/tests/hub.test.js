@@ -1,191 +1,21 @@
 import { expect, test } from "bun:test";
-import { Miniflare } from "miniflare";
-import { createHmac } from "node:crypto";
-import { request as httpRequest } from "node:http";
-import { relayWorker, text } from "./worker.js";
-
-const PROOF = "connector-test-proof-32-bytes-minimum";
-const TCP_SECRET = "relay-test-tcp-shared-secret-32-bytes";
-const LINK = "x-flareway-link";
-const CONNECTOR = { "x-flareway-relay-secret": PROOF, "x-flareway-connector-id": "a".repeat(32) };
-const OTHER_CONNECTOR = { ...CONNECTOR, "x-flareway-connector-id": "b".repeat(32) };
-const SESSION = "0123456789abcdef0123456789abcdef";
-// Computed with Python's hmac module, so that every implementation can check against the same value.
-const EXAMPLE_PROOF = "8ySngKpW_fG9bMUdwr6UucKy9lFuBB4JExUr1AGe5D4";
-// Why: a message that must not arrive is proven absent by one sent after it. Nothing here waits for silence, so this
-// only bounds a test that already failed.
-const WAIT_MS = 5000;
-
-/** A client WebSocket that keeps what it received until a test asks for it. */
-class Socket {
-  /** @param {WebSocket} socket */
-  constructor(socket) {
-    this.socket = socket;
-    /** @type {(string | ArrayBuffer)[]} */
-    this.received = [];
-    /** @type {(() => void)[]} */
-    this.waiting = [];
-    /** @type {number | undefined} */
-    this.closed = undefined;
-    socket.binaryType = "arraybuffer";
-    const wake = () => this.waiting.splice(0).forEach((resume) => resume());
-    socket.addEventListener("message", ({ data }) => {
-      this.received.push(data);
-      wake();
-    });
-    socket.addEventListener("close", ({ code }) => {
-      this.closed = code;
-      wake();
-    });
-  }
-
-  /** @template T @param {() => T | undefined} read @returns {Promise<T>} */
-  async until(read) {
-    const deadline = Date.now() + WAIT_MS;
-    for (;;) {
-      const found = read();
-      if (found !== undefined) return found;
-      const left = deadline - Date.now();
-      if (left <= 0) throw new Error("the socket got neither the message nor the close the test waits for");
-      await new Promise((resolve) => {
-        const timer = setTimeout(resolve, left);
-        this.waiting.push(() => {
-          clearTimeout(timer);
-          resolve(undefined);
-        });
-      });
-    }
-  }
-
-  next() {
-    return this.until(() => this.received.shift());
-  }
-
-  async nextBytes() {
-    return [...new Uint8Array(/** @type {ArrayBuffer} */ (await this.next()))];
-  }
-
-  async nextOpen() {
-    return JSON.parse(/** @type {string} */ (await this.next()));
-  }
-
-  /** The code the hub closes this socket with. */
-  async closeCode() {
-    const deadline = Date.now() + WAIT_MS;
-    while (this.socket.readyState === WebSocket.OPEN && Date.now() < deadline) await Bun.sleep(5);
-    // Why: Bun reports a close only once the connection ends, and the local runtime keeps that open.
-    if (this.socket.readyState === WebSocket.CLOSING) this.socket.terminate();
-    return this.until(() => this.closed);
-  }
-
-  /** Closes this end and waits until the hub has handled it.
-   * @param {number} code */
-  close(code) {
-    this.socket.close(code);
-    return this.until(() => this.closed);
-  }
-}
-
-/**
- * @typedef {{
- *   dial: (path: string, headers?: Record<string, string>, protocols?: string[]) => Promise<Socket>,
- *   request: (path: string, headers?: Record<string, string>) => Promise<Response>,
- *   handshake: (path: string, headers?: Record<string, string>) => Promise<{ status: number, headers: Record<string, string> }>,
- *   socketUrl: (path: string) => string,
- *   refused: (path: string, headers?: Record<string, string>) => Promise<number>,
- * }} Relay
- */
-
-/** @param {Record<string, string>} secrets @param {(relay: Relay) => Promise<void>} check */
-async function withHub(secrets, check) {
-  const env = Object.fromEntries(Object.entries(secrets).map(([name, value]) => [name, text(value)]));
-  const mf = new Miniflare({
-    cf: false,
-    workers: [
-      relayWorker(
-        { ...env, HUB: { type: "durable-object", worker: "relay", exportName: "Hub" } },
-        { Hub: { type: "durable-object", storage: "sqlite" } },
-      ),
-    ],
-  });
-  try {
-    const base = await mf.ready;
-    /** @type {Relay["request"]} */
-    const request = (path, headers = {}) => fetch(new URL(path, base), { headers });
-    await check({
-      request,
-      dial: (path, headers = {}, protocols = []) => dial(new URL(path, base), headers, protocols),
-      socketUrl: (path) => webSocketUrl(new URL(path, base)).href,
-      handshake: (path, headers = {}) => handshake(new URL(path, base), headers),
-      refused: async (path, headers = {}) => (await handshake(new URL(path, base), headers)).status,
-    });
-  } finally {
-    await mf.dispose();
-  }
-}
-
-const UPGRADE = {
-  connection: "Upgrade",
-  upgrade: "websocket",
-  "sec-websocket-version": "13",
-  "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
-};
-
-/** Asks for a WebSocket and reads only the answer's head, which Bun's WebSocket does not show.
- * @param {URL} url @param {Record<string, string>} headers
- * @returns {Promise<{ status: number, headers: Record<string, string> }>} */
-function handshake(url, headers) {
-  const { promise, resolve, reject } = Promise.withResolvers();
-  const asking = httpRequest(url, { headers: { ...UPGRADE, ...headers } });
-  const answered = (/** @type {any} */ response) => {
-    resolve({ status: response.statusCode, headers: response.headers });
-    asking.destroy();
-  };
-  asking.on("upgrade", answered).on("response", answered).on("error", reject);
-  asking.end();
-  return promise;
-}
-
-/** @param {URL} url @returns {URL} */
-function webSocketUrl(url) {
-  url.protocol = "ws:";
-  return url;
-}
-
-/** @param {URL} url @param {Record<string, string>} headers @param {string[]} protocols @returns {Promise<Socket>} */
-function dial(url, headers, protocols) {
-  const { promise, resolve, reject } = Promise.withResolvers();
-  const socket = new WebSocket(webSocketUrl(url), { headers, protocols });
-  const opened = new Socket(socket);
-  socket.addEventListener("open", () => resolve(opened));
-  socket.addEventListener("error", () => reject(new Error(`could not open ${url.pathname}`)));
-  return promise;
-}
-
-/** @param {string} session @param {string} [secret] */
-function ticketFor(session, secret = PROOF) {
-  return `${session}.${createHmac("sha256", secret).update(`flareway-link-v1:${session}`).digest("base64url")}`;
-}
-
-/** Opens a link from both ends.
- * @param {Relay} relay */
-async function openLink(relay) {
-  const control = await relay.dial("/.flareway/connector", CONNECTOR);
-  const client = await relay.dial("/.flareway/ssh", { [LINK]: "new" });
-  const { open: session } = await control.nextOpen();
-  const connector = await relay.dial(`/.flareway/connector/${session}`, CONNECTOR);
-  return { control, client, connector, session, resume: { [LINK]: ticketFor(session) } };
-}
-
-/** @param {Socket} from @param {Socket} to @param {number[]} bytes */
-async function expectPassed(from, to, bytes) {
-  from.socket.send(new Uint8Array(bytes));
-  expect(await to.nextBytes()).toEqual(bytes);
-}
+import {
+  CONNECTOR,
+  EXAMPLE_PROOF,
+  LINK,
+  OTHER_CONNECTOR,
+  PROOF,
+  SESSION,
+  TCP_SECRET,
+  expectPassed,
+  openLink,
+  ticketFor,
+  withHub,
+} from "./hub.js";
 
 test("connector addresses accept only the relay secret", async () => {
   await withHub({ RELAY_SECRET: PROOF }, async ({ refused, dial }) => {
-    for (const path of ["/.flareway/connector", `/.flareway/connector/${SESSION}`]) {
+    for (const path of ["/.flareway/connector", "/.flareway/connector/web", `/.flareway/connector/${SESSION}`]) {
       expect(await refused(path)).toBe(403);
       expect(await refused(path, { ...CONNECTOR, "x-flareway-relay-secret": "wrong" })).toBe(403);
       expect(await refused(path, { "x-flareway-relay-secret": PROOF })).toBe(426);
@@ -196,7 +26,7 @@ test("connector addresses accept only the relay secret", async () => {
 
 test("a hub without a relay secret refuses every address", async () => {
   await withHub({}, async ({ refused }) => {
-    const addresses = ["/", "/.flareway/ready", "/.flareway/ssh", "/.flareway/connector", "/.flareway/link"];
+    const addresses = ["/.flareway/ssh", "/.flareway/connector", "/.flareway/link"];
     for (const path of addresses) {
       expect(await refused(path, { [LINK]: "new", "x-flareway-relay-secret": "" })).toBe(403);
     }
@@ -204,24 +34,18 @@ test("a hub without a relay secret refuses every address", async () => {
   });
 });
 
-test("the ready path and a client's dial follow the connector's control socket", async () => {
-  await withHub({ RELAY_SECRET: PROOF }, async ({ request, refused, dial }) => {
-    const offline = await request("/.flareway/ready");
-    expect(offline.status).toBe(502);
-    expect(await offline.text()).toContain("Tunnel offline");
+test("a client's dial follows the connector's control socket", async () => {
+  await withHub({ RELAY_SECRET: PROOF }, async ({ refused, dial }) => {
     expect(await refused("/.flareway/ssh", { [LINK]: "new" })).toBe(502);
     expect(await refused("/.flareway/link", { [LINK]: ticketFor(SESSION) })).toBe(502);
 
     const control = await dial("/.flareway/connector", CONNECTOR);
-    const ready = await request("/.flareway/ready");
-    expect(ready.status).toBe(204);
-
     expect(await control.close(1000)).toBe(1000);
     expect(await refused("/.flareway/ssh", { [LINK]: "new" })).toBe(502);
   });
 });
 
-test("requests that are not a link dial answer 426, and other paths 501", async () => {
+test("requests that are not a link dial answer 426, and names that no route can have 404", async () => {
   await withHub({ RELAY_SECRET: PROOF }, async ({ request, refused }) => {
     expect(await refused("/.flareway/ssh")).toBe(426);
     expect(await refused("/.flareway/tcp/pg", { [LINK]: ticketFor(SESSION) })).toBe(426);
@@ -236,12 +60,12 @@ test("requests that are not a link dial answer 426, and other paths 501", async 
       expect({ path, status: response.status }).toEqual({ path, status: 426 });
       await response.text();
     }
-    for (const path of ["/", "/.flareway/auth/login", "/.flareway/tcp", "/.flareway/tcp/Bad_Name"]) {
+    for (const path of ["/.flareway/tcp", "/.flareway/tcp/Bad_Name"]) {
       const response = await request(path);
-      expect({ path, status: response.status }).toEqual({ path, status: 501 });
-      expect(await response.text()).toContain("only SSH and TCP");
+      expect({ path, status: response.status }).toEqual({ path, status: 404 });
+      await response.text();
     }
-    expect(await refused(`/.flareway/connector/${SESSION.toUpperCase()}`, CONNECTOR)).toBe(501);
+    expect(await refused(`/.flareway/connector/${SESSION.toUpperCase()}`, CONNECTOR)).toBe(404);
   });
 });
 

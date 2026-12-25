@@ -1,7 +1,7 @@
 // The relay Worker as Miniflare runs it: every module that a deployment uploads.
 import { readFileSync } from "node:fs";
 
-const MODULES = ["relay.js", "hub.js", "shared.js"];
+const MODULES = ["relay.js", "hub.js", "web.js", "shared.js"];
 
 /** @param {string} value */
 export function text(value) {
@@ -20,6 +20,7 @@ export function relayWorker(env, exports) {
     config: {
       name: "relay",
       compatibilityDate: "2026-09-01",
+      compatibilityFlags: ["enable_request_signal"],
       manifest: { mainModule: "relay.js", modules },
       env,
       ...(exports && { exports }),

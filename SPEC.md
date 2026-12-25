@@ -53,7 +53,7 @@ Explicit `4` or `6` restricts discovery to one family.
     - The fixed URL is `https://FQDN/`. The steps on subdomain, Worker and offline page below do not apply.
   - `do-relay`: no tunnel. The Worker has a Durable Object that joins clients and the connector, which both dial out over port
     443. `auto` never picks it. The token needs only Workers Scripts: Edit.
-    - It carries SSH and TCP. HTTP routes and password, passkey or email login are refused before anything is deployed.
+    - It carries everything except email login, which is refused before anything is deployed.
     - The Worker is deployed before the connector connects. The connector proves itself with the relay secret, which this
       backend always has.
     - Each SSH or TCP connection resumes after a lost connection of either end, for up to 10 minutes.
@@ -64,8 +64,10 @@ Explicit `4` or `6` restricts discovery to one family.
     - A connector notices that its Worker was deleted only when it dials again. After two minutes of `404` it deploys the
       Worker again.
     - A client whose connector does not answer gives up after 30 seconds. The connector serves up to 1000 sessions at once.
-    - Every address except the SSH and TCP routes answers `501`. `/.flareway/ready` answers `204` while a connector is
-      connected, and the offline page otherwise.
+    - All web requests share one connection. When it breaks, the requests in progress fail with the offline page or a cut
+      answer, and WebSockets close with code `1012`. More than 500 requests at once get `503`.
+    - When a browser leaves, its request ends at the origin too. A WebSocket message can have up to 32 MiB less 9 bytes. A
+      larger one from the origin closes that WebSocket with code `1009`.
 - **Steps:**
   1. Read the account's `workers.dev` subdomain. This fails fast on a bad token.
   2. Load the saved tunnel for this account and `NAME`, or provision and save one when there is none or it does not

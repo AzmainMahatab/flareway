@@ -131,7 +131,7 @@ flareway serve --name app --http unix:/run/gunicorn.sock
 - Later runs reuse saved tunnel credentials and the existing relay target while Cloudflare still accepts them.
 - If the edge has expired the tunnel, flareway provisions a replacement and re-points the same URL automatically.
 - The URL is printed once it reliably reaches the connector.
-- While the connector is stopped, the URL shows a "Tunnel offline" page (`do-relay` serves no pages).
+- While the connector is stopped, the URL shows a "Tunnel offline" page.
 
 ### In your own domain
 
@@ -149,17 +149,17 @@ stopped, visitors see Cloudflare's error page. Details are in [ADR 021](docs/adr
 
 ### Behind a firewall that allows only HTTPS
 
-The other backends connect to Cloudflare on port 7844. If your network blocks it, `--backend do-relay` carries SSH and TCP over
+The other backends connect to Cloudflare on port 7844. If your network blocks it, `--backend do-relay` carries everything over
 port 443:
 
 ```sh
-flareway serve --name mybox --backend do-relay --ssh 22 --tcp pg=5432 --tcp-secret-file ./secret
+flareway serve --name mybox --backend do-relay --http 3000 --ssh 22 --tcp pg=5432 --tcp-secret-file ./secret
 ```
 
-The token needs only **Workers Scripts: Edit**. A Durable Object of the relay Worker passes the data on, and transfers have no
-size limit: when a connection drops, both ends dial again and the session goes on where it stopped. Clients must use
-`flareway proxy` or `flareway forward`. HTTP routes and password, passkey or email login do not work here yet; protect the
-routes with a secret or an access policy. Cloudflare's free plan bounds the messages per day
+The token needs only **Workers Scripts: Edit**. A Durable Object of the relay Worker passes the data on. SSH and TCP
+transfers have no size limit: when a connection drops, both ends dial again and the session goes on where it stopped. Their
+clients must use `flareway proxy` or `flareway forward`. Web pages work in every browser; a page that loads while the connection
+drops may need a reload. Password and passkey login work, email login does not. Cloudflare's free plan bounds the messages per day
 ([measurements](docs/research/durable-object-relay.md)). Details are in [ADR 022](docs/adr/022-durable-object-relay.md).
 
 Instead of the token environment variable, `--api-token-file PATH` reads a file containing only the token and an
@@ -235,7 +235,7 @@ Both HTTP and carrier routes (`--ssh`, `--tcp`) are public by default.
 
 ### Password
 
-A password works on every backend except `do-relay`, and on `flareway quick`. Create an account line, which holds only a hash, and pass the
+A password works on every backend and on `flareway quick`. Create an account line, which holds only a hash, and pass the
 file:
 
 ```sh

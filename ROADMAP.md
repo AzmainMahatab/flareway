@@ -55,8 +55,8 @@ Pre-itemized build history (phases 0–8) lives in [completed phases](docs/roadm
 - [x] R47 Custom-domain Named Tunnel backend (`zone`) — route a user-owned Cloudflare DNS hostname directly to the connector via `R44`'s Named Tunnel and managed CNAME with no Worker hop or 100k/day Worker cap [details](docs/roadmap/R47.md#r47-custom-domain-named-tunnel-backend-zone)
 - [~] R48 Durable Object WebSocket relay backend (`do-relay`) — outbound `wss://:443` relay on `*.workers.dev` for port-7844 firewalls and independent free-tier fallback needing neither `trycloudflare.com` nor Workers VPC [details](docs/roadmap/R48.md#r48-durable-object-websocket-relay-backend-do-relay)
   - [x] R48a SSH and TCP — `ssh`, `scp` and TCP forwards work through `serve --backend do-relay` with the same credentials and encryption as elsewhere, and copies of any size survive dropped connections [details](docs/roadmap/R48.md#r48a-ssh-and-tcp)
-  - [ ] R48b HTTP and sign-in — HTTP routes, server-sent events and password, passkey and email login work through `do-relay` [draft] [details](docs/roadmap/R48.md#r48b-http-and-sign-in)
-  - [ ] R48c Automatic choice — `--backend auto` serves over port 443 when port 7844 cannot be reached, and says so [draft] [details](docs/roadmap/R48.md#r48c-automatic-choice)
+  - [x] R48b HTTP and sign-in — HTTP routes, WebSockets, server-sent events and password and passkey login work through `do-relay` [details](docs/roadmap/R48.md#r48b-http-and-sign-in)
+  - [ ] R48c Automatic choice — `--backend auto` serves over port 443 when port 7844 cannot be reached, and says so [details](docs/roadmap/R48.md#r48c-automatic-choice)
 
 ## Reliability
 

@@ -323,7 +323,7 @@ async fn exercise(
             BackendTunnel::Named(credentials) => {
                 inspector.relay().delete_tunnel(credentials.tunnel_id).await?;
             }
-            BackendTunnel::DurableObject {} => anyhow::bail!("this fixture serves HTTP, which do-relay does not carry"),
+            BackendTunnel::DurableObject {} => anyhow::bail!("this fixture replaces a tunnel, and do-relay has none"),
         }
     }
     let recovered = run_lifetime(root, account, name, url, http, inspector, "recovery", Some(&initial.tunnel)).await?;

@@ -155,19 +155,6 @@ impl ResolvedAuth {
             || self.policy.is_some()
     }
 
-    /// Refuses what the Durable Object relay cannot carry yet.
-    pub(super) fn check_backend(&self, routes: &RouteSet, backend: &RelayBackend) -> Result<()> {
-        let needs_pages = routes.has_http() || self.password.is_some() || self.passkeys.is_some();
-        if *backend == RelayBackend::DurableObject && needs_pages {
-            return Err(Error::InvalidConfig(
-                "the do-relay backend carries SSH and TCP only so far: remove HTTP routes and password or passkey \
-                 accounts, and protect it with a secret or an access policy"
-                    .into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Gives a tunnel behind a Worker its relay secret if it needs one and removes it otherwise; returns whether it
     /// changed.
     pub(super) fn prepare(&self, checkpoint: &mut RelayCheckpoint, backend: &RelayBackend) -> Result<bool> {

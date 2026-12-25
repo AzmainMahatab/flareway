@@ -43,7 +43,7 @@ Brief Cloudflare API outages (no answer, HTTP 429 or 5xx) are retried automatica
 - Run `flareway status` (or configure `--health-addr` / `--health-file`) to inspect live phase, connected HA count, active protocol (`quic` vs `http2`), and per-connection retry errors.
 
 **`tunnel connection unavailable`** repeating with a growing `retry_in`: the edge cannot be reached. Outbound
-TCP and UDP port 7844 must be open; if your network blocks them, `--backend do-relay` carries SSH and TCP over port 443. A startup DNS failure is retried the same way, so `serve` can be started
+TCP and UDP port 7844 must be open; if your network blocks them, `--backend do-relay` uses port 443 instead. A startup DNS failure is retried the same way, so `serve` can be started
 before the network is up.
 
 **`QUIC unavailable; switching this connection to HTTP/2`**: UDP 7844 is blocked or QUIC failed. This is
@@ -63,8 +63,8 @@ curl -sI https://NAME.SUBDOMAIN.workers.dev/ | grep -i x-flareway-offline-reason
   running or not yet registered. Start `serve`, or wait for its URL announcement.
 - `fetch failed: ProxyError: destination_not_found` or `HandshakeTimeoutError`: the same with the `vpc` backend.
 - `fetch failed: ...` with another reason: the Worker could not reach the tunnel at all.
-- `no connector is connected to the hub` (`do-relay`): the connector is not running or has lost its connection. This backend
-  serves no page at `/`, so ask `https://NAME.SUBDOMAIN.workers.dev/.flareway/ready` instead.
+- `no connector is connected to the hub` (`do-relay`): the connector is not running or has lost its connection.
+- `the connector gave no answer: ...` (`do-relay`): the connection broke while the request was running. Reload the page.
 - `hub failed: ...` (`do-relay`): Cloudflare is restarting the Durable Object. Try again.
 - The `cf-ray` value identifies the request if you report a problem.
 

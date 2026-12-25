@@ -11,8 +11,8 @@ import {
   sameSecret,
   textEncoder,
 } from "./shared.js";
+import { WEB_TAG, Web, isBrowser } from "./web.js";
 
-const READY_PATH = "/.flareway/ready";
 const CONNECTOR_PATH = "/.flareway/connector";
 const LINK_PATH = "/.flareway/link";
 const PROTOCOL_HEADER = "sec-websocket-protocol";
@@ -29,8 +29,11 @@ const HMAC = { name: "HMAC", hash: "SHA-256" };
 const HUB_NAME = "hub";
 // Why: requests to the hub need an absolute URL; only the path is read.
 const HUB_ORIGIN = "https://hub";
-const HUB_READY = "/ready";
 const HUB_CONTROL = "/control";
+const HUB_WEB = "/web";
+// Why: a browser's request keeps its own path, so only the host can tell it from the requests above.
+const WEB_HOST = "web";
+const CONNECTOR_WEB_PATH = `${CONNECTOR_PATH}${HUB_WEB}`;
 
 const CONTROL_TAG = "control";
 /** @typedef {"client" | "connector"} Side */
@@ -38,6 +41,7 @@ const CONTROL_TAG = "control";
 const OTHER_SIDE = { client: "connector", connector: "client" };
 
 const CLOSE_DONE = 1000;
+const CLOSE_ABNORMAL = 1006;
 const CLOSE_LINK_REPLACED = 4000;
 const CLOSE_CONTROL_REPLACED = 4001;
 // Why: RFC 6455 reserves these for closes without a code; they may not be sent.
@@ -54,11 +58,23 @@ const UNSENDABLE_CLOSES = [1005, 1006, 1015];
  */
 export async function serveHub(request, path, isCarrier, hub, secret) {
   if (!secret) return forbidden("The relay has no secret\n");
-  if (path === READY_PATH) return askHub(hub, HUB_READY, {});
   if (isCarrier) return openLink(request, hub, secret);
   if (path === LINK_PATH) return resumeLink(request, hub, secret);
   if (matchesPrefix(path, CONNECTOR_PATH)) return serveConnector(request, path, hub, secret);
-  return carriersOnly();
+  return notFound();
+}
+
+/** Whether the hub itself answers this path, and not the connector. @param {string} path @returns {boolean} */
+export function isReserved(path) {
+  return path === LINK_PATH || matchesPrefix(path, CONNECTOR_PATH);
+}
+
+/** Passes a browser's request on. The caller has already replaced the headers that only this Worker may set.
+ * @param {DurableObjectNamespace} hub @param {Request} request @returns {Promise<Response>} */
+export function askWeb(hub, request) {
+  const url = new URL(request.url);
+  url.host = WEB_HOST;
+  return hub.get(hub.idFromName(HUB_NAME)).fetch(new Request(url, request));
 }
 
 /** @param {Request} request @param {DurableObjectNamespace} hub @param {string} secret @returns {Promise<Response>} */
@@ -89,7 +105,7 @@ async function serveConnector(request, path, hub, secret) {
     return forbidden("Connector authentication required\n");
   }
   const hubPath = connectorHubPath(path);
-  if (!hubPath) return carriersOnly();
+  if (!hubPath) return notFound();
   const id = request.headers.get(CONNECTOR_ID_HEADER) ?? "";
   if (!isUpgrade(request) || !CONNECTOR_ID_RE.test(id)) return upgradeRequired();
   return dial(request, hub, hubPath, { [CONNECTOR_ID_HEADER]: id });
@@ -98,6 +114,7 @@ async function serveConnector(request, path, hub, secret) {
 /** @param {string} path @returns {string | null} */
 function connectorHubPath(path) {
   if (path === CONNECTOR_PATH) return HUB_CONTROL;
+  if (path === CONNECTOR_WEB_PATH) return HUB_WEB;
   const session = path.slice(CONNECTOR_PATH.length + 1);
   return SESSION_RE.test(session) ? linkPath(session, "connector") : null;
 }
@@ -182,9 +199,9 @@ function upgradeRequired() {
 }
 
 /** @returns {Response} */
-function carriersOnly() {
-  return new Response("The do-relay backend carries only SSH and TCP so far\n", {
-    status: 501,
+function notFound() {
+  return new Response("Not found\n", {
+    status: 404,
     headers: { "cache-control": "no-store", "content-type": "text/plain; charset=utf-8" },
   });
 }
@@ -199,12 +216,15 @@ export class Hub {
   /** @param {DurableObjectState} ctx */
   constructor(ctx) {
     this.ctx = ctx;
+    this.web = new Web(ctx);
   }
 
   /** @param {Request} request @returns {Promise<Response>} */
   async fetch(request) {
-    const { pathname } = new URL(request.url);
-    if (pathname === HUB_READY) return this.controlSocket() ? new Response(null, { status: 204 }) : noConnector();
+    const { hostname, pathname } = new URL(request.url);
+    // Why: a connector that is about to stop closes its control socket first, and only finishes what it has.
+    if (hostname === WEB_HOST) return this.controlSocket() ? this.web.fetch(request) : noConnector();
+    if (pathname === HUB_WEB) return this.acceptWeb(request);
     if (pathname === HUB_CONTROL) return this.acceptControl(request);
     const [, side, session] = pathname.split("/");
     return side === "client" ? this.acceptClient(request, session) : this.acceptConnector(request, session);
@@ -222,6 +242,7 @@ export class Hub {
     for (const link of this.ctx.getWebSockets("connector")) {
       if (noteOf(link).connector !== connector) retire(link, CLOSE_LINK_REPLACED);
     }
+    if (this.ctx.getWebSockets(WEB_TAG).some((web) => noteOf(web).connector !== connector)) this.endWeb();
     const answer = this.accept(request, [CONTROL_TAG], { connector });
     // Why: an open message sent into the connector's dead old socket is lost, while the client's own socket stays
     // healthy and gives the client no reason to dial again.
@@ -229,6 +250,21 @@ export class Hub {
       if (isLive(client)) this.announce(client);
     }
     return answer;
+  }
+
+  /** @param {Request} request @returns {Response} */
+  acceptWeb(request) {
+    const connector = connectorId(request);
+    const control = this.controlSocket();
+    if (control && noteOf(control).connector !== connector) return replacedConnector();
+    this.endWeb();
+    return this.accept(request, [WEB_TAG], { connector });
+  }
+
+  /** Ends the shared connection for web requests and all that it carried. */
+  endWeb() {
+    this.replace(WEB_TAG, CLOSE_LINK_REPLACED);
+    this.web.connectorGone();
   }
 
   /** @param {Request} request @param {string} session @returns {Response} */
@@ -305,15 +341,39 @@ export class Hub {
 
   /** @param {WebSocket} socket @param {string | ArrayBuffer} message */
   webSocketMessage(socket, message) {
+    const tags = this.ctx.getTags(socket);
+    if (isBrowser(tags)) return this.web.fromBrowser(socket, message);
+    if (tags[0] === WEB_TAG) {
+      if (message instanceof ArrayBuffer && !noteOf(socket).replaced) this.web.fromConnector(message);
+      return;
+    }
     // Why: a message still arriving on a replaced socket is older than the new socket's HELLO. An old byte count passed
     // on after it would look like a different peer and end the link.
     if (this.isControl(socket) || noteOf(socket).replaced) return;
     this.peer(socket)?.send(message);
   }
 
-  /** @param {WebSocket} socket @param {number} code */
-  webSocketClose(socket, code) {
+  /** @param {WebSocket} socket @param {number} code @param {string} reason */
+  webSocketClose(socket, code, reason) {
     answerClose(socket, code);
+    this.ended(socket, code, reason);
+  }
+
+  /** @param {WebSocket} socket */
+  webSocketError(socket) {
+    this.ended(socket, CLOSE_ABNORMAL, "");
+  }
+
+  /** @param {WebSocket} socket @param {number} code @param {string} reason */
+  ended(socket, code, reason) {
+    const tags = this.ctx.getTags(socket);
+    if (isBrowser(tags)) return this.web.browserClosed(socket, code, reason);
+    if (tags[0] === WEB_TAG) {
+      if (noteOf(socket).replaced) return;
+      // Why: a broken socket may be reported twice, and by then another one can be in its place.
+      socket.serializeAttachment({ replaced: true });
+      return this.web.connectorGone();
+    }
     if (code !== CLOSE_DONE || this.isControl(socket) || noteOf(socket).replaced) return;
     this.peer(socket)?.close(CLOSE_DONE, "link ended");
   }

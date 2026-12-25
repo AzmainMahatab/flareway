@@ -342,7 +342,6 @@ impl RelayTunnelBuilder {
         }
         self.auth.warn_about_gaps(&self.routes);
         let auth = self.auth.resolve(&self.routes)?;
-        auth.check_backend(&self.routes, &self.backend)?;
         let source = TunnelSource::new(network, relay, self.name, auth.mode(), self.backend)?;
         // Why boxed, as `acquire` below: nested, retried requests whose state would otherwise sit in every caller.
         let RelayUrl { url, hostname } = match &source.backend {

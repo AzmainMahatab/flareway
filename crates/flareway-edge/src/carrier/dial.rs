@@ -18,6 +18,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{self, handshake};
 use tokio_util::either::Either;
 
@@ -95,7 +96,11 @@ async fn upgrade(
     request: handshake::client::Request,
     transport: CarrierTransport,
 ) -> Result<(CarrierSocket, handshake::client::Response), CarrierError> {
-    tokio_tungstenite::client_async(request, transport).await.map_err(|err| match err {
+    // Why: the relay passes a message on in one frame, and a larger one would end everything on the connection. Frames get
+    // the limit that whole messages have.
+    let whole = WebSocketConfig::default().max_message_size;
+    let config = WebSocketConfig::default().max_frame_size(whole);
+    tokio_tungstenite::client_async_with_config(request, transport, Some(config)).await.map_err(|err| match err {
         // Why: the only subprotocol a client offers is the encrypted one.
         tungstenite::Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(_)) => {
             CarrierError::E2e("server did not negotiate E2E encryption on this route")

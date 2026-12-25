@@ -4,7 +4,7 @@
 # ///
 """Sign in with a password through real tunnels: the login page, HTTP Basic, `flareway login`, and signing out.
 
-Runs once per backend. `vpc` and `relay` create one `flareway-test-` Worker each (and `vpc` one tunnel) and delete them
+Runs once per backend. `vpc`, `relay` and `do-relay` create one `flareway-test-` Worker each (and `vpc` one tunnel) and delete them
 with `flareway cleanup`, also after a failure; `quick` needs no account. With `--domain`, only `zone` runs: it creates one
 tunnel and one DNS record at a random `flareway-test-` name in that domain, and deletes both.
 
@@ -32,7 +32,7 @@ from pathlib import Path
 import httpx
 
 LOGGER = logging.getLogger("flareway.live.password")
-BACKENDS = ("quick", "vpc", "relay")
+BACKENDS = ("quick", "vpc", "relay", "do-relay")
 # Why: serve itself gives up after a two-minute readiness wait, which follows the deployment.
 START_DEADLINE = 180
 STOP_DEADLINE = 45

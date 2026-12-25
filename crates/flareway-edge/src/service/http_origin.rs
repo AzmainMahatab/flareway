@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use flareway_auth::{AuthError, STRIPPED_ORIGIN_HEADERS, cookies};
 use http::uri::{Authority, PathAndQuery};
-use http::{HeaderValue, Request, Response, StatusCode, Uri, header, request};
+use http::{HeaderValue, Method, Request, Response, StatusCode, Uri, header, request};
 use http_body_util::{BodyExt, Either, Empty};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
@@ -24,6 +24,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
+use tokio_util::task::AbortOnDropHandle;
 use tower_service::Service as TowerService;
 use tracing::{debug, warn};
 
@@ -74,6 +75,7 @@ pub struct HttpOrigin {
     is_https: bool,
     strip_prefix: Option<PathPrefix>,
     host_header: Option<HeaderValue>,
+    connector: OriginConnector,
     client: Client<OriginConnector, OriginBody>,
 }
 
@@ -92,8 +94,9 @@ impl std::fmt::Debug for HttpOrigin {
 impl HttpOrigin {
     #[must_use]
     pub fn new(authority: Authority) -> Self {
-        let client = Client::builder(TokioExecutor::new()).build(OriginConnector::tcp_plain());
-        Self { authority, unix_path: None, is_https: false, strip_prefix: None, host_header: None, client }
+        let connector = OriginConnector::tcp_plain();
+        let client = Client::builder(TokioExecutor::new()).build(connector.clone());
+        Self { authority, unix_path: None, is_https: false, strip_prefix: None, host_header: None, connector, client }
     }
 
     pub fn with_options(authority: Authority, options: HttpOriginOptions) -> Result<Self, EdgeError> {
@@ -102,8 +105,9 @@ impl HttpOrigin {
             None => (false, OriginConnector::tcp_plain()),
             Some(tls) => (true, OriginConnector::tcp_https(&authority, &tls)?),
         };
-        let client = Client::builder(TokioExecutor::new()).build(connector);
-        Ok(Self { authority, unix_path: None, is_https, strip_prefix, host_header: options.host_header, client })
+        let client = Client::builder(TokioExecutor::new()).build(connector.clone());
+        let host_header = options.host_header;
+        Ok(Self { authority, unix_path: None, is_https, strip_prefix, host_header, connector, client })
     }
 
     // Why: the Unix implementation consumes both arguments by value; non-Unix builds return an unsupported-platform error.
@@ -124,7 +128,7 @@ impl HttpOrigin {
                 None => (false, OriginConnector::unix_plain(socket_path.clone())),
                 Some(tls) => (true, OriginConnector::unix_tls(socket_path.clone(), &tls)?),
             };
-            let client = Client::builder(TokioExecutor::new()).build(connector);
+            let client = Client::builder(TokioExecutor::new()).build(connector.clone());
             Ok(Self {
                 // Why: Hyper requires a syntactically valid URI authority for its internal pool; each HttpOrigin
                 // owns a dedicated Client, and origin_request sets the wire Host header from the eyeball or host_header.
@@ -133,6 +137,7 @@ impl HttpOrigin {
                 is_https,
                 strip_prefix,
                 host_header: options.host_header,
+                connector,
                 client,
             })
         }
@@ -186,14 +191,56 @@ impl HttpOrigin {
     }
 
     async fn proxy_http(&self, parts: &request::Parts, recv: EdgeBody, respond: EdgeResponder) {
+        let has_upload =
+            !hyper::body::Body::is_end_stream(&recv) && !matches!(parts.method, Method::GET | Method::HEAD);
         let request = match self.origin_request(parts, Either::Left(recv), Exchange::Http) {
             Ok(request) => request,
             Err(err) => return refuse_invalid_request(respond, &err).await,
         };
+        if has_upload {
+            return self.proxy_upload(request, respond).await;
+        }
         let Some(response) = self.round_trip(request).await else {
             return respond_with_status(respond, StatusCode::BAD_GATEWAY).await;
         };
         forward_response(response, respond).await;
+    }
+
+    /// Sends a request with a body on a connection of its own, which closes if the eyeball leaves.
+    ///
+    /// Why not from the pool: a pooled connection has a task of its own. While the origin does not read, that task waits
+    /// to write and does not notice that the request was given up, so the origin would keep an upload that nobody waits for.
+    async fn proxy_upload(&self, request: Request<OriginBody>, respond: EdgeResponder) {
+        let (response, connection) = match self.send_upload(request).await {
+            Ok(sent) => sent,
+            Err(err) => {
+                warn!(%err, origin = %self.display_target(), "origin unreachable");
+                return respond_with_status(respond, StatusCode::BAD_GATEWAY).await;
+            }
+        };
+        if forward_response(response, respond).await {
+            // Why: the origin may answer first and read the rest of the upload afterwards.
+            connection.detach();
+        }
+    }
+
+    async fn send_upload(
+        &self,
+        mut request: Request<OriginBody>,
+    ) -> Result<(Response<Incoming>, AbortOnDropHandle<()>), Box<dyn std::error::Error + Send + Sync>> {
+        let stream = self.connector.clone().call(request.uri().clone()).await?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(stream).await?;
+        let connection = AbortOnDropHandle::new(tokio::spawn(async move {
+            if let Err(err) = connection.await {
+                debug!(%err, "an upload's connection to the origin ended");
+            }
+        }));
+        // Why: an origin expects only the path here, and the host in its header.
+        let host = HeaderValue::from_str(self.authority.as_str())?;
+        request.headers_mut().entry(header::HOST).or_insert(host);
+        let path = request.uri().path_and_query().cloned().unwrap_or_else(|| PathAndQuery::from_static("/"));
+        *request.uri_mut() = path.into();
+        Ok((sender.send_request(request).await?, connection))
     }
 
     async fn proxy_websocket(&self, parts: &request::Parts, recv: EdgeBody, respond: EdgeResponder) {
@@ -205,7 +252,8 @@ impl HttpOrigin {
             return respond_with_status(respond, StatusCode::BAD_GATEWAY).await;
         };
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
-            return forward_response(response, respond).await;
+            forward_response(response, respond).await;
+            return;
         }
         let send = match respond.send_origin(response.status(), response.headers(), false).await {
             Ok(send) => send,
@@ -332,39 +380,45 @@ async fn refuse_invalid_request(respond: EdgeResponder, error: &AuthError) {
     respond_with_status(respond, StatusCode::BAD_REQUEST).await;
 }
 
-async fn forward_response(response: Response<Incoming>, respond: EdgeResponder) {
+/// Passes an origin's answer on, and returns whether the eyeball got all of it.
+async fn forward_response(response: Response<Incoming>, respond: EdgeResponder) -> bool {
     let (parts, mut body) = response.into_parts();
     let empty = hyper::body::Body::is_end_stream(&body);
     let mut writer = match respond.send_origin(parts.status, &parts.headers, empty).await {
         Ok(send) => send,
-        Err(err) => return debug!(%err, "eyeball left before the response head"),
+        Err(err) => {
+            debug!(%err, "eyeball left before the response head");
+            return false;
+        }
     };
     if empty {
-        return;
+        return true;
     }
     while let Some(frame) = body.frame().await {
         let frame = match frame {
             Ok(frame) => frame,
-            Err(err) => return debug!(%err, "origin response body failed"),
+            Err(err) => {
+                debug!(%err, "origin response body failed");
+                return false;
+            }
         };
         let outcome = match frame.into_data() {
             Ok(data) => writer.send_bytes(data).await,
             Err(frame) => match frame.into_trailers() {
-                Ok(trailers) => return log_send(writer.send_trailers(trailers).await),
+                Ok(trailers) => return is_sent(writer.send_trailers(trailers).await),
                 Err(_) => Ok(()),
             },
         };
         if let Err(err) = outcome {
-            return debug!(%err, "eyeball left during the response body");
+            debug!(%err, "eyeball left during the response body");
+            return false;
         }
     }
-    log_send(writer.shutdown().await);
+    is_sent(writer.shutdown().await)
 }
 
-fn log_send(result: std::io::Result<()>) {
-    if let Err(err) = result {
-        debug!(%err, "could not finish the response stream");
-    }
+fn is_sent(result: io::Result<()>) -> bool {
+    result.inspect_err(|err| debug!(%err, "could not finish the response stream")).is_ok()
 }
 
 #[derive(Clone)]
@@ -657,7 +711,6 @@ mod tests {
     use super::*;
     use crate::ingress::Ingress;
     use crate::service::Service;
-    use http::Method;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use tokio::task::JoinSet;

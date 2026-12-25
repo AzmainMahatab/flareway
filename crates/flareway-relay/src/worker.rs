@@ -17,9 +17,10 @@ use crate::zone::ZoneDns;
 
 const MAIN_MODULE: &str = "relay.js";
 /// The Worker's script, by module name. Every target gets all of them.
-const MODULES: [(&str, &str); 3] = [
+const MODULES: [(&str, &str); 4] = [
     (MAIN_MODULE, include_str!("relay.js")),
     ("hub.js", include_str!("hub.js")),
+    ("web.js", include_str!("web.js")),
     ("shared.js", include_str!("shared.js")),
 ];
 /// The Worker's binding to its tunnel; only a relay that uses Workers VPC has it.
@@ -31,6 +32,8 @@ const HUB_CLASS: &str = "Hub";
 const HUB_MIGRATION: Migration<'static> = Migration { new_tag: "v1", new_sqlite_classes: [HUB_CLASS] };
 // Why: pins the Workers runtime behaviour the relay was verified against (live tests, 2026-09).
 const COMPATIBILITY_DATE: &str = "2026-09-01";
+// Why: tells the hub that a browser has left, so that the request ends at the origin too. The default from 2026-11-17 on.
+const REQUEST_SIGNAL: &str = "enable_request_signal";
 /// Tag on every Worker flareway uploads, so cleanup never touches anything else in the account.
 pub const WORKER_TAG: &str = "flareway";
 // Why: Cloudflare caps GET /workers/workers per_page at 100 (verified live 2026-12-25).
@@ -81,6 +84,7 @@ impl RelaySettings {
             hash.update(script);
         }
         hash.update(COMPATIBILITY_DATE);
+        hash.update(REQUEST_SIGNAL);
         hash.update(serde_json::to_vec(self).expect("invariant: relay settings contain serializable secrets"));
         URL_SAFE_NO_PAD.encode(hash.finalize())
     }
@@ -130,6 +134,7 @@ impl std::fmt::Display for WorkerName {
 struct Metadata<'a> {
     main_module: &'a str,
     compatibility_date: &'a str,
+    compatibility_flags: [&'a str; 1],
     bindings: Vec<Binding<'a>>,
     // Why: version uploads replace the full binding set; omitted secrets must disappear when protection is disabled.
     keep_bindings: [&'a str; 0],
@@ -188,6 +193,7 @@ impl RelaySettings {
         Metadata {
             main_module: MAIN_MODULE,
             compatibility_date: COMPATIBILITY_DATE,
+            compatibility_flags: [REQUEST_SIGNAL],
             bindings: self.bindings(),
             keep_bindings: [],
             tags: [WORKER_TAG],

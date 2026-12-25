@@ -44,7 +44,7 @@ from playwright.async_api import Error as BrowserError
 from playwright.async_api import Page, async_playwright
 
 LOGGER = logging.getLogger("flareway.live.passkey")
-BACKENDS = ("vpc", "relay")
+BACKENDS = ("vpc", "relay", "do-relay")
 # Why: serve rereads its passkeys every second; the rest is headroom for the request that notices.
 REVOKE_DEADLINE = 15
 

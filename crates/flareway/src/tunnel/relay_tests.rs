@@ -1103,17 +1103,6 @@ async fn a_deleted_do_relay_worker_is_deployed_again_but_a_takeover_stops_the_co
 }
 
 #[tokio::test]
-async fn the_do_relay_backend_refuses_what_needs_web_pages() {
-    let hash = "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
-    let accounts = format!("alice:{hash}").parse().expect("accounts");
-    let password = PasswordOptions { accounts, basic: false };
-    for refused in [builder().http("/", "8080").expect("route"), builder().password(password)] {
-        let outcome = bounded(refused.backend(RelayBackend::DurableObject).start(CancellationToken::new())).await;
-        assert!(matches!(outcome.map(drop), Err(Error::InvalidConfig(_))));
-    }
-}
-
-#[tokio::test]
 async fn only_quick_tunnels_offer_email_login() {
     for backend in [RelayBackend::Vpc, zone("app.example.com"), RelayBackend::DurableObject] {
         let tunnel = builder().backend(backend).allow_tcp_email("*@example.com").expect("rule");

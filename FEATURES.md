@@ -20,8 +20,8 @@
   it and no email login is configured.
 - **Your own domain:** `--hostname app.example.com` serves at a name in your Cloudflare zone without a Worker, so its daily
   request limit does not apply. flareway manages the DNS record and never changes one it did not create.
-- **Where only HTTPS gets out:** `--backend do-relay` carries SSH and TCP over port 443 through a Durable Object, without a tunnel.
-  Sessions outlive dropped connections and redeployments, and transfers have no size limit. HTTP routes are not carried yet.
+- **Where only HTTPS gets out:** `--backend do-relay` carries web pages, SSH and TCP over port 443 through a Durable Object,
+  without a tunnel. SSH and TCP sessions outlive dropped connections, and their transfers have no size limit.
 - **Quick tunnels:** `flareway quick --http <addr> --ssh <addr>` gives a random `*.trycloudflare.com` URL. Its
   readiness probes resolve through Cloudflare DNS, so Windows' negative DNS cache can't poison the new name.
 - **One hostname for SSH, TCP and multiple HTTP origins.** `/.flareway/ssh` carries SSH, `/.flareway/tcp/NAME` carries named TCP
@@ -66,7 +66,7 @@
 - **Persistent state:** atomic credential and deployment-state replacement, isolated per account and Worker name,
   with an OS lock preventing simultaneous owners. Missing state provisions a tunnel; malformed state is an error.
 - **Password login:** `--auth-password-file` on `serve` and `quick` puts every route behind accounts with Argon2id hashes,
-  on every backend except `do-relay`, without an outside login service. The login form is on the tunnel's own address, so password
+  on every backend, without an outside login service. The login form is on the tunnel's own address, so password
   managers can fill it in; `flareway login` works for SSH and TCP routes. Guessing is slowed per client address.
   `--auth-basic` admits WebDAV clients, `--login-lifetime` sets how long a login lasts, and `flareway auth hash-password`
   creates the accounts. In the library: `password` and `login_lifetime` on both tunnel builders.

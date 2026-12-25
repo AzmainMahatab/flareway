@@ -1,13 +1,14 @@
 # /// script
 # requires-python = ">=3.14"
-# dependencies = ["asyncssh>=2.21", "httpx>=0.28"]
+# dependencies = ["aiohttp>=3.13", "asyncssh>=2.21", "httpx>=0.28"]
 # ///
-"""Copy files over real SSH through the do-relay backend while Cloudflare drops every connection.
+"""Copy files over real SSH, and load web pages, through the do-relay backend while Cloudflare drops every connection.
 
 `scp` runs through `flareway proxy` against an SSH server on loopback. The check deploys the relay's own script again with one
 more path, whose random name is known only to it, that kills the Durable Object. This is what an eviction does, and it
 drops the sockets of both ends. (A deployment alone leaves them open.) The connector's log shows whether connections were
 lost; a run without any fails, because it proved nothing. A copy passes only if the file arrives with the same SHA-256.
+Web requests go to a small server on loopback: a page of many files, large transfers, events and a WebSocket.
 One `flareway-test-` Worker is created, and deleted with `flareway cleanup`, also after a failure.
 
 Usage: uv run tools/live_do_relay.py --token-file PATH_TO_TOKEN_FILE --flareway PATH_TO_BINARY [--mib 64] [--cuts 2]
@@ -31,13 +32,14 @@ from pathlib import Path
 
 import asyncssh
 import httpx
+from aiohttp import ClientSession, ClientTimeout, web
 from live_password import check, echo, reaches_echo, read_credentials, running
 
 LOGGER = logging.getLogger("flareway.live.do_relay")
 ANNOUNCED = re.compile(r"^SSH: .*<user>@(\S+)")
 MIB = 1024 * 1024
 SCRIPTS = Path(__file__).resolve().parents[1] / "crates/flareway-relay/src"
-MODULES = ("relay.js", "hub.js", "shared.js")
+MODULES = ("relay.js", "hub.js", "web.js", "shared.js")
 COMPATIBILITY_DATE = "2026-09-01"
 # Why: the new version reached the test location within a few seconds; a minute covers a slow one.
 KILL_DEADLINE = 60
@@ -47,6 +49,19 @@ LOST = "the relay connection is gone"
 # Why: below this a copy is stuck rather than slow; the slowest line tested carried 2.4 MiB/s.
 SLOWEST_MIB_PER_SECOND = 0.5
 COMMAND_DEADLINE = 60
+# Why: browsers open up to 100 requests to one address at a time, and development servers split a page into hundreds of files.
+PAGE_FILES = 300
+AT_ONCE = 100
+WEB_MIB = 32
+# Why: together more than the 16 MiB that the hub keeps for uploads, but little enough for a slow line, because Cloudflare
+# takes in the start of an upload before it passes the request on.
+STUCK_UPLOADS = 20
+STUCK_MIB = 2
+# Why: above 16 MiB, where a WebSocket library's default limit for one frame lies.
+LARGE_MESSAGE = 17 * MIB
+EVENTS = 10
+# Why: the connector dials again within a second; a web page only has to work again soon.
+RECOVERED_WITHIN = 15
 # Why: one message tells the client; without it, the client would wait for ten minutes.
 TOLD_WITHIN = 15
 
@@ -159,12 +174,183 @@ class Session:
         return statistics.median(delays)
 
 
+class Site:
+    """The web server behind the HTTP route, and the checks of what arrives from it."""
+
+    def __init__(self) -> None:
+        self.data = secrets.token_bytes(WEB_MIB * MIB)
+        self.waiting = 0
+
+    async def file(self, request: web.Request) -> web.Response:
+        return web.Response(body=request.match_info["number"].encode() * 1000)
+
+    async def big(self, request: web.Request) -> web.Response:
+        if request.method == "PUT":
+            return web.Response(text=hashlib.sha256(await request.read()).hexdigest())
+        return web.Response(body=self.data)
+
+    async def events(self, request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(headers={"content-type": "text/event-stream"})
+        await response.prepare(request)
+        for _ in range(EVENTS):
+            await response.write(f"data: {time.monotonic()}\n\n".encode())
+            await asyncio.sleep(0.2)
+        return response
+
+    async def stuck(self, request: web.Request) -> web.StreamResponse:
+        """Starts an answer, reads nothing, and ends only when the client has left.
+
+        Why it writes: aiohttp stops watching a connection while an upload on it waits to be read.
+        """
+        response = web.StreamResponse()
+        await response.prepare(request)
+        self.waiting += 1
+        try:
+            while True:
+                await response.write(b".")
+                await asyncio.sleep(0.2)
+        except ConnectionError:
+            LOGGER.debug("a client of the stuck upload left")
+        finally:
+            self.waiting -= 1
+        return response
+
+    async def live(self, request: web.Request) -> web.WebSocketResponse:
+        socket = web.WebSocketResponse(protocols=["live"], max_msg_size=0)
+        await socket.prepare(request)
+        async for message in socket:
+            await socket.send_str(message.data)
+        return socket
+
+    async def start(self) -> tuple[web.AppRunner, int]:
+        app = web.Application(client_max_size=2 * WEB_MIB * MIB)
+        app.router.add_get("/file/{number}", self.file)
+        app.router.add_route("*", "/big", self.big)
+        app.router.add_get("/events", self.events)
+        app.router.add_get("/live", self.live)
+        app.router.add_route("*", "/stuck", self.stuck)
+        runner = web.AppRunner(app, shutdown_timeout=1)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        return runner, runner.addresses[0][1]
+
+    async def check(self, base: str, killer: Killer) -> None:
+        limits = httpx.Limits(max_connections=AT_ONCE)
+        async with httpx.AsyncClient(base_url=base, limits=limits, timeout=60) as http:
+
+            async def load(number: int) -> bool:
+                answer = await http.get(f"/file/{number}")
+                return answer.content == str(number).encode() * 1000
+
+            await load(0)
+            started = time.monotonic()
+            loaded = await asyncio.gather(*(load(n) for n in range(PAGE_FILES)))
+            took = time.monotonic() - started
+            check(all(loaded), f"a page of {PAGE_FILES} files loads in {took:.1f} s")
+            started = time.monotonic()
+            got = (await http.get("/big")).content
+            speed = WEB_MIB / (time.monotonic() - started)
+            check(
+                got == self.data,
+                f"{WEB_MIB} MiB download over HTTPS at {speed:.2f} MiB/s",
+            )
+            started = time.monotonic()
+            digest = (await http.put("/big", content=self.data)).text
+            speed = WEB_MIB / (time.monotonic() - started)
+            check(
+                digest == hashlib.sha256(self.data).hexdigest(),
+                f"and upload at {speed:.2f} MiB/s",
+            )
+            late = []
+            async with http.stream("GET", "/events") as events:
+                async for line in events.aiter_lines():
+                    if line:
+                        late.append(
+                            time.monotonic() - float(line.removeprefix("data: "))
+                        )
+            check(
+                len(late) == EVENTS and max(late) < 1,
+                f"server-sent events are at most {1000 * max(late):.0f} ms late",
+            )
+            await self.check_socket(base)
+            await self.check_leaving(http)
+            check(await killer.kill(), "the Durable Object dies again")
+            started = time.monotonic()
+            async with asyncio.timeout(RECOVERED_WITHIN):
+                while (await http.get("/file/1")).status_code != httpx.codes.OK:
+                    await asyncio.sleep(0.1)
+            LOGGER.info("ok: pages load again after %.1f s", time.monotonic() - started)
+
+    async def check_leaving(self, http: httpx.AsyncClient) -> None:
+        """Uploads that the app never reads stop nobody else, and end at the app when their browsers leave."""
+
+        body = self.data[: STUCK_MIB * MIB]
+
+        async def upload() -> None:
+            async with http.stream("PUT", "/stuck", content=body):
+                await asyncio.Event().wait()
+
+        async def until_waiting(number: int) -> None:
+            try:
+                async with asyncio.timeout(COMMAND_DEADLINE):
+                    while self.waiting != number:
+                        await asyncio.sleep(0.05)
+            except TimeoutError as err:
+                raise RuntimeError(
+                    f"{self.waiting} requests wait at the app, not {number}"
+                ) from err
+
+        browsers = [asyncio.create_task(upload()) for _ in range(STUCK_UPLOADS)]
+        await until_waiting(STUCK_UPLOADS)
+        started = time.monotonic()
+        stored = await http.put("/big", content=b"small")
+        took = time.monotonic() - started
+        check(
+            stored.text == hashlib.sha256(b"small").hexdigest(),
+            f"an upload beside {STUCK_UPLOADS} stuck ones takes {took:.1f} s",
+        )
+        for browser in browsers:
+            browser.cancel()
+        await asyncio.gather(*browsers, return_exceptions=True)
+        started = time.monotonic()
+        await until_waiting(0)
+        LOGGER.info(
+            "ok: the app hears within %.1f s that they left",
+            time.monotonic() - started,
+        )
+
+    async def check_socket(self, base: str) -> None:
+        async with (
+            ClientSession(timeout=ClientTimeout(total=COMMAND_DEADLINE)) as http,
+            http.ws_connect(
+                f"{base}/live", protocols=["live"], max_msg_size=0
+            ) as socket,
+        ):
+            delays = []
+            for number in range(KEYS_TYPED):
+                started = time.monotonic()
+                await socket.send_str(str(number))
+                if await socket.receive_str() != str(number):
+                    raise RuntimeError("the WebSocket returned another message")
+                delays.append(1000 * (time.monotonic() - started))
+            check(
+                socket.protocol == "live",
+                f"a WebSocket echoes in {statistics.median(delays):.0f} ms",
+            )
+            large = "x" * LARGE_MESSAGE
+            await socket.send_str(large)
+            check(
+                await socket.receive_str() == large,
+                f"and a message of {LARGE_MESSAGE // MIB} MiB",
+            )
+
+
 class Killer:
     """Kills the Worker's Durable Object on request."""
 
     def __init__(self, http: httpx.AsyncClient, base: str) -> None:
         self.http = http
-        self.path = f"/.flareway/kill-{secrets.token_hex(16)}"
+        self.path = f"/.flareway/connector/kill-{secrets.token_hex(16)}"
         self.url = base + self.path
         self.ready = f"{base}/.flareway/ready"
 
@@ -174,8 +360,8 @@ class Killer:
             name: (SCRIPTS / name).read_text(encoding="utf-8") for name in MODULES
         }
         additions = {
-            "  if (path === READY_PATH)": f'  if (path === "{self.path}") return askHub(hub, "/kill", {{}});\n',
-            "    if (pathname === HUB_READY)": '    if (pathname === "/kill") this.ctx.abort("live check");\n',
+            "  if (isCarrier) return openLink": f'  if (path === "{self.path}") return askHub(hub, "/kill", {{}});\n',
+            "    if (pathname === HUB_WEB)": '    if (pathname === "/kill") this.ctx.abort("live check");\n',
         }
         for before, addition in additions.items():
             if modules["hub.js"].count(before) != 1:
@@ -188,6 +374,7 @@ class Killer:
         metadata = {
             "main_module": MODULES[0],
             "compatibility_date": COMPATIBILITY_DATE,
+            "compatibility_flags": ["enable_request_signal"],
             "keep_bindings": ["secret_text", "durable_object_namespace"],
             "tags": ["flareway"],
         }
@@ -306,6 +493,9 @@ async def run(args: argparse.Namespace, folder: Path) -> None:
     serve += ["--ssh", str(ssh.get_port())]
     serve += ["--tcp", f"echo={tcp.sockets[0].getsockname()[1]}"]
     serve += ["--access-policy", str(policy)]
+    site = Site()
+    runner, web_port = await site.start()
+    serve += ["--http", str(web_port)]
     try:
         async with running(serve, env, ANNOUNCED) as announced:
             base = f"https://{announced[1]}"
@@ -327,6 +517,7 @@ async def run(args: argparse.Namespace, folder: Path) -> None:
             async with httpx.AsyncClient(headers=authorization, timeout=30) as http:
                 killer = Killer(http, base)
                 await killer.install(account, name)
+                await site.check(base, killer)
                 await exercise(session, killer, files, args)
             open_session = await session.open_shell()
             stopping = time.monotonic()
@@ -342,6 +533,7 @@ async def run(args: argparse.Namespace, folder: Path) -> None:
     finally:
         tcp.close()
         ssh.close()
+        await runner.cleanup()
         cleaned = False
         with contextlib.suppress(RuntimeError, TimeoutError):
             await command(*binary, "cleanup", "--name", name, env=env)

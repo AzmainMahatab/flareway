@@ -131,7 +131,8 @@ uv run tools/live_passkey.py --token-file PATH_TO_TOKEN_FILE --flareway target/d
 
 ### Over port 443
 
-`tools/live_do_relay.py` copies a file each way with `scp` through the `do-relay` backend. Meanwhile it kills
+`tools/live_do_relay.py` loads a page of 300 files, large transfers, events, a WebSocket and uploads that the app
+never reads through the `do-relay` backend, and then copies a file each way with `scp`. Meanwhile it kills
 the Durable Object, as an eviction does, which closes the connections of both ends. It also checks keys, a restart and
 cleanup. `--mib` sets the size of a copy, which counts against the account's daily limits:
 

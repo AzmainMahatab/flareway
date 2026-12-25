@@ -1,7 +1,7 @@
 // flareway relay: serves a fixed workers.dev URL by forwarding every request to the current tunnel.
 // Bindings: TARGET, TUNNEL when the tunnel is reached through Workers VPC, and optional RELAY_SECRET / TCP_SECRET / SSH_SECRET / ACCESS_POLICY encrypted text.
 // With HUB instead of TARGET there is no tunnel: a Durable Object joins the client with the connector (hub.js).
-import { serveHub } from "./hub.js";
+import { askWeb, isReserved, serveHub } from "./hub.js";
 import {
   CLIENT_IP_HEADER,
   LINK_HEADER,
@@ -121,19 +121,21 @@ export default {
       }
     }
 
-    if (env.HUB) {
+    const isHubPath = env.HUB && (isCarrierPath(inbound.pathname) || isReserved(inbound.pathname));
+    if (env.HUB && isHubPath) {
       const isCarrier = carrierRoute(inbound.pathname) !== null;
       return serveHub(request, inbound.pathname, isCarrier, env.HUB, env.RELAY_SECRET);
     }
 
-    const target = new URL(env.TARGET);
+    // Why: the hub has no address of its own, so redirects can only name the public one.
+    const target = env.HUB ? inbound : new URL(env.TARGET);
     const upstream = upstreamUrl(inbound, target);
     const headers = new Headers(request.headers);
     for (const name of STRIPPED_HEADERS) {
       headers.delete(name);
     }
     headers.delete(CLIENT_IP_HEADER);
-    if (env.RELAY_SECRET) {
+    if (env.RELAY_SECRET && !env.HUB) {
       headers.set(RELAY_SECRET_HEADER, env.RELAY_SECRET);
       headers.set(RELAY_HOST_HEADER, inbound.host);
     }
@@ -152,14 +154,15 @@ export default {
     let response;
     try {
       const forwarding = [new Request(upstream, request), { headers, redirect: "manual" }];
-      response = await (env.TUNNEL ? env.TUNNEL.fetch(...forwarding) : fetch(...forwarding));
+      if (env.HUB) response = await askWeb(env.HUB, new Request(...forwarding));
+      else response = await (env.TUNNEL ? env.TUNNEL.fetch(...forwarding) : fetch(...forwarding));
     } catch (err) {
       return offline(`fetch failed: ${err}`);
     }
     // WebSocket upgrades must be returned untouched.
     if (response.status === 101 || response.webSocket) return response;
     // Every connector response carries the marker; anything else is Cloudflare's page for a disconnected tunnel.
-    if (!response.headers.has(CONNECTOR_MARKER)) {
+    if (!env.HUB && !response.headers.has(CONNECTOR_MARKER)) {
       return offline(`upstream ${response.status} without connector marker, cf-ray ${response.headers.get("cf-ray")}`);
     }
 

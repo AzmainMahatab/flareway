@@ -11,6 +11,7 @@ pub mod discovery;
 mod error;
 pub mod ingress;
 pub mod object_relay;
+mod object_web;
 mod private_http;
 mod quic_connection;
 pub mod quick;

@@ -1,6 +1,7 @@
 //! The connector's side of a relay that is a Durable Object: everything goes over port 443.
 //!
-//! A control WebSocket announces each new session, and the connector then dials its own end of that session's link. The
+//! Web requests share one WebSocket ([`crate::object_web`]). For SSH and TCP, a control WebSocket announces each new
+//! session, and the connector then dials its own end of that session's link. The
 //! link carries the client's HTTP/1.1 connection, which the ingress answers as if Cloudflare had delivered it
 //! (`docs/adr/022-durable-object-relay.md`).
 
@@ -15,6 +16,7 @@ use futures_util::{SinkExt, StreamExt};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use rustls::ClientConfig;
 use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until};
 use tokio_tungstenite::tungstenite::Message;
@@ -27,10 +29,12 @@ use crate::EdgeError;
 use crate::carrier::dial::{Accepted, at_path, open_websocket, public_tls_config};
 use crate::carrier::{CarrierError, CarrierSocket, CarrierTransport};
 use crate::ingress::Ingress;
+use crate::object_web;
 use crate::private_http::{self, Eyeball};
 use crate::tunnel::{ConnectionProtocol, TunnelEvent};
 
 const CONNECTOR_PATH: &str = "/.flareway/connector";
+const WEB_PATH: &str = "/.flareway/connector/web";
 /// The relay closes a control socket with this code when another connector has opened one.
 const CLOSE_REPLACED: u16 = 4001;
 /// Tells the relay which run of a connector dials, so that it knows a second dial of the same one from a takeover.
@@ -40,8 +44,8 @@ const CONTROL_INDEX: u8 = 0;
 // Why: a session is 128 random bits in hexadecimal digits.
 const SESSION_DIGITS: usize = 32;
 // Why: Cloudflare answers a ping without waking the object, so a dead network shows within three missed answers.
-const PING_PERIOD: Duration = Duration::from_secs(20);
-const SILENCE_LIMIT: Duration = Duration::from_secs(45);
+pub(crate) const PING_PERIOD: Duration = Duration::from_secs(20);
+pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(45);
 // Why: a healthy dial takes well under a second; ten cover a slow network.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 // Why: a redeployed Worker accepts a new socket at once, while a lost network should not be dialed in a tight loop.
@@ -83,10 +87,7 @@ pub async fn run(
     let relay = Relay::new(config.url, config.secret, config.tls.unwrap_or_else(public_tls_config));
     let mut sessions = Sessions {
         relay: relay.clone(),
-        host,
-        ingress: Arc::new(config.ingress),
-        tunnel: config.hostname,
-        shutdown: shutdown.clone(),
+        origin: Origin::new(host, Arc::new(config.ingress), config.hostname, shutdown.clone()),
         serving: JoinMap::new(),
     };
     // Why the result does not matter, here and below: a listener that left is no reason to stop serving.
@@ -104,6 +105,7 @@ pub async fn run(
                 retry_in = FIRST_RETRY;
                 refused_since = None;
                 report(connected(&accepted.headers, accepted.peer));
+                sessions.serve_web();
                 match sessions.follow(accepted.socket).await {
                     ControlEnd::Shutdown => break Ok(()),
                     ControlEnd::Replaced => break Err(EdgeError::Replaced),
@@ -122,8 +124,7 @@ pub async fn run(
                 err.to_string()
             }
         };
-        // Why: many connectors that lost the same relay must not all come back at the same moment.
-        let wait = retry_in.mul_f64(0.5 + fastrand::f64() / 2.0);
+        let wait = jittered(retry_in);
         warn!(%error, ?wait, "the relay connection is gone; dialing again");
         report(TunnelEvent::Disconnected { conn_index: CONTROL_INDEX, error, retry_in: wait });
         retry_in = (retry_in * 2).min(MAX_RETRY);
@@ -139,6 +140,37 @@ pub async fn run(
     }
     report(TunnelEvent::Unregistered { conn_index: CONTROL_INDEX });
     outcome
+}
+
+/// Why: many connectors that lost the same relay must not all come back at the same moment.
+fn jittered(wait: Duration) -> Duration {
+    wait.mul_f64(0.5 + fastrand::f64() / 2.0)
+}
+
+/// Keeps the shared connection for web requests open until `shutdown`.
+async fn keep_web(relay: Relay, origin: Origin) {
+    let shutdown = origin.shutdown.clone();
+    let mut retry_in = FIRST_RETRY;
+    while !shutdown.is_cancelled() {
+        let dialed = tokio::select! {
+            () = shutdown.cancelled() => return,
+            dialed = relay.dial(WEB_PATH) => dialed,
+        };
+        // Why only a debug message: the control connection meets the same trouble and reports it.
+        match dialed {
+            Ok(accepted) => {
+                retry_in = FIRST_RETRY;
+                let reason = object_web::serve(accepted.socket, origin.clone(), shutdown.clone()).await;
+                debug!(reason, "the connection for web requests ended");
+            }
+            Err(err) => debug!(%err, "the connection for web requests was not opened"),
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(jittered(retry_in)) => {}
+        }
+        retry_in = (retry_in * 2).min(MAX_RETRY);
+    }
 }
 
 /// What a refusal means if it does not go away.
@@ -223,23 +255,55 @@ enum ControlEnd {
     Lost(String),
 }
 
-struct Sessions {
-    relay: Relay,
+/// What answers the requests that arrive over the relay.
+#[derive(Debug, Clone)]
+pub(crate) struct Origin {
     host: HeaderValue,
     ingress: Arc<Ingress>,
     tunnel: Arc<str>,
     shutdown: CancellationToken,
-    /// The links being served, by session.
+}
+
+impl Origin {
+    pub(crate) const fn new(
+        host: HeaderValue,
+        ingress: Arc<Ingress>,
+        tunnel: Arc<str>,
+        shutdown: CancellationToken,
+    ) -> Self {
+        Self { host, ingress, tunnel, shutdown }
+    }
+
+    /// Serves the HTTP connection of a client at `address`.
+    pub(crate) async fn serve<T>(self, io: T, address: Option<HeaderValue>)
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let eyeball = Eyeball { host: self.host, address };
+        private_http::serve_eyeball(io, Some(eyeball), self.ingress, self.tunnel, self.shutdown).await;
+    }
+}
+
+struct Sessions {
+    relay: Relay,
+    origin: Origin,
+    /// The links being served, by session, and the connection for web requests under its path.
     serving: JoinMap<String, ()>,
 }
 
 impl Sessions {
+    fn serve_web(&mut self) {
+        if !self.serving.contains_key(WEB_PATH) {
+            self.serving.spawn(WEB_PATH.to_owned(), keep_web(self.relay.clone(), self.origin.clone()));
+        }
+    }
+
     /// Serves the sessions that `control` announces, until it ends.
     async fn follow(&mut self, mut control: CarrierSocket) -> ControlEnd {
         let mut ping = interval_at(Instant::now() + PING_PERIOD, PING_PERIOD);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut heard = Instant::now();
-        let shutdown = self.shutdown.clone();
+        let shutdown = self.origin.shutdown.clone();
         loop {
             let message = tokio::select! {
                 biased;
@@ -294,14 +358,9 @@ impl Sessions {
             return warn!(limit = MAX_SESSIONS, "too many sessions; a new one is not served");
         }
         let address = announcement.client_ip.and_then(|address| HeaderValue::try_from(address).ok());
-        let eyeball = Eyeball { host: self.host.clone(), address };
         let dial = DialSession { relay: self.relay.clone(), path: format!("{CONNECTOR_PATH}/{session}") };
-        let (ingress, tunnel) = (Arc::clone(&self.ingress), Arc::clone(&self.tunnel));
-        let shutdown = self.shutdown.clone();
-        self.serving.spawn(session, async move {
-            let link = LinkStream::start(None, dial);
-            private_http::serve_eyeball(link, Some(eyeball), ingress, tunnel, shutdown).await;
-        });
+        let origin = self.origin.clone();
+        self.serving.spawn(session, async move { origin.serve(LinkStream::start(None, dial), address).await });
     }
 
     /// Waits for `duration` while sessions go on.

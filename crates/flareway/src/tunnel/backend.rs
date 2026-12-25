@@ -112,13 +112,7 @@ impl<N: TunnelNetwork> TunnelSource<N> {
     ) -> Result<Self> {
         // Why: the login broker only sends browsers back to a trycloudflare.com host, which a permanent tunnel lacks.
         let backend = match (requested, mode) {
-            (RelayBackend::DurableObject, AuthMode::Otp) => {
-                return Err(Error::InvalidConfig(
-                    "the do-relay backend has no email login: protect its routes with a shared secret or an access policy"
-                        .into(),
-                ));
-            }
-            (RelayBackend::Vpc | RelayBackend::Zone(_), AuthMode::Otp) => {
+            (RelayBackend::Vpc | RelayBackend::Zone(_) | RelayBackend::DurableObject, AuthMode::Otp) => {
                 return Err(Error::InvalidConfig(
                     "email login needs a quick tunnel: use the relay or auto backend, or sign in with a password or \
                      passkey"
