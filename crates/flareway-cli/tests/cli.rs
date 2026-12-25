@@ -694,7 +694,7 @@ async fn status_reports_runtime_health_in_tsv_and_json_while_locked() {
                     "secret": "AQ=="
                 }
             },
-            "deployed_hostname": "box.trycloudflare.com"
+            "deployed_fingerprint": "test-deployment"
         })
         .to_string(),
     )
@@ -748,8 +748,11 @@ async fn status_reports_runtime_health_in_tsv_and_json_while_locked() {
     let tsv = tokio::time::timeout(PROCESS_DEADLINE, run_status(None).output()).await.expect("tsv").expect("output");
     assert!(tsv.status.success(), "{}", String::from_utf8_lossy(&tsv.stderr));
     let tsv_text = String::from_utf8(tsv.stdout).expect("utf8");
-    assert!(tsv_text.contains("ACCOUNT\tNAME\tCONNECTOR\tHEALTH\tAUTH\tQUICK HOSTNAME\tRELAY TARGET"), "{tsv_text}");
-    assert!(tsv_text.contains("running\tready (4/4 quic)\tpublic\tbox.trycloudflare.com\tdeployed"), "{tsv_text}");
+    assert!(tsv_text.contains("ACCOUNT\tNAME\tCONNECTOR\tHEALTH\tAUTH\tBACKEND\tTUNNEL\tRELAY TARGET"), "{tsv_text}");
+    assert!(
+        tsv_text.contains("running\tready (4/4 quic)\tpublic\trelay\tbox.trycloudflare.com\tdeployed"),
+        "{tsv_text}"
+    );
 
     let json_out =
         tokio::time::timeout(PROCESS_DEADLINE, run_status(Some("--json")).output()).await.expect("json").expect("out");

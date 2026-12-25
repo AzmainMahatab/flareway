@@ -6,15 +6,18 @@ use flareway_relay::api::{ApiError, CloudflareApi, Credentials};
 use flareway_relay::worker::Relay;
 pub use flareway_relay::worker::{DeployedWorker, OwnershipCheck, WorkerName};
 
+use tracing::debug;
+use uuid::Uuid;
+
 use crate::error::Result;
 use crate::retry;
 
-/// What [`cleanup_worker`] found and did. Either way the account no longer has the Worker.
+/// What [`cleanup_worker`] found and did. Either way the account no longer has the Worker or its tunnel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cleanup {
-    /// The Worker existed and is now gone.
+    /// The Worker or its tunnel existed and is now gone.
     Deleted,
-    /// The account had no Worker of that name.
+    /// The account had neither.
     AlreadyAbsent,
 }
 
@@ -25,14 +28,15 @@ pub async fn list_workers(http: reqwest::Client, credentials: Credentials) -> Re
     list(&Relay::new(CloudflareApi::new(http, credentials))).await
 }
 
-/// Deletes the exactly named Worker, retrying transient Cloudflare failures. Repeating a cleanup succeeds.
+/// Deletes the exactly named Worker and the permanent tunnel flareway created for it, retrying transient Cloudflare
+/// failures. Repeating a cleanup succeeds.
 ///
 /// With [`OwnershipCheck::RequireTag`], a Worker flareway did not tag is refused with
 /// [`ApiError::UnmanagedWorker`] and left untouched. Cloudflare refuses to delete a Worker that other Workers
 /// reference, whichever check is chosen.
 ///
-/// This only removes the Worker: stop a tunnel still serving it first, or its next deployment recreates the Worker,
-/// and discard its saved credentials only once this returns `Ok`.
+/// Stop a connector still serving the Worker first, or its next deployment recreates the Worker, and discard its saved
+/// credentials only once this returns `Ok`.
 ///
 /// `http` should carry a request timeout; [`crate::default_http_client`] has one.
 pub async fn cleanup_worker(
@@ -49,16 +53,38 @@ async fn list(relay: &Relay) -> Result<Vec<DeployedWorker>> {
 }
 
 async fn cleanup(relay: &Relay, name: &WorkerName, check: OwnershipCheck) -> Result<Cleanup> {
-    // Why: each attempt checks the Worker first, so a retry after an unanswered delete sees the absence and succeeds;
-    // remembering that the Worker was there keeps that retry from reporting that nothing was deleted.
+    // Why: each attempt looks first, so a retry after an unanswered delete sees the absence and succeeds; remembering
+    // that something was there keeps that retry from reporting that nothing was deleted.
     let found = AtomicBool::new(false);
     retry::transient("deleting the relay Worker", ApiError::is_transient, || async {
-        let Some(worker) = relay.find_deletable(name, check).await? else { return Ok(()) };
-        found.store(true, Ordering::Relaxed);
-        worker.delete().await
+        let worker = relay.find_deletable(name, check).await?;
+        let tunnel = find_tunnel(relay, name, worker.is_some()).await?;
+        found.fetch_or(worker.is_some() || tunnel.is_some(), Ordering::Relaxed);
+        // Why this order: the tunnel can still be found by its name once the Worker is gone.
+        if let Some(worker) = worker {
+            worker.delete().await?;
+        }
+        match tunnel {
+            Some(id) => relay.delete_tunnel(id).await,
+            None => Ok(()),
+        }
     })
     .await?;
     Ok(if found.into_inner() { Cleanup::Deleted } else { Cleanup::AlreadyAbsent })
+}
+
+/// Finds the Worker's permanent tunnel. A token without access to tunnels is refused only if the Worker uses one.
+async fn find_tunnel(relay: &Relay, name: &WorkerName, worker_exists: bool) -> Result<Option<Uuid>, ApiError> {
+    match relay.find_tunnel(name).await {
+        Err(err) if err.is_permission_denied() => {
+            if worker_exists && relay.uses_tunnel_binding(name).await? {
+                return Err(err);
+            }
+            debug!(%err, "the account token cannot see tunnels");
+            Ok(None)
+        }
+        found => found,
+    }
 }
 
 #[cfg(test)]
@@ -74,6 +100,16 @@ mod tests {
     const LIST_P2: &str = "GET /client/v4/accounts/acct/workers/workers?page=2&per_page=100 HTTP/1.1";
     const GET_BOX: &str = "GET /client/v4/accounts/acct/workers/workers/box HTTP/1.1";
     const DELETE_BOX: &str = "DELETE /client/v4/accounts/acct/workers/scripts/box HTTP/1.1";
+    const FIND_TUNNEL: &str = "GET /client/v4/accounts/acct/cfd_tunnel?name=flareway-box&is_deleted=false HTTP/1.1";
+    const DELETE_TUNNEL: &str =
+        "DELETE /client/v4/accounts/acct/cfd_tunnel/00000000-0000-0000-0000-000000000007?cascade=true HTTP/1.1";
+    const GET_SETTINGS: &str = "GET /client/v4/accounts/acct/workers/scripts/box/settings HTTP/1.1";
+    const NO_TUNNEL: &str = r#"{"success":true,"errors":[],"messages":[],"result":[]}"#;
+    const TUNNEL: &str = r#"{"success":true,"errors":[],"messages":[],"result":[
+        {"id":"00000000-0000-0000-0000-000000000008","name":"flareway-box-2"},
+        {"id":"00000000-0000-0000-0000-000000000007","name":"flareway-box"}]}"#;
+    const FORBIDDEN: &str =
+        r#"{"success":false,"errors":[{"code":10000,"message":"Authentication error"}],"result":null}"#;
     const DELETED: &str = r#"{"success":true,"errors":[],"messages":[],"result":null}"#;
     const ABSENT_BOX: &str = r#"{"success":false,"errors":[{"code":10007,"message":"This Worker does not exist on your account."}],"messages":[],"result":null}"#;
     const TAGGED_BOX: &str = r#"{"success":true,"errors":[],"messages":[],"result":{"id":"00000000000000000000000000000001","name":"box","tags":["flareway"]}}"#;
@@ -161,11 +197,47 @@ mod tests {
     #[tokio::test]
     async fn cleanup_deletes_a_tagged_worker_and_a_forced_untagged_one() {
         for (worker, check) in [(TAGGED_BOX, OwnershipCheck::RequireTag), (UNTAGGED_BOX, OwnershipCheck::IgnoreTag)] {
-            let cloudflare = FakeCloudflare::start(vec![Reply::Json(200, worker), Reply::Json(200, DELETED)]).await;
+            let replies = vec![Reply::Json(200, worker), Reply::Json(200, NO_TUNNEL), Reply::Json(200, DELETED)];
+            let cloudflare = FakeCloudflare::start(replies).await;
             let outcome = cleanup(&cloudflare.relay, &box_name(), check).await.expect("deleted");
             assert_eq!(outcome, Cleanup::Deleted);
-            assert_eq!(cloudflare.requests().await, [GET_BOX, DELETE_BOX]);
+            assert_eq!(cloudflare.requests().await, [GET_BOX, FIND_TUNNEL, DELETE_BOX]);
         }
+    }
+
+    #[tokio::test]
+    async fn cleanup_deletes_only_the_tunnel_named_after_the_worker_even_when_the_worker_is_gone() {
+        let deleted = || Reply::Json(200, DELETED);
+        for (worker, expected) in [
+            (vec![Reply::Json(200, TAGGED_BOX)], vec![GET_BOX, FIND_TUNNEL, DELETE_BOX, DELETE_TUNNEL]),
+            (vec![Reply::Json(404, ABSENT_BOX)], vec![GET_BOX, FIND_TUNNEL, DELETE_TUNNEL]),
+        ] {
+            let mut replies = worker;
+            replies.push(Reply::Json(200, TUNNEL));
+            replies.extend((replies.len()..expected.len()).map(|_| deleted()));
+            let cloudflare = FakeCloudflare::start(replies).await;
+            let outcome = cleanup(&cloudflare.relay, &box_name(), OwnershipCheck::RequireTag).await.expect("deleted");
+            assert_eq!(outcome, Cleanup::Deleted);
+            assert_eq!(cloudflare.requests().await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_without_tunnel_access_cleans_up_only_workers_that_use_no_tunnel_of_the_account() {
+        let quick = r#"{"success":true,"errors":[],"result":{"bindings":[{"type":"plain_text","name":"TARGET"}]}}"#;
+        let bound = r#"{"success":true,"errors":[],"result":{"bindings":[{"type":"vpc_network","name":"TUNNEL"}]}}"#;
+        let replies =
+            |settings| vec![Reply::Json(200, TAGGED_BOX), Reply::Json(403, FORBIDDEN), Reply::Json(200, settings)];
+        let cloudflare = FakeCloudflare::start(replies(bound)).await;
+        let refused = cleanup(&cloudflare.relay, &box_name(), OwnershipCheck::RequireTag).await;
+        assert!(matches!(refused, Err(Error::Relay(err)) if err.is_permission_denied()));
+        assert_eq!(cloudflare.requests().await, [GET_BOX, FIND_TUNNEL, GET_SETTINGS]);
+
+        let mut allowed = replies(quick);
+        allowed.push(Reply::Json(200, DELETED));
+        let cloudflare = FakeCloudflare::start(allowed).await;
+        cleanup(&cloudflare.relay, &box_name(), OwnershipCheck::RequireTag).await.expect("deleted");
+        assert_eq!(cloudflare.requests().await, [GET_BOX, FIND_TUNNEL, GET_SETTINGS, DELETE_BOX]);
     }
 
     #[tokio::test]
@@ -178,12 +250,12 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_of_an_absent_worker_succeeds_without_a_delete_request() {
-        let cloudflare = FakeCloudflare::start(vec![Reply::Json(404, ABSENT_BOX)]).await;
+        let cloudflare = FakeCloudflare::start(vec![Reply::Json(404, ABSENT_BOX), Reply::Json(200, NO_TUNNEL)]).await;
         let relay = cloudflare.relay.clone();
         // Spawned, because embedders run cleanups in tasks of their own.
         let outcome = tokio::spawn(async move { cleanup(&relay, &box_name(), OwnershipCheck::RequireTag).await });
         assert_eq!(outcome.await.expect("task").expect("absent"), Cleanup::AlreadyAbsent);
-        assert_eq!(cloudflare.requests().await, [GET_BOX]);
+        assert_eq!(cloudflare.requests().await, [GET_BOX, FIND_TUNNEL]);
     }
 
     #[tokio::test]
@@ -198,20 +270,27 @@ mod tests {
     #[tokio::test]
     async fn cleanup_surfaces_a_refused_deletion_without_retrying() {
         let refusal = r#"{"success":false,"errors":[{"code":10064,"message":"still referenced"}],"result":null}"#;
-        let cloudflare = FakeCloudflare::start(vec![Reply::Json(200, TAGGED_BOX), Reply::Json(400, refusal)]).await;
+        let replies = vec![Reply::Json(200, TAGGED_BOX), Reply::Json(200, NO_TUNNEL), Reply::Json(400, refusal)];
+        let cloudflare = FakeCloudflare::start(replies).await;
         let error = cleanup(&cloudflare.relay, &box_name(), OwnershipCheck::RequireTag).await.expect_err("refused");
         let text = error.to_string();
         assert!(text.contains("HTTP 400") && text.contains("still referenced (10064)"), "{text}");
-        assert_eq!(cloudflare.requests().await, [GET_BOX, DELETE_BOX]);
+        assert_eq!(cloudflare.requests().await, [GET_BOX, FIND_TUNNEL, DELETE_BOX]);
     }
 
     // The paused clock skips the retry delays.
     #[tokio::test(start_paused = true)]
     async fn cleanup_reports_a_deletion_whose_answer_was_lost() {
-        let replies = vec![Reply::Json(200, TAGGED_BOX), Reply::HangUp, Reply::Json(404, ABSENT_BOX)];
+        let replies = vec![
+            Reply::Json(200, TAGGED_BOX),
+            Reply::Json(200, NO_TUNNEL),
+            Reply::HangUp,
+            Reply::Json(404, ABSENT_BOX),
+            Reply::Json(200, NO_TUNNEL),
+        ];
         let cloudflare = FakeCloudflare::start(replies).await;
         let outcome = cleanup(&cloudflare.relay, &box_name(), OwnershipCheck::RequireTag).await.expect("gone");
         assert_eq!(outcome, Cleanup::Deleted);
-        assert_eq!(cloudflare.requests().await, [GET_BOX, DELETE_BOX, GET_BOX]);
+        assert_eq!(cloudflare.requests().await, [GET_BOX, FIND_TUNNEL, DELETE_BOX, GET_BOX, FIND_TUNNEL]);
     }
 }

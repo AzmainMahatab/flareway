@@ -3,6 +3,8 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
+use crate::ProtocolError;
+
 /// What the edge needs to accept a connection registration for one tunnel.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunnelCredentials {
@@ -10,6 +12,16 @@ pub struct TunnelCredentials {
     pub tunnel_id: Uuid,
     #[serde(serialize_with = "secret_to_base64", deserialize_with = "secret_from_base64")]
     pub secret: Vec<u8>,
+}
+
+impl TunnelCredentials {
+    /// Checks credentials that came from outside: an API answer or saved state.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.account_tag.is_empty() || self.tunnel_id.is_nil() || self.secret.is_empty() {
+            return Err(ProtocolError::IncompleteCredentials);
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for TunnelCredentials {

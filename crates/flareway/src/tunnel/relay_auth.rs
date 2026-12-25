@@ -129,6 +129,7 @@ impl ResolvedAuth {
         policy: Option<&AccessPolicy>,
     ) -> Result<RelaySettings> {
         Ok(RelaySettings {
+            target: checkpoint.tunnel.target(),
             relay_secret: checkpoint.relay_secret.clone(),
             tcp_secret: self.tcp_secret.clone(),
             ssh_secret: self.ssh_secret.clone(),
@@ -149,12 +150,16 @@ impl ResolvedAuth {
             .email
             .as_ref()
             .map(|email| {
-                EmailOtp::new(
+                let host = checkpoint.tunnel.login_host().ok_or_else(|| {
+                    Error::InvalidConfig("email login needs a quick tunnel, which this checkpoint does not hold".into())
+                })?;
+                Ok::<_, Error>(EmailOtp::new(
+                    host.to_owned(),
                     email.http_rules.clone(),
                     email.carrier_rules.clone(),
                     email.issuer.clone(),
                     Arc::clone(&email.broker),
-                )
+                )?)
             })
             .transpose()?;
         let carrier = CarrierGuardConfig {
@@ -162,8 +167,7 @@ impl ResolvedAuth {
             ssh_secret: self.ssh_secret.is_some() || self.tcp_secret.is_some(),
             tcp_secret: self.tcp_secret.is_some(),
         };
-        let guard =
-            GuardedIngress::new(inner, proof.clone(), checkpoint.quick.hostname.clone(), relay, email, carrier)?;
+        let guard = GuardedIngress::new(inner, proof.clone(), relay, email, carrier)?;
         Ok(Ingress::default().fallback(Service::Guarded(guard)))
     }
 }
@@ -174,6 +178,7 @@ mod tests {
     use flareway_edge::quick::QuickTunnel;
 
     use super::*;
+    use crate::tunnel::backend::BackendTunnel;
 
     fn routes(http: bool, ssh: bool, tcp: bool) -> RouteSet {
         RouteSet {
@@ -192,21 +197,15 @@ mod tests {
     }
 
     fn checkpoint() -> RelayCheckpoint {
-        RelayCheckpoint {
-            quick: QuickTunnel {
-                hostname: "x.trycloudflare.com".into(),
-                auth_mode: AuthMode::Public,
-                credentials: TunnelCredentials {
-                    account_tag: "acct".into(),
-                    tunnel_id: "00000000-0000-0000-0000-000000000001".parse().expect("id"),
-                    secret: vec![1],
-                },
+        RelayCheckpoint::new(BackendTunnel::Quick(QuickTunnel {
+            hostname: "x.trycloudflare.com".into(),
+            auth_mode: AuthMode::Public,
+            credentials: TunnelCredentials {
+                account_tag: "acct".into(),
+                tunnel_id: "00000000-0000-0000-0000-000000000001".parse().expect("id"),
+                secret: vec![1],
             },
-            deployed_hostname: None,
-            relay_secret: None,
-            deployed_fingerprint: None,
-            e2e_key: None,
-        }
+        }))
     }
 
     #[test]

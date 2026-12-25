@@ -269,6 +269,13 @@ def verify_quick(device: Device) -> None:
 
 
 def verify_relay(device: Device, email: str | None) -> None:
+    permanent = device.wait_for("vpc_ready")["url"]
+    status, body, _ = fetch(permanent)
+    check(
+        status == 200 and body == BODY,
+        "the fixed URL serves the app through a permanent tunnel",
+    )
+    device.release("vpc-checked")
     relay = device.wait_for("relay_ready")["url"]
     status, body, _ = fetch(relay)
     check(status == 200 and body == BODY, "the fixed URL serves the app")

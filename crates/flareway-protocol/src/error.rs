@@ -24,6 +24,8 @@ pub enum ProtocolError {
 
     #[error("invalid quick tunnel: {0}")]
     InvalidQuickTunnel(&'static str),
+    #[error("tunnel credentials must name an account, a tunnel and a secret")]
+    IncompleteCredentials,
 
     #[error("edge RPC protocol violation: {0}")]
     RpcProtocol(String),

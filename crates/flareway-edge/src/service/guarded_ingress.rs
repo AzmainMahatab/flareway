@@ -33,6 +33,8 @@ const MAX_EXCHANGE_BYTES: usize = 2 * 1024;
 const MAX_MAIL_RULES: usize = 100;
 
 pub struct EmailOtp {
+    /// The quick tunnel's host, which the broker sends browsers back to.
+    login_host: String,
     http_rules: Vec<MailRule>,
     tcp_rules: Vec<MailRule>,
     cli_issuer: Option<Arc<CarrierSigningKey>>,
@@ -43,6 +45,7 @@ pub struct EmailOtp {
 
 impl EmailOtp {
     pub fn new(
+        login_host: String,
         http_rules: Vec<MailRule>,
         tcp_rules: Vec<MailRule>,
         cli_issuer: Option<Arc<CarrierSigningKey>>,
@@ -57,7 +60,7 @@ impl EmailOtp {
         if tcp_rules.is_empty() != cli_issuer.is_none() {
             return Err(AuthError::Invalid("CLI email authentication requires an issuer signing key"));
         }
-        Ok(Self { http_rules, tcp_rules, cli_issuer, broker, flow: Mutex::new(Flow::default()) })
+        Ok(Self { login_host, http_rules, tcp_rules, cli_issuer, broker, flow: Mutex::new(Flow::default()) })
     }
 
     #[must_use]
@@ -77,6 +80,40 @@ impl EmailOtp {
             LoginKind::Cli => &self.tcp_rules,
         }
     }
+
+    fn begin(&self, req: &EdgeRequest, now: Instant) -> Result<Response<Bytes>, AuthError> {
+        let path = req.request.uri().path_and_query().cloned().ok_or(AuthError::Invalid("missing return path"))?;
+        let state = Secret::random()?;
+        let browser = Secret::random()?;
+        {
+            let mut flow = self.flow.lock().expect("invariant: authentication flow mutex is not poisoned");
+            flow.begin(path, &state, browser.clone(), now)?;
+        }
+        broker_redirect_response(&self.login_host, &state, &browser)
+    }
+
+    fn cli_start(&self, req: &EdgeRequest, now: Instant) -> Result<Response<Bytes>, AuthError> {
+        if req.request.method() != Method::GET || req.exchange != Exchange::Http {
+            return Err(AuthError::Invalid("CLI login start requires GET"));
+        }
+        let raw_query = req.request.uri().query().ok_or(AuthError::Invalid("missing CLI login query parameters"))?;
+        let query: CliStartQuery = serde_urlencoded::from_str(raw_query)
+            .map_err(|_| AuthError::Invalid("invalid CLI login query parameters"))?;
+        let request = CliLoginRequest {
+            loopback_port: query.port,
+            code_challenge: query.challenge.parse::<CodeChallenge>()?,
+            cli_state: Secret::nonce(&query.state)?,
+            scope: query.scope.as_deref().map_or(Ok(CarrierScope::All), str::parse)?,
+        };
+        let state = Secret::random()?;
+        let browser = Secret::random()?;
+        {
+            let mut flow = self.flow.lock().expect("invariant: authentication flow mutex is not poisoned");
+            flow.expire(now);
+            flow.begin_cli(request, &state, browser.clone(), now)?;
+        }
+        broker_redirect_response(&self.login_host, &state, &browser)
+    }
 }
 
 /// Carrier-specific connector authorization settings complementing the relay Worker.
@@ -91,7 +128,6 @@ pub struct CarrierGuardConfig {
 pub struct GuardedIngress {
     inner: Arc<Ingress>,
     proof: Secret,
-    quick_host: String,
     relay: Url,
     email: Option<Arc<EmailOtp>>,
     carrier: CarrierGuardConfig,
@@ -107,7 +143,6 @@ impl GuardedIngress {
     pub fn new(
         inner: Ingress,
         proof: Secret,
-        quick_host: String,
         relay: &Uri,
         email: Option<EmailOtp>,
         carrier: CarrierGuardConfig,
@@ -124,7 +159,7 @@ impl GuardedIngress {
         {
             return Err(AuthError::Invalid("relay must be an HTTPS origin"));
         }
-        Ok(Self { inner: Arc::new(inner), proof, quick_host, relay, email: email.map(Arc::new), carrier })
+        Ok(Self { inner: Arc::new(inner), proof, relay, email: email.map(Arc::new), carrier })
     }
 
     pub(super) async fn serve(&self, mut req: EdgeRequest) {
@@ -158,7 +193,7 @@ impl GuardedIngress {
             let Some(email) = self.email.as_deref().filter(|otp| otp.has_cli()) else {
                 return Ok(Some(text_response(StatusCode::NOT_FOUND, "CLI email login is disabled\n")));
             };
-            return self.cli_start(req, email, Instant::now()).map(Some);
+            return email.cli_start(req, Instant::now()).map(Some);
         }
         if path == CLI_EXCHANGE_PATH {
             let Some(email) = self.email.as_deref().filter(|otp| otp.has_cli()) else {
@@ -187,7 +222,7 @@ impl GuardedIngress {
         if req.exchange != Exchange::Http || !matches!(*req.request.method(), Method::GET | Method::HEAD) {
             return Ok(Some(text_response(StatusCode::UNAUTHORIZED, "sign in through the HTTP URL first\n")));
         }
-        self.begin(req, email, now).map(Some)
+        email.begin(req, now).map(Some)
     }
 
     fn authorize_carrier(
@@ -255,42 +290,8 @@ impl GuardedIngress {
             && headers.get_all(RELAY_SECRET_HEADER).iter().count() == 1
     }
 
-    fn begin(&self, req: &EdgeRequest, email: &EmailOtp, now: Instant) -> Result<Response<Bytes>, AuthError> {
-        let path = req.request.uri().path_and_query().cloned().ok_or(AuthError::Invalid("missing return path"))?;
-        let state = Secret::random()?;
-        let browser = Secret::random()?;
-        {
-            let mut flow = email.flow.lock().expect("invariant: authentication flow mutex is not poisoned");
-            flow.begin(path, &state, browser.clone(), now)?;
-        }
-        broker_redirect_response(&self.quick_host, &state, &browser)
-    }
-
-    fn cli_start(&self, req: &EdgeRequest, email: &EmailOtp, now: Instant) -> Result<Response<Bytes>, AuthError> {
-        if req.request.method() != Method::GET || req.exchange != Exchange::Http {
-            return Err(AuthError::Invalid("CLI login start requires GET"));
-        }
-        let raw_query = req.request.uri().query().ok_or(AuthError::Invalid("missing CLI login query parameters"))?;
-        let query: CliStartQuery = serde_urlencoded::from_str(raw_query)
-            .map_err(|_| AuthError::Invalid("invalid CLI login query parameters"))?;
-        let request = CliLoginRequest {
-            loopback_port: query.port,
-            code_challenge: query.challenge.parse::<CodeChallenge>()?,
-            cli_state: Secret::nonce(&query.state)?,
-            scope: query.scope.as_deref().map_or(Ok(CarrierScope::All), str::parse)?,
-        };
-        let state = Secret::random()?;
-        let browser = Secret::random()?;
-        {
-            let mut flow = email.flow.lock().expect("invariant: authentication flow mutex is not poisoned");
-            flow.expire(now);
-            flow.begin_cli(request, &state, browser.clone(), now)?;
-        }
-        broker_redirect_response(&self.quick_host, &state, &browser)
-    }
-
     async fn callback(&self, req: &mut EdgeRequest, email: &EmailOtp) -> Result<Response<Bytes>, AuthError> {
-        validate_callback(&req.request, req.exchange, &self.quick_host)?;
+        validate_callback(&req.request, req.exchange, &email.login_host)?;
         let body = read_bounded_body(req.request.body_mut(), MAX_CALLBACK_BYTES).await?;
         let form: CallbackForm = serde_urlencoded::from_bytes(&body)
             .map_err(|_| AuthError::Invalid("expected exactly one state and assertion field"))?;
@@ -303,7 +304,7 @@ impl GuardedIngress {
         };
         let assertion = email.broker.resolve(&form.assertion).await?;
         // Why: key discovery can await IO; assertion expiry must use the clock after that wait.
-        let identity = assertion.validate(&self.quick_host, &state, email.rules_for(login_kind), unix_seconds()?)?;
+        let identity = assertion.validate(&email.login_host, &state, email.rules_for(login_kind), unix_seconds()?)?;
         let ticket = Secret::random()?;
         let mut finish = self.relay.clone();
         finish.set_path(FINISH_PATH);

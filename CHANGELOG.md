@@ -7,6 +7,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `flareway serve --backend auto|vpc|relay` (`[relay] backend` in the configuration file, `RelayTunnelBuilder::backend` in the library). `vpc` puts a permanent tunnel of the account behind the relay Worker through Workers VPC: no `trycloudflare.com` hostname, no Worker upload on restart, and server-sent events without buffering. `auto` is the default.
+- Connectors answer the account's private-network streams, which is how a Workers VPC binding reaches them, from their configured routes.
 - `flareway` facade library crate (`crates/flareway`) for embedding quick tunnels, relay-backed tunnels (optional default-on `relay` feature), carrier clients, TCP forwarders, origin routing, and health tracking without CLI dependencies, process-signal handlers, or global logging sinks.
 - `flareway-protocol` crate: the edge protocol without IO, for hosts that bring their own sockets and tasks (it builds for wasm).
 - `CarrierConnection::into_io` turns a carrier connection, plain or Noise-encrypted, into an in-process `AsyncRead + AsyncWrite` stream without a local listener.
@@ -22,6 +24,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `RelayCheckpoint` holds a `BackendTunnel`, quick or permanent, in place of `quick` and `deployed_hostname`. Saved state from earlier versions still loads.
+- `flareway status` has the columns `BACKEND` and `TUNNEL` in place of `QUICK HOSTNAME`; the JSON fields are `backend` and `tunnel`.
+- `flareway cleanup` and `cleanup_worker` also delete the Worker's permanent tunnel.
 - Relay deployment, listing, and cleanup now read Workers through `GET /accounts/{account_id}/workers/workers` (paginated) and `GET /accounts/{account_id}/workers/workers/{name}` instead of Cloudflare's deprecated `GET /accounts/{account_id}/workers/scripts` listing.
 - Access policies refuse an Ed25519 public key that encodes no curve point; such a key was accepted before and never verified anything.
 - `flareway serve` runs on the library's relay supervisor. Its validation messages name settings (`allow_tcp_email requires ...`) instead of flags, and its warnings about gaps in the protection appear when the tunnel starts, not at `service install`.

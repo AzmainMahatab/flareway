@@ -4,4 +4,5 @@
 #![forbid(unsafe_code)]
 
 pub mod api;
+pub mod named_tunnel;
 pub mod worker;

@@ -10,6 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::task::AbortOnDropHandle;
+use uuid::Uuid;
 
 use super::*;
 
@@ -28,6 +29,11 @@ impl Upload {
         self.0["bindings"].as_array()?.iter().find(|b| b["name"] == name)?["text"].as_str()
     }
 
+    /// The ID of the tunnel that the Worker is bound to.
+    fn bound_tunnel(&self) -> Option<&str> {
+        self.0["bindings"].as_array()?.iter().find(|b| b["type"] == "vpc_network")?["tunnel_id"].as_str()
+    }
+
     fn revoked(&self) -> Vec<String> {
         let policy: Value = serde_json::from_str(self.binding("ACCESS_POLICY").expect("policy")).expect("JSON");
         serde_json::from_value(policy["rs"].clone()).expect("subjects")
@@ -44,8 +50,29 @@ struct Api {
 
 struct ApiSwitches {
     refuse_uploads: AtomicBool,
+    /// Refuses Workers VPC as Cloudflare does for a token without its permissions.
+    forbid_vpc: AtomicBool,
+    /// Refuses Workers bound to a tunnel.
+    refuse_tunnel_bindings: AtomicBool,
+    account: StdMutex<AccountTunnels>,
     // Why: one permit per upload that may be answered, so a test can act while an upload is in flight.
     answers: Semaphore,
+}
+
+/// The permanent tunnels of the account.
+#[derive(Default)]
+struct AccountTunnels {
+    present: Vec<Uuid>,
+    created: u128,
+}
+
+impl AccountTunnels {
+    fn create(&mut self) -> Uuid {
+        self.created += 1;
+        let id = Uuid::from_u128(self.created);
+        self.present.push(id);
+        id
+    }
 }
 
 impl Api {
@@ -56,6 +83,9 @@ impl Api {
         let api = CloudflareApi::with_base(http, credentials(), &base.parse().expect("base"));
         let switches = Arc::new(ApiSwitches {
             refuse_uploads: AtomicBool::new(false),
+            forbid_vpc: AtomicBool::new(false),
+            refuse_tunnel_bindings: AtomicBool::new(false),
+            account: StdMutex::default(),
             answers: Semaphore::new(Semaphore::MAX_PERMITS),
         });
         let (seen, uploads) = mpsc::unbounded_channel();
@@ -79,6 +109,17 @@ impl Api {
         self.switches.answers.add_permits(Semaphore::MAX_PERMITS);
     }
 
+    fn tunnels(&self) -> Vec<Uuid> {
+        self.switches.account.lock().expect("lock").present.clone()
+    }
+
+    /// Deletes the account's tunnels and returns the ID of one created in their place.
+    fn replace_tunnels(&self) -> Uuid {
+        let mut account = self.switches.account.lock().expect("lock");
+        account.present.clear();
+        account.create()
+    }
+
     fn refuse_uploads(&self, refuse: bool) {
         self.switches.refuse_uploads.store(refuse, Ordering::SeqCst);
     }
@@ -91,16 +132,49 @@ async fn serve_api(listener: TcpListener, switches: Arc<ApiSwitches>, seen: mpsc
         tokio::spawn(async move {
             let (line, body) = read_request(&mut stream).await;
             let ok = |result: &str| (200, format!(r#"{{"success":true,"errors":[],"result":{result}}}"#));
+            let deleted_tunnel = line
+                .strip_prefix("DELETE /accounts/acct/cfd_tunnel/")
+                .and_then(|rest| rest.strip_suffix("?cascade=true HTTP/1.1"))
+                .map(|id| id.parse::<Uuid>().expect("tunnel ID"));
             let (status, reply) = match line.as_str() {
                 "GET /accounts/acct/workers/subdomain HTTP/1.1" => ok(r#"{"subdomain":"alice"}"#),
                 "GET /accounts/acct/workers/workers/box HTTP/1.1" => ok(r#"{"name":"box","tags":["flareway"]}"#),
+                "GET /accounts/acct/connectivity/directory/services?per_page=1 HTTP/1.1" => {
+                    if switches.forbid_vpc.load(Ordering::SeqCst) {
+                        (403, r#"{"success":false,"errors":[{"code":10000,"message":"denied"}],"result":null}"#.into())
+                    } else {
+                        ok("[]")
+                    }
+                }
+                "GET /accounts/acct/cfd_tunnel?name=flareway-box&is_deleted=false HTTP/1.1" => {
+                    let account = switches.account.lock().expect("lock");
+                    let listed = account.present.iter().map(|id| serde_json::json!({"id": id, "name": "flareway-box"}));
+                    ok(&Value::from_iter(listed).to_string())
+                }
+                "POST /accounts/acct/cfd_tunnel HTTP/1.1" => {
+                    let asked: Value = serde_json::from_str(&body).expect("JSON");
+                    assert_eq!((&asked["name"], &asked["config_src"]), (&"flareway-box".into(), &"local".into()));
+                    let id = switches.account.lock().expect("lock").create();
+                    let created = serde_json::json!({"id": id, "name": "flareway-box", "account_tag": id.to_string()});
+                    ok(&created.to_string())
+                }
+                _ if deleted_tunnel.is_some() => {
+                    let mut account = switches.account.lock().expect("lock");
+                    let before = account.present.len();
+                    account.present.retain(|id| Some(*id) != deleted_tunnel);
+                    assert_eq!(account.present.len() + 1, before, "deleted an unknown tunnel");
+                    ok("null")
+                }
                 "POST /accounts/acct/workers/scripts/box/versions HTTP/1.1" => {
                     let start = body.find(r#"{"main_module""#).expect("metadata part");
                     let metadata = serde_json::Deserializer::from_str(&body[start..]).into_iter().next();
+                    let upload = Upload(metadata.expect("metadata").expect("JSON"));
+                    let refused = switches.refuse_uploads.load(Ordering::SeqCst)
+                        || (upload.bound_tunnel().is_some() && switches.refuse_tunnel_bindings.load(Ordering::SeqCst));
                     // The test may have ended with an upload still in flight.
-                    let _ = seen.send(Upload(metadata.expect("metadata").expect("JSON")));
+                    let _ = seen.send(upload);
                     switches.answers.acquire().await.expect("open").forget();
-                    if switches.refuse_uploads.load(Ordering::SeqCst) {
+                    if refused {
                         (400, r#"{"success":false,"errors":[{"code":1,"message":"refused"}],"result":null}"#.into())
                     } else {
                         ok(r#"{"id":"00000000-0000-0000-0000-000000000009"}"#)
@@ -248,13 +322,7 @@ impl CredentialStore for SharedStore {
 impl SharedStore {
     fn holding(name: &str) -> Self {
         let store = Self::default();
-        let saved = RelayCheckpoint {
-            quick: quick(name, AuthMode::Public),
-            deployed_hostname: None,
-            relay_secret: None,
-            deployed_fingerprint: None,
-            e2e_key: None,
-        };
+        let saved = RelayCheckpoint::new(BackendTunnel::Quick(quick(name, AuthMode::Public)));
         store.save(&saved).expect("save");
         store
     }
@@ -285,6 +353,7 @@ fn builder() -> RelayTunnelBuilder {
         .expect("name")
         .tcp("pg", "5432")
         .expect("route")
+        .backend(RelayBackend::Relay)
         .skip_readiness_check()
 }
 
@@ -604,7 +673,8 @@ async fn a_restart_reuses_the_saved_tunnel_without_deploying() {
         api.assert_no_upload();
         bounded(running.tunnel.shutdown()).await.expect("clean stop");
     }
-    assert_eq!(store.saved().deployed_hostname.as_deref(), Some("saved.trycloudflare.com"));
+    assert_eq!(store.saved().tunnel.to_string(), "saved.trycloudflare.com");
+    assert!(store.saved().is_deployed());
 }
 
 #[tokio::test]
@@ -616,7 +686,7 @@ async fn changing_the_broker_mode_replaces_the_saved_tunnel_before_serving() {
     let running = start(tunnel, network, &mut edge, &api).await;
     assert_eq!(edge.provisioned(), [AuthMode::Otp]);
     assert_eq!(running.session.tunnel, "login");
-    assert_eq!(store.saved().quick.auth_mode, AuthMode::Otp);
+    assert_eq!(store.saved().tunnel, BackendTunnel::Quick(quick("login", AuthMode::Otp)));
 }
 
 #[tokio::test]
@@ -683,7 +753,7 @@ async fn deploy_transport_and_store_failures_do_not_provision_replacements() {
     })
     .await;
     assert!(matches!(refused_deploy, Error::Relay(ApiError::Refused { .. })), "{refused_deploy:?}");
-    assert_eq!(store.saved().deployed_hostname, None, "a failed deployment must stay pending");
+    assert!(!store.saved().is_deployed(), "a failed deployment must stay pending");
     let unreachable_edge = attempt(|session| {
         session.fail_transport();
         None
@@ -713,6 +783,125 @@ async fn a_generated_e2e_key_survives_restarts_and_an_explicit_key_does_not_repl
     assert_eq!(served[0], served[2]);
     assert_eq!(served[1], explicit.public_key());
     assert_ne!(served[0], served[1]);
+}
+
+fn vpc_builder(backend: RelayBackend, store: &SharedStore) -> RelayTunnelBuilder {
+    builder().backend(backend).credential_store(store.clone())
+}
+
+#[tokio::test]
+async fn auto_binds_the_worker_to_a_permanent_tunnel_that_a_restart_reuses_without_deploying() {
+    let mut api = Api::start().await;
+    // A quick tunnel of an earlier version must not keep the relay on the relay backend.
+    let store = SharedStore::holding("saved");
+    for expected_uploads in [1, 0] {
+        let (network, mut edge) = Edge::scripted(&[]);
+        let running = start(vpc_builder(RelayBackend::Auto, &store), network, &mut edge, &api).await;
+        let tunnels = api.tunnels();
+        assert_eq!(tunnels, [Uuid::from_u128(1)]);
+        assert_eq!(running.session.tunnel, tunnels[0].to_string());
+        for _ in 0..expected_uploads {
+            assert_eq!(api.upload().await.bound_tunnel(), Some(tunnels[0].to_string().as_str()));
+        }
+        api.assert_no_upload();
+        bounded(running.tunnel.shutdown()).await.expect("clean stop");
+    }
+}
+
+#[tokio::test]
+async fn a_tunnel_left_behind_without_its_secret_is_replaced() {
+    let mut api = Api::start().await;
+    let stale = api.replace_tunnels();
+    let (network, mut edge) = Edge::scripted(&[]);
+    let _running = start(vpc_builder(RelayBackend::Vpc, &SharedStore::default()), network, &mut edge, &api).await;
+    let bound = api.upload().await.bound_tunnel().map(str::to_owned);
+    assert_eq!(api.tunnels().iter().map(Uuid::to_string).collect::<Vec<_>>(), [bound.expect("bound")]);
+    assert!(!api.tunnels().contains(&stale));
+}
+
+#[tokio::test]
+async fn without_vpc_permission_auto_keeps_the_quick_tunnel_and_vpc_names_what_is_missing() {
+    let mut api = Api::start().await;
+    api.switches.forbid_vpc.store(true, Ordering::SeqCst);
+    let store = SharedStore::holding("saved");
+    let (network, _edge) = Edge::scripted(&[]);
+    let starting =
+        vpc_builder(RelayBackend::Vpc, &store).start_on(network, api.relay.clone(), CancellationToken::new());
+    let refused = bounded(starting).await.map(drop).expect_err("refused");
+    assert!(matches!(refused, Error::VpcAccess(_)), "{refused:?}");
+    assert!(refused.to_string().contains("Connectivity Directory: Admin"), "{refused}");
+
+    let (network, mut edge) = Edge::scripted(&[]);
+    let running = start(vpc_builder(RelayBackend::Auto, &store), network, &mut edge, &api).await;
+    assert_eq!(running.session.tunnel, "saved");
+    assert_eq!(api.upload().await.binding("TARGET"), Some("https://saved.trycloudflare.com"));
+    assert_eq!(api.tunnels(), Vec::<Uuid>::new());
+}
+
+#[tokio::test]
+async fn auto_replaces_a_tunnel_the_worker_cannot_be_bound_to_and_vpc_reports_the_refusal() {
+    let mut api = Api::start().await;
+    api.switches.refuse_tunnel_bindings.store(true, Ordering::SeqCst);
+    let store = SharedStore::default();
+    let (network, mut edge) = Edge::scripted(&["quick"]);
+    let starting =
+        vpc_builder(RelayBackend::Auto, &store).start_on(network, api.relay.clone(), CancellationToken::new());
+    let (tunnel, _sessions) = bounded(async {
+        tokio::join!(starting, async {
+            let named = edge.session().await;
+            named.connect();
+            assert!(api.upload().await.bound_tunnel().is_some());
+            let quick = edge.session().await;
+            quick.connect();
+            (named, quick)
+        })
+    })
+    .await;
+    let _tunnel = tunnel.expect("live on the quick tunnel");
+    assert_eq!(api.upload().await.binding("TARGET"), Some("https://quick.trycloudflare.com"));
+    assert_eq!(api.tunnels(), Vec::<Uuid>::new(), "the unusable tunnel is deleted");
+
+    let (network, mut edge) = Edge::scripted(&[]);
+    let explicit = vpc_builder(RelayBackend::Vpc, &SharedStore::default());
+    let starting = explicit.start_on(network, api.relay.clone(), CancellationToken::new());
+    let (outcome, _session) = bounded(async {
+        tokio::join!(starting, async {
+            let session = edge.session().await;
+            session.connect();
+            session
+        })
+    })
+    .await;
+    assert!(matches!(outcome.map(drop), Err(Error::Relay(ApiError::Refused { .. }))));
+}
+
+#[tokio::test]
+async fn a_deleted_permanent_tunnel_is_recreated_but_one_another_connector_replaced_is_left_alone() {
+    let mut api = Api::start().await;
+    let (network, mut edge) = Edge::scripted(&[]);
+    let running = start(vpc_builder(RelayBackend::Vpc, &SharedStore::default()), network, &mut edge, &api).await;
+    api.upload().await;
+    let first = api.tunnels()[0];
+    api.switches.account.lock().expect("lock").present.clear();
+    running.session.refuse();
+    let recreated = edge.session().await;
+    recreated.connect();
+    let current = api.tunnels();
+    assert_ne!(current, [first]);
+    assert_eq!(api.upload().await.bound_tunnel(), Some(current[0].to_string().as_str()));
+
+    let taken_over = api.replace_tunnels();
+    recreated.refuse();
+    let outcome = bounded(running.tunnel.wait()).await;
+    assert!(matches!(&outcome, Err(Error::TunnelTakenOver { name }) if name == "box"), "{outcome:?}");
+    assert_eq!(api.tunnels(), [taken_over]);
+}
+
+#[tokio::test]
+async fn the_vpc_backend_refuses_email_login() {
+    let tunnel = builder().backend(RelayBackend::Vpc).allow_tcp_email("*@example.com").expect("rule");
+    let outcome = bounded(tunnel.start(CancellationToken::new())).await;
+    assert!(matches!(outcome.map(drop), Err(Error::InvalidConfig(_))));
 }
 
 #[tokio::test]

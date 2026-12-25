@@ -1,5 +1,5 @@
-// flareway relay: serves a fixed workers.dev URL by forwarding every request to the current tunnel hostname.
-// Bindings: TARGET, and optional RELAY_SECRET / TCP_SECRET / SSH_SECRET / ACCESS_POLICY encrypted text.
+// flareway relay: serves a fixed workers.dev URL by forwarding every request to the current tunnel.
+// Bindings: TARGET, TUNNEL when the tunnel is reached through Workers VPC, and optional RELAY_SECRET / TCP_SECRET / SSH_SECRET / ACCESS_POLICY encrypted text.
 const OFFLINE_HTML = `<!doctype html><meta charset="utf-8"><title>Tunnel offline</title>
 <body style="font-family:system-ui;max-width:32rem;margin:4rem auto;padding:0 1rem">
 <h1>Tunnel offline</h1><p>The flareway connector behind this address is not running right now.</p></body>`;
@@ -84,7 +84,7 @@ const seenNonces = new Map();
 export default {
   /**
    * @param {Request} request
-   * @param {{TARGET: string, RELAY_SECRET?: string, TCP_SECRET?: string, SSH_SECRET?: string, ACCESS_POLICY?: string}} env
+   * @param {{TARGET: string, TUNNEL?: Fetcher, RELAY_SECRET?: string, TCP_SECRET?: string, SSH_SECRET?: string, ACCESS_POLICY?: string}} env
    * @returns {Promise<Response>}
    */
   async fetch(request, env) {
@@ -136,7 +136,8 @@ export default {
 
     let response;
     try {
-      response = await fetch(new Request(upstream, request), { headers, redirect: "manual" });
+      const forwarding = [new Request(upstream, request), { headers, redirect: "manual" }];
+      response = await (env.TUNNEL ? env.TUNNEL.fetch(...forwarding) : fetch(...forwarding));
     } catch (err) {
       return offline(`fetch failed: ${err}`);
     }
@@ -543,7 +544,7 @@ export function upstreamUrl(inbound, target) {
   return upstream;
 }
 
-// Redirects to the tunnel hostname are rewritten onto the fixed relay hostname.
+// Redirects to the tunnel's own host, or over plain HTTP to the relay's, are rewritten onto the fixed relay URL.
 /**
  * @param {string} location
  * @param {URL} upstream
@@ -552,10 +553,10 @@ export function upstreamUrl(inbound, target) {
  * @returns {string}
  */
 function rehome(location, upstream, target, inbound) {
-  // Why: an origin may send a Location that is not a URL; it cannot name the tunnel host, so it passes unchanged.
+  // Why: an origin may send a Location that is not a URL; it cannot name either host, so it passes unchanged.
   if (!URL.canParse(location, upstream)) return location;
   const moved = new URL(location, upstream);
-  if (moved.host !== target.host) return location;
+  if (moved.host !== target.host && moved.host !== inbound.host) return location;
   moved.protocol = "https:";
   moved.host = inbound.host;
   return moved.toString();

@@ -45,6 +45,16 @@ pub enum Error {
     #[error("credential store failed: {0}")]
     StateStore(String),
     #[cfg(feature = "relay")]
+    #[error(
+        "the vpc backend needs an account token with Cloudflare Tunnel: Edit and Connectivity Directory: Admin: {0}"
+    )]
+    VpcAccess(#[source] flareway_relay::api::ApiError),
+    #[cfg(feature = "relay")]
+    #[error(
+        "another connector created a new tunnel for {name}; stop that one, or clean {name} up before starting again"
+    )]
+    TunnelTakenOver { name: String },
+    #[cfg(feature = "relay")]
     #[error("live access policy updates need a relay tunnel started with an access policy or carrier email rules")]
     AccessPolicyNotEnabled,
     #[cfg(feature = "relay")]

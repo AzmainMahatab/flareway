@@ -5,26 +5,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use flareway_auth::Secret;
-use flareway_auth::noise::NoisePrivateKey;
-use flareway_edge::quick::QuickTunnel;
+use flareway::RelayCheckpoint;
 use flareway_relay::worker::WorkerName;
-use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServeState {
-    pub quick: QuickTunnel,
-    pub deployed_hostname: Option<String>,
-    #[serde(default)]
-    pub relay_secret: Option<Secret>,
-    #[serde(default)]
-    pub deployed_fingerprint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub e2e_key: Option<NoisePrivateKey>,
-}
 
 pub struct StateStore {
     path: PathBuf,
@@ -54,12 +38,12 @@ impl StateStore {
         health_path_for(&self.path)
     }
 
-    pub fn load(&self) -> anyhow::Result<Option<ServeState>> {
+    pub fn load(&self) -> anyhow::Result<Option<RelayCheckpoint>> {
         read_state(&self.path)
     }
 
-    pub fn save(&self, state: &ServeState) -> anyhow::Result<()> {
-        state.quick.validate().context("validating quick tunnel before saving")?;
+    pub fn save(&self, state: &RelayCheckpoint) -> anyhow::Result<()> {
+        state.tunnel.validate().context("validating the tunnel before saving")?;
         let directory = self.path.parent().expect("invariant: state paths have an account directory");
         // Why: a same-directory temporary file makes replacement atomic and leaves existing state intact on failure.
         let mut file = NamedTempFile::new_in(directory).context("creating temporary tunnel state")?;
@@ -89,14 +73,14 @@ fn remove_if_exists(path: &Path, context_msg: &str) -> anyhow::Result<()> {
     }
 }
 
-fn read_state(path: &Path) -> anyhow::Result<Option<ServeState>> {
+fn read_state(path: &Path) -> anyhow::Result<Option<RelayCheckpoint>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err).context("reading saved tunnel state"),
     };
-    let state: ServeState = serde_json::from_reader(file).context("parsing saved tunnel state")?;
-    state.quick.validate().context("validating saved quick tunnel")?;
+    let state: RelayCheckpoint = serde_json::from_reader(file).context("parsing saved tunnel state")?;
+    state.tunnel.validate().context("validating the saved tunnel")?;
     Ok(Some(state))
 }
 
@@ -107,7 +91,7 @@ pub struct SavedTunnel {
     pub running: bool,
     pub health: Option<crate::health::HealthSnapshot>,
     /// The parsed state, or why it could not be read; one unreadable file never hides the others.
-    pub state: anyhow::Result<ServeState>,
+    pub state: anyhow::Result<RelayCheckpoint>,
 }
 
 /// Lists every saved tunnel under `root`, ordered by account and name, without network access.
@@ -185,21 +169,28 @@ fn lock_held(path: &Path) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flareway::BackendTunnel;
+    use flareway_auth::Secret;
+    use flareway_auth::noise::NoisePrivateKey;
     use flareway_edge::credentials::TunnelCredentials;
+    use flareway_edge::quick::{AuthMode, QuickTunnel};
     use std::fs;
 
-    fn state(host: &str) -> ServeState {
-        ServeState {
-            quick: QuickTunnel {
+    fn credentials() -> TunnelCredentials {
+        TunnelCredentials {
+            account_tag: "test-account".into(),
+            tunnel_id: Uuid::from_u128(1),
+            secret: b"test-secret".to_vec(),
+        }
+    }
+
+    fn state(host: &str) -> RelayCheckpoint {
+        RelayCheckpoint {
+            tunnel: BackendTunnel::Quick(QuickTunnel {
                 hostname: host.into(),
-                auth_mode: flareway_edge::quick::AuthMode::Public,
-                credentials: TunnelCredentials {
-                    account_tag: "test-account".into(),
-                    tunnel_id: Uuid::from_u128(1),
-                    secret: b"test-secret".to_vec(),
-                },
-            },
-            deployed_hostname: None,
+                auth_mode: AuthMode::Public,
+                credentials: credentials(),
+            }),
             relay_secret: None,
             deployed_fingerprint: None,
             e2e_key: None,
@@ -214,18 +205,16 @@ mod tests {
         assert!(store.load().expect("read").is_none());
         let mut first = state("first.trycloudflare.com");
         store.save(&first).expect("save credentials");
-        first.deployed_hostname = Some(first.quick.hostname.clone());
         first.deployed_fingerprint = Some("test-deployment".into());
         store.save(&first).expect("save deployment");
         drop(store);
         let store = StateStore::open(directory.path(), Uuid::from_u128(2), &name).expect("reopen");
         let loaded = store.load().expect("read").expect("state");
-        assert_eq!(loaded.quick, first.quick);
-        assert_eq!(loaded.deployed_hostname, first.deployed_hostname);
+        assert_eq!(loaded.tunnel, first.tunnel);
         assert_eq!(loaded.deployed_fingerprint, first.deployed_fingerprint);
-        let second = state("second.trycloudflare.com");
+        let second = RelayCheckpoint { tunnel: BackendTunnel::Named(credentials()), ..first };
         store.save(&second).expect("replace");
-        assert_eq!(store.load().expect("read").expect("state").quick, second.quick);
+        assert_eq!(store.load().expect("read").expect("state").tunnel, second.tunnel);
     }
 
     #[test]
@@ -268,12 +257,7 @@ mod tests {
         let summary: Vec<_> = listed
             .iter()
             .map(|t| {
-                (
-                    t.account.as_str(),
-                    t.name.as_str(),
-                    t.running,
-                    t.state.as_ref().ok().map(|s| s.quick.hostname.as_str()),
-                )
+                (t.account.as_str(), t.name.as_str(), t.running, t.state.as_ref().ok().map(|s| s.tunnel.to_string()))
             })
             .collect();
         let first = Uuid::from_u128(1).simple().to_string();
@@ -282,8 +266,8 @@ mod tests {
             summary,
             [
                 (first.as_str(), "bad", false, None),
-                (first.as_str(), "box", false, Some("stopped.trycloudflare.com")),
-                (second.as_str(), "web", true, Some("running.trycloudflare.com")),
+                (first.as_str(), "box", false, Some("stopped.trycloudflare.com".into())),
+                (second.as_str(), "web", true, Some("running.trycloudflare.com".into())),
             ]
         );
         drop(running);
@@ -310,9 +294,10 @@ mod tests {
         let object = json.as_object_mut().expect("object");
         object.remove("relay_secret");
         object.remove("deployed_fingerprint");
+        object.insert("deployed_hostname".into(), "test.trycloudflare.com".into());
         object["quick"].as_object_mut().expect("quick").remove("auth_mode");
-        let mut state: ServeState = serde_json::from_value(json).expect("old state");
-        assert_eq!(state.quick.auth_mode, flareway_edge::quick::AuthMode::Public);
+        let mut state: RelayCheckpoint = serde_json::from_value(json).expect("old state");
+        assert!(matches!(&state.tunnel, BackendTunnel::Quick(quick) if quick.auth_mode == AuthMode::Public));
         assert!(state.deployed_fingerprint.is_none());
         assert!(state.e2e_key.is_none());
         let proof = Secret::random().expect("proof");

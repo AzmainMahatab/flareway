@@ -12,7 +12,8 @@ flareway logs to stderr and to daily files under `<state-root>/logs` (see README
   is opened. Open **Workers & Pages** in the Cloudflare dashboard once, then retry.
 
 **`Cloudflare API check relay ownership failed`**, or an upload/deploy step failing with HTTP 403: the token lacks
-**Workers Scripts: Edit** on the account.
+**Workers Scripts: Edit** on the account. The `vpc` backend also needs **Cloudflare Tunnel: Edit** and **Connectivity
+Directory: Admin**; without them `--backend auto` warns and uses a quick tunnel.
 
 **`Worker NAME is not tagged as owned by flareway; refusing to modify it`**: a Worker with that name already exists
 and was not created by flareway. Choose another `--name`; flareway never overwrites or deletes unowned Workers.
@@ -51,7 +52,8 @@ curl -sI https://NAME.SUBDOMAIN.workers.dev/ | grep -i x-flareway-offline-reason
 
 - `upstream 530 without connector marker` or `upstream 502 without connector marker`: the connector is not
   running or not yet registered. Start `serve`, or wait for its URL announcement.
-- `fetch failed: ...`: the Worker could not reach the tunnel hostname at all.
+- `fetch failed: ProxyError: destination_not_found` or `HandshakeTimeoutError`: the same with the `vpc` backend.
+- `fetch failed: ...` with another reason: the Worker could not reach the tunnel at all.
 - The `cf-ray` value identifies the request if you report a problem.
 
 ## SSH problems

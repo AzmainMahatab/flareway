@@ -80,8 +80,22 @@ It sends no email. Signature, claim, cookie, browser-binding, replay and expiry 
 ordinary Rust suite; relay gates also run in the vendor's `workerd` runtime through Miniflare. The test package
 pins a current stable `workerd` because stable Miniflare bundles a binary older than the deployment compatibility date.
 
-The controller accepts `--protocol auto|quic|http2`. In public HTTP modes it also checks byte-identical 2 MiB
+The controller accepts `--protocol auto|quic|http2` and `--backend auto|vpc|relay`. In public HTTP modes it also checks byte-identical 2 MiB
 fixed-length and chunked uploads/responses, HEAD semantics, and text/binary application WebSockets.
+
+### Workers VPC
+
+`tools/probes/vpc` measures the `vpc` backend's parts. Each script creates its own `flareway-test-` resources and deletes
+them:
+
+```sh
+cargo build --example serve_token -p flareway-edge
+uv run tools/probes/vpc/feasibility.py --token-file PATH_TO_TOKEN_FILE --serve-token target/debug/examples/serve_token
+uv run tools/probes/vpc/noise_forward.py --token-file PATH_TO_TOKEN_FILE --flareway target/debug/flareway
+```
+
+The first checks what a binding carries (`--cloudflared PATH` instead of `--serve-token` compares with `cloudflared`), the
+second sends 32 MiB both ways through an encrypted TCP route.
 
 ### Android
 

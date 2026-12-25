@@ -24,12 +24,16 @@ use crate::session;
 use crate::transport::EdgeTransport;
 
 #[cfg(feature = "relay")]
+mod backend;
+#[cfg(feature = "relay")]
 mod live_policy;
 #[cfg(feature = "relay")]
 mod relay;
 #[cfg(feature = "relay")]
 mod relay_auth;
 
+#[cfg(feature = "relay")]
+pub use backend::{BackendTunnel, RelayBackend};
 #[cfg(feature = "relay")]
 pub use relay::{CredentialStore, MemoryCredentialStore, RelayCheckpoint, RelayTunnelBuilder};
 #[cfg(feature = "relay")]

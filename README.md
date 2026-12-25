@@ -107,7 +107,10 @@ If something does not work, see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.m
 
 ## Fixed URL (free Cloudflare account, no domain)
 
-You need a free Cloudflare account and an account API token with the **Workers Scripts: Edit** permission.
+You need a free Cloudflare account and an account API token with the **Workers Scripts: Edit** permission. Add
+**Cloudflare Tunnel: Edit** and **Connectivity Directory: Admin** for the faster `vpc` backend: a permanent tunnel that
+reconnects in seconds and streams server-sent events as they are sent. Without them, `serve` says so and uses a quick
+tunnel. `--backend vpc` or `--backend relay` chooses one yourself.
 
 ```sh
 export CLOUDFLARE_ACCOUNT_ID=...   # dashboard → Workers & Pages → Account ID

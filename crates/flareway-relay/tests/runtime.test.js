@@ -587,6 +587,7 @@ test("tunnel redirects move to the relay host and unparseable locations pass thr
   const cases = [
     ["/next?x=1", (/** @type {string} */ relayHost) => `https://${relayHost}/next?x=1`],
     ["http://[unparseable", () => "http://[unparseable"],
+    ["https://elsewhere.example/x", () => "https://elsewhere.example/x"],
   ];
   for (const [location, expected] of cases) {
     await withWorker(
@@ -600,5 +601,52 @@ test("tunnel redirects move to the relay host and unparseable locations pass thr
       { location },
       302,
     );
+  }
+});
+
+// A Worker stands in for the tunnel binding: both are called as `env.TUNNEL.fetch`, and either may throw.
+const TUNNEL_WORKER = `export default {
+  fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/offline") throw new Error("ProxyError: destination_not_found");
+    const host = request.headers.get("x-forwarded-host");
+    if (url.pathname === "/moved") {
+      return new Response(null, { status: 302, headers: { "x-flareway-connector": "1", location: "http://" + host + "/new" } });
+    }
+    return new Response(url.href + " " + host, { headers: { "x-flareway-connector": "1" } });
+  },
+};`;
+
+test("a tunnel binding carries the requests, redirects to the relay's own host and the offline page", async () => {
+  const worker = (/** @type {string} */ name, /** @type {string} */ contents, /** @type {object} */ env) => ({
+    config: {
+      name,
+      compatibilityDate: "2026-09-01",
+      manifest: { mainModule: "main.js", modules: { "main.js": { type: "esm", contents } } },
+      env,
+    },
+  });
+  const mf = new Miniflare({
+    cf: false,
+    workers: [
+      worker("relay", relaySource, {
+        TARGET: { type: "text", value: "http://127.0.0.1" },
+        TUNNEL: { type: "worker", worker: "tunnel" },
+      }),
+      worker("tunnel", TUNNEL_WORKER, {}),
+    ],
+  });
+  try {
+    const baseUrl = await mf.ready;
+    const page = await fetch(new URL("/page?x=1", baseUrl));
+    expect(await page.text()).toBe(`http://127.0.0.1/page?x=1 ${baseUrl.host}`);
+    const moved = await fetch(new URL("/moved", baseUrl), { redirect: "manual" });
+    expect(moved.headers.get("location")).toBe(`https://${baseUrl.host}/new`);
+    const offline = await fetch(new URL("/offline", baseUrl));
+    expect(offline.status).toBe(502);
+    expect(offline.headers.get("x-flareway-offline-reason")).toContain("destination_not_found");
+    expect(await offline.text()).toContain("Tunnel offline");
+  } finally {
+    await mf.dispose();
   }
 });

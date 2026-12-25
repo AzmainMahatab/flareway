@@ -7,7 +7,7 @@ use crate::{http_client, platform};
 
 #[derive(Args)]
 pub struct CleanupArgs {
-    /// Exact name of the flareway-owned relay Worker to delete.
+    /// Exact name of the flareway-owned relay Worker to delete, together with its permanent tunnel.
     #[arg(long)]
     name: WorkerName,
     #[command(flatten)]

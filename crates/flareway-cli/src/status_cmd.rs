@@ -2,6 +2,8 @@ use std::fmt::Write;
 
 use anyhow::Context;
 use clap::Args;
+use flareway::{BackendTunnel, RelayCheckpoint};
+use flareway_edge::quick::AuthMode;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -52,27 +54,40 @@ fn format_health_column(tunnel: &SavedTunnel) -> String {
     }
 }
 
-fn auth_and_relay(state: &crate::state::ServeState) -> (&'static str, &'static str) {
-    let auth = if state.quick.auth_mode == flareway_edge::quick::AuthMode::Otp { "email-otp" } else { "public" };
-    let relay =
-        if state.deployed_hostname.as_deref() == Some(state.quick.hostname.as_str()) { "deployed" } else { "pending" };
-    (auth, relay)
+/// What the saved state says about a tunnel, in the words of the status output.
+struct Summary {
+    auth: &'static str,
+    backend: &'static str,
+    tunnel: String,
+    relay_target: &'static str,
+}
+
+impl From<&RelayCheckpoint> for Summary {
+    fn from(state: &RelayCheckpoint) -> Self {
+        let (backend, auth) = match &state.tunnel {
+            BackendTunnel::Quick(quick) if quick.auth_mode == AuthMode::Otp => ("relay", "email-otp"),
+            BackendTunnel::Quick(_) => ("relay", "public"),
+            BackendTunnel::Named(_) => ("vpc", "public"),
+        };
+        let relay_target = if state.is_deployed() { "deployed" } else { "pending" };
+        Self { auth, backend, tunnel: state.tunnel.to_string(), relay_target }
+    }
 }
 
 fn render(tunnels: &[SavedTunnel]) -> String {
     if tunnels.is_empty() {
         return "No saved tunnels.\n".to_owned();
     }
-    let mut out = String::from("ACCOUNT\tNAME\tCONNECTOR\tHEALTH\tAUTH\tQUICK HOSTNAME\tRELAY TARGET\n");
+    let mut out = String::from("ACCOUNT\tNAME\tCONNECTOR\tHEALTH\tAUTH\tBACKEND\tTUNNEL\tRELAY TARGET\n");
     for tunnel in tunnels {
         let connector = if tunnel.running { "running" } else { "stopped" };
         let health = format_health_column(tunnel);
         let details = match &tunnel.state {
             Ok(state) => {
-                let (auth, relay) = auth_and_relay(state);
-                format!("{auth}\t{}\t{relay}", state.quick.hostname)
+                let Summary { auth, backend, tunnel, relay_target } = state.into();
+                format!("{auth}\t{backend}\t{tunnel}\t{relay_target}")
             }
-            Err(err) => format!("-\tunreadable: {err:#}\t-"),
+            Err(err) => format!("-\t-\tunreadable: {err:#}\t-"),
         };
         writeln!(out, "{}\t{}\t{connector}\t{health}\t{details}", tunnel.account, tunnel.name)
             .expect("invariant: writing to a String cannot fail");
@@ -88,7 +103,9 @@ struct StatusEntry<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     auth: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    quick_hostname: Option<&'a str>,
+    backend: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tunnel: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     relay_target: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -102,14 +119,15 @@ fn render_json(tunnels: &[SavedTunnel]) -> anyhow::Result<String> {
         .iter()
         .map(|tunnel| match &tunnel.state {
             Ok(state) => {
-                let (auth, relay) = auth_and_relay(state);
+                let Summary { auth, backend, tunnel: id, relay_target } = state.into();
                 StatusEntry {
                     account: &tunnel.account,
                     name: &tunnel.name,
                     running: tunnel.running,
                     auth: Some(auth),
-                    quick_hostname: Some(state.quick.hostname.as_str()),
-                    relay_target: Some(relay),
+                    backend: Some(backend),
+                    tunnel: Some(id),
+                    relay_target: Some(relay_target),
                     health: tunnel.health.as_ref(),
                     error: None,
                 }
@@ -119,7 +137,8 @@ fn render_json(tunnels: &[SavedTunnel]) -> anyhow::Result<String> {
                 name: &tunnel.name,
                 running: tunnel.running,
                 auth: None,
-                quick_hostname: None,
+                backend: None,
+                tunnel: None,
                 relay_target: None,
                 health: tunnel.health.as_ref(),
                 error: Some(format!("{err:#}")),
@@ -135,10 +154,9 @@ fn render_json(tunnels: &[SavedTunnel]) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use crate::health::{HealthMeta, HealthTracker, ProtocolSummary};
-    use crate::state::ServeState;
     use flareway_edge::credentials::TunnelCredentials;
     use flareway_edge::discovery::IpVersion;
-    use flareway_edge::quick::{AuthMode, QuickTunnel};
+    use flareway_edge::quick::QuickTunnel;
     use flareway_edge::tunnel::{Protocol, ProtocolMode, TunnelEvent};
     use std::net::SocketAddr;
 
@@ -165,38 +183,38 @@ mod tests {
         name: &str,
         running: bool,
         health: Option<HealthSnapshot>,
-        deployed: Option<&str>,
-        auth_mode: AuthMode,
+        deployed: bool,
+        tunnel: BackendTunnel,
     ) -> SavedTunnel {
         SavedTunnel {
             account: "acct".into(),
             name: name.into(),
             running,
             health,
-            state: Ok(ServeState {
-                quick: QuickTunnel {
-                    hostname: format!("{name}.trycloudflare.com"),
-                    auth_mode,
-                    credentials: TunnelCredentials {
-                        account_tag: "t".into(),
-                        tunnel_id: Uuid::from_u128(1),
-                        secret: vec![1],
-                    },
-                },
-                deployed_hostname: deployed.map(str::to_owned),
+            state: Ok(RelayCheckpoint {
+                tunnel,
                 relay_secret: None,
-                deployed_fingerprint: None,
+                deployed_fingerprint: deployed.then(|| "fingerprint".into()),
                 e2e_key: None,
             }),
         }
     }
 
+    fn credentials() -> TunnelCredentials {
+        TunnelCredentials { account_tag: "t".into(), tunnel_id: Uuid::from_u128(1), secret: vec![1] }
+    }
+
+    fn quick(name: &str, auth_mode: AuthMode) -> BackendTunnel {
+        let hostname = format!("{name}.trycloudflare.com");
+        BackendTunnel::Quick(QuickTunnel { hostname, auth_mode, credentials: credentials() })
+    }
+
     #[test]
     fn renders_owner_mode_health_and_relay_state_without_credentials() {
         let tunnels = [
-            saved("box", true, Some(sample_health("box")), Some("box.trycloudflare.com"), AuthMode::Otp),
-            saved("nometa", true, None, Some("nometa.trycloudflare.com"), AuthMode::Public),
-            saved("web", false, None, Some("old.trycloudflare.com"), AuthMode::Public),
+            saved("box", true, Some(sample_health("box")), true, quick("box", AuthMode::Otp)),
+            saved("nometa", true, None, true, BackendTunnel::Named(credentials())),
+            saved("web", false, None, false, quick("web", AuthMode::Public)),
             SavedTunnel {
                 account: "acct".into(),
                 name: "bad".into(),
@@ -207,11 +225,11 @@ mod tests {
         ];
         assert_eq!(
             render(&tunnels),
-            "ACCOUNT\tNAME\tCONNECTOR\tHEALTH\tAUTH\tQUICK HOSTNAME\tRELAY TARGET\n\
-             acct\tbox\trunning\tready (4/4 quic)\temail-otp\tbox.trycloudflare.com\tdeployed\n\
-             acct\tnometa\trunning\tunknown\tpublic\tnometa.trycloudflare.com\tdeployed\n\
-             acct\tweb\tstopped\t-\tpublic\tweb.trycloudflare.com\tpending\n\
-             acct\tbad\tstopped\t-\t-\tunreadable: parsing saved tunnel state\t-\n"
+            "ACCOUNT\tNAME\tCONNECTOR\tHEALTH\tAUTH\tBACKEND\tTUNNEL\tRELAY TARGET\n\
+             acct\tbox\trunning\tready (4/4 quic)\temail-otp\trelay\tbox.trycloudflare.com\tdeployed\n\
+             acct\tnometa\trunning\tunknown\tpublic\tvpc\t00000000-0000-0000-0000-000000000001\tdeployed\n\
+             acct\tweb\tstopped\t-\tpublic\trelay\tweb.trycloudflare.com\tpending\n\
+             acct\tbad\tstopped\t-\t-\t-\tunreadable: parsing saved tunnel state\t-\n"
         );
         assert_eq!(render(&[]), "No saved tunnels.\n");
 
@@ -223,6 +241,9 @@ mod tests {
         assert_eq!(json[0]["health"]["phase"], "ready");
         assert_eq!(json[0]["health"]["protocol"], serde_json::to_value(ProtocolSummary::Quic).expect("proto"));
         assert!(json[0].get("error").is_none());
+        assert_eq!(json[0]["backend"], "relay");
+        assert_eq!(json[1]["backend"], "vpc");
+        assert_eq!(json[1]["tunnel"], "00000000-0000-0000-0000-000000000001");
         assert_eq!(json[2]["running"], false);
         assert!(json[2].get("health").is_none());
         assert_eq!(json[3]["error"], "parsing saved tunnel state");

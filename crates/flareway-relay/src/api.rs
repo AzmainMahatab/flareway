@@ -34,6 +34,12 @@ impl ApiError {
             Self::UnmanagedWorker(_) => false,
         }
     }
+
+    /// Whether Cloudflare answered that the token may not do this.
+    #[must_use]
+    pub fn is_permission_denied(&self) -> bool {
+        matches!(self, Self::Refused { status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, .. })
+    }
 }
 
 /// An account-scoped API token and the account it belongs to.

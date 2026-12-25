@@ -13,7 +13,7 @@ use anyhow::{Context, ensure};
 use flareway::auth::carrier::CarrierScope;
 use flareway::origin::{parse_host_header, parse_prefixed_http_route};
 use flareway::relay::api::Credentials;
-use flareway::{BrowserLogin, Error, LoginError, OwnershipCheck, TunnelHandle, WorkerName};
+use flareway::{BrowserLogin, Error, LoginError, OwnershipCheck, RelayBackend, TunnelHandle, WorkerName};
 use ndk_sys::ANativeActivity;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -92,7 +92,11 @@ async fn probe(files: &Path, events: &Events) -> anyhow::Result<()> {
 
 async fn serve_and_delete_relay(files: &Path, events: &Events, config: Config) -> anyhow::Result<()> {
     let credentials = Credentials { account_id: config.account_id, api_token: config.api_token };
-    let served = serve_relay(files, events, &credentials, &config.worker, &config.mail_rule).await;
+    let served = async {
+        serve_vpc(files, events, &credentials, &config.worker).await.context("vpc backend")?;
+        serve_relay(files, events, &credentials, &config.worker, &config.mail_rule).await.context("relay backend")
+    }
+    .await;
     let name: WorkerName = config.worker.parse()?;
     let cleanup =
         flareway::cleanup_worker(flareway::default_http_client()?, credentials, &name, OwnershipCheck::RequireTag)
@@ -111,6 +115,17 @@ async fn serve_quick(files: &Path, events: &Events) -> anyhow::Result<()> {
         flareway::quick().http("/", &origin.to_string())?.http_route(https).start(CancellationToken::new()).await?;
     events.say(&json!({"event": "quick_ready", "url": tunnel.url().to_string()}));
     until_released(files, "quick-checked", tunnel).await
+}
+
+/// Serves the fixed URL through a permanent tunnel, whose Worker the email login then moves to a quick one.
+async fn serve_vpc(files: &Path, events: &Events, credentials: &Credentials, worker: &str) -> anyhow::Result<()> {
+    let tunnel = flareway::relay_tunnel(credentials.clone(), worker)?
+        .backend(RelayBackend::Vpc)
+        .http("/", &http_origin().await?.to_string())?
+        .start(CancellationToken::new())
+        .await?;
+    events.say(&json!({"event": "vpc_ready", "url": tunnel.url().to_string()}));
+    until_released(files, "vpc-checked", tunnel).await
 }
 
 async fn serve_relay(

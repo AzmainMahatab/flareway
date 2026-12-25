@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, ensure};
 use clap::Parser;
 use flareway::ready::{READY_DEADLINE, wait_until_ready};
-use flareway::{Lookup, OwnershipCheck};
+use flareway::{BackendTunnel, Lookup, OwnershipCheck};
 use flareway_edge::quick::AuthMode;
 use flareway_relay::api::{API_BASE, CloudflareApi};
 use flareway_relay::worker::{Relay, WORKER_TAG, relay_url};
@@ -73,6 +73,8 @@ enum Binding {
     PlainText { name: String, text: String },
     #[serde(rename = "secret_text")]
     SecretText { name: String },
+    #[serde(rename = "vpc_network")]
+    VpcNetwork { name: String, tunnel_id: Uuid },
     #[serde(other)]
     Other,
 }
@@ -83,6 +85,10 @@ struct Inspector {
 }
 
 impl Inspector {
+    fn relay(&self) -> Relay {
+        Relay::new(CloudflareApi::new(self.http.clone(), self.credentials.clone()))
+    }
+
     async fn set_tags(&self, name: &WorkerName, tags: &[&str]) -> anyhow::Result<()> {
         let response = self
             .http
@@ -143,13 +149,18 @@ impl Inspector {
         self.get(&format!("workers/scripts/{name}/deployments")).await
     }
 
-    async fn check_target(&self, name: &WorkerName, state: &ServeState) -> anyhow::Result<()> {
+    async fn check_target(&self, name: &WorkerName, state: &RelayCheckpoint) -> anyhow::Result<()> {
         let settings: Settings = self.get(&format!("workers/scripts/{name}/settings")).await?;
-        let target = settings.bindings.iter().find_map(|binding| match binding {
-            Binding::PlainText { name, text } if name == "TARGET" => Some(text),
-            Binding::PlainText { .. } | Binding::SecretText { .. } | Binding::Other => None,
+        let points_there = settings.bindings.iter().any(|binding| match (binding, &state.tunnel) {
+            (Binding::PlainText { name, text }, BackendTunnel::Quick(quick)) => {
+                name == "TARGET" && *text == quick.url()
+            }
+            (Binding::VpcNetwork { name, tunnel_id }, BackendTunnel::Named(credentials)) => {
+                name == "TUNNEL" && *tunnel_id == credentials.tunnel_id
+            }
+            _ => false,
         });
-        ensure!(target == Some(&state.quick.url()), "Worker TARGET does not match persisted credentials");
+        ensure!(points_there, "the Worker does not point at the persisted tunnel");
         Ok(())
     }
 
@@ -194,9 +205,8 @@ async fn run_fixture(authentication: bool) -> anyhow::Result<()> {
     let http =
         reqwest::Client::builder().timeout(request_deadline).redirect(reqwest::redirect::Policy::none()).build()?;
     let credentials = Credentials { account_id: account.simple().to_string(), api_token: token };
-    let relay = Relay::new(CloudflareApi::new(http.clone(), credentials.clone()));
     let inspector = Inspector { http: http.clone(), credentials: credentials.clone() };
-    let subdomain = relay.account_subdomain().await?;
+    let subdomain = inspector.relay().account_subdomain().await?;
     let url: Uri = relay_url(&name, &subdomain).parse()?;
     let root = tempfile::tempdir()?;
     ensure!(!inspector.exists(&name).await?, "generated test Worker already exists");
@@ -273,6 +283,7 @@ async fn verify_cleanup(root: &Path, account: Uuid, name: &WorkerName, inspector
         ensure!(output.status.success(), "cleanup failed: {}", String::from_utf8(output.stderr)?);
     }
     ensure!(!inspector.exists(name).await?, "cleanup left the Worker deployed");
+    ensure!(inspector.relay().find_tunnel(name).await?.is_none(), "cleanup left the permanent tunnel");
     let listed_after = flareway::list_workers(inspector.http.clone(), inspector.credentials.clone()).await?;
     ensure!(!listed_after.iter().any(|w| &w.name == name), "list_workers still returned the deleted test Worker");
     let store = StateStore::open(root, account, name)?;
@@ -295,27 +306,32 @@ async fn exercise(
     ensure!(before.deployments.len() == 1, "initial start should create exactly one deployment");
 
     let reused = run_lifetime(root, account, name, url, http, inspector, "reuse", None).await?;
-    ensure!(reused.quick.hostname == initial.quick.hostname, "restart changed the quick hostname");
-    ensure!(reused.quick.credentials.tunnel_id == initial.quick.credentials.tunnel_id, "restart changed tunnel ID");
+    ensure!(reused.tunnel == initial.tunnel, "restart changed the tunnel");
     let after = inspector.deployments(name).await?;
     ensure!(after.deployments == before.deployments, "saved restart uploaded or deployed the Worker");
-    info!(hostname = %reused.quick.hostname, "saved restart reused credentials without a Worker deployment");
+    info!(tunnel = %reused.tunnel, "saved restart reused credentials without a Worker deployment");
 
     {
         let store = StateStore::open(root, account, name)?;
         let mut injected = store.load()?.context("saved state missing before refusal injection")?;
         // Intention: obtain a real permanent edge refusal without waiting for a naturally expired quick tunnel.
-        injected.quick.credentials.tunnel_id = Uuid::new_v4();
-        store.save(&injected)?;
+        match &mut injected.tunnel {
+            BackendTunnel::Quick(quick) => {
+                quick.credentials.tunnel_id = Uuid::new_v4();
+                store.save(&injected)?;
+            }
+            BackendTunnel::Named(credentials) => {
+                inspector.relay().delete_tunnel(credentials.tunnel_id).await?;
+            }
+        }
     }
-    let recovered =
-        run_lifetime(root, account, name, url, http, inspector, "recovery", Some(&initial.quick.hostname)).await?;
-    ensure!(recovered.quick.credentials.tunnel_id != initial.quick.credentials.tunnel_id, "recovery reused tunnel ID");
+    let recovered = run_lifetime(root, account, name, url, http, inspector, "recovery", Some(&initial.tunnel)).await?;
+    ensure!(recovered.tunnel != initial.tunnel, "recovery reused the tunnel");
     inspector.check_target(name, &recovered).await?;
     let final_deployments = inspector.deployments(name).await?;
     ensure!(final_deployments.deployments.len() == 2, "recovery should create exactly one replacement deployment");
     ensure!(final_deployments.deployments[0] != before.deployments[0], "recovery did not change active deployment");
-    info!(hostname = %recovered.quick.hostname, %url, "refused credentials replaced and fixed URL re-pointed");
+    info!(tunnel = %recovered.tunnel, %url, "refused credentials replaced and fixed URL re-pointed");
     Ok(())
 }
 
@@ -331,8 +347,8 @@ async fn run_lifetime(
     http: &reqwest::Client,
     inspector: &Inspector,
     phase: &str,
-    previous_hostname: Option<&str>,
-) -> anyhow::Result<ServeState> {
+    previous: Option<&BackendTunnel>,
+) -> anyhow::Result<RelayCheckpoint> {
     let expose = ExposeArgs {
         http: vec![std::env::var("FLAREWAY_LIVE_HTTP")?.parse()?],
         ssh: Some(std::env::var("FLAREWAY_LIVE_SSH")?.parse()?),
@@ -353,6 +369,7 @@ async fn run_lifetime(
     let _cancel_on_exit = shutdown.clone().drop_guard();
     let credentials = inspector.credentials.clone();
     let starting = relay_tunnel(credentials, name.clone(), &expose, &auth, None, SavedCheckpoint(Arc::clone(&store)))
+        .backend(live_backend()?)
         .transport(transport)
         .http_client(http.clone())
         .start(shutdown);
@@ -365,7 +382,7 @@ async fn run_lifetime(
     let tunnel = timeout_at(deadline, starting).await.context("tunnel start exceeded startup deadline")??;
     ensure!(tunnel.url() == url, "tunnel serves another URL than its relay");
     let checks = timeout_at(deadline, async {
-        check_services(&store, http, url, phase, previous_hostname).await?;
+        check_services(&store, http, url, phase, previous).await?;
         if phase == "initial" {
             let output = cleanup_process(root, name, None).await?;
             ensure!(
@@ -392,6 +409,15 @@ async fn run_lifetime(
     Ok(state)
 }
 
+fn live_backend() -> anyhow::Result<RelayBackend> {
+    match std::env::var("FLAREWAY_LIVE_BACKEND").as_deref() {
+        Ok("auto") | Err(std::env::VarError::NotPresent) => Ok(RelayBackend::Auto),
+        Ok("vpc") => Ok(RelayBackend::Vpc),
+        Ok("relay") => Ok(RelayBackend::Relay),
+        _ => anyhow::bail!("FLAREWAY_LIVE_BACKEND must be auto, vpc or relay"),
+    }
+}
+
 async fn exercise_auth(
     root: &Path,
     account: Uuid,
@@ -402,24 +428,24 @@ async fn exercise_auth(
 ) -> anyhow::Result<()> {
     let public = run_lifetime(root, account, name, url, http, inspector, "initial", None).await?;
     let secret = run_lifetime(root, account, name, url, http, inspector, "secret", None).await?;
-    ensure!(secret.quick == public.quick, "SSH protection changed public quick credentials");
+    ensure!(secret.tunnel == public.tunnel, "SSH protection changed the tunnel");
     ensure!(secret.relay_secret.is_some(), "SSH protection omitted relay provenance");
     ensure!(secret.deployed_fingerprint != public.deployed_fingerprint, "SSH settings did not redeploy");
     inspector.check_secret_bindings(name, true).await?;
-    let otp = run_lifetime(root, account, name, url, http, inspector, "otp", Some(&secret.quick.hostname)).await?;
-    ensure!(otp.quick.auth_mode == AuthMode::Otp, "OTP was not requested from the broker API");
+    let otp = run_lifetime(root, account, name, url, http, inspector, "otp", Some(&secret.tunnel)).await?;
     ensure!(
-        otp.quick.credentials.tunnel_id != public.quick.credentials.tunnel_id,
-        "broker mode reused a public tunnel"
+        matches!(&otp.tunnel, BackendTunnel::Quick(quick) if quick.auth_mode == AuthMode::Otp),
+        "OTP was not requested from the broker API"
     );
+    ensure!(otp.tunnel != public.tunnel, "broker mode reused a public tunnel");
     inspector.check_target(name, &otp).await?;
     let public_again =
-        run_lifetime(root, account, name, url, http, inspector, "public-again", Some(&otp.quick.hostname)).await?;
-    ensure!(public_again.quick.auth_mode == AuthMode::Public, "disabling OTP retained broker mode");
+        run_lifetime(root, account, name, url, http, inspector, "public-again", Some(&otp.tunnel)).await?;
     ensure!(
-        public_again.quick.credentials.tunnel_id != otp.quick.credentials.tunnel_id,
-        "disabling OTP reused protected credentials"
+        !matches!(&public_again.tunnel, BackendTunnel::Quick(quick) if quick.auth_mode == AuthMode::Otp),
+        "disabling OTP retained broker mode"
     );
+    ensure!(public_again.tunnel != otp.tunnel, "disabling OTP reused protected credentials");
     ensure!(public_again.relay_secret.is_none(), "disabling protection retained relay proof");
     inspector.check_target(name, &public_again).await?;
     inspector.check_secret_bindings(name, false).await?;
@@ -455,13 +481,11 @@ async fn check_services(
     http: &reqwest::Client,
     url: &Uri,
     phase: &str,
-    previous_hostname: Option<&str>,
+    previous: Option<&BackendTunnel>,
 ) -> anyhow::Result<()> {
     loop {
-        let checkpoint_ready = store.load()?.is_some_and(|state| {
-            state.deployed_hostname.as_deref() == Some(state.quick.hostname.as_str())
-                && previous_hostname != Some(state.quick.hostname.as_str())
-        });
+        let checkpoint_ready =
+            store.load()?.is_some_and(|state| state.is_deployed() && previous != Some(&state.tunnel));
         if checkpoint_ready {
             let response = http.get(url.to_string()).send().await?;
             let status = response.status();
@@ -478,8 +502,11 @@ async fn check_services(
     wait_until_ready(host, Lookup::System, READY_DEADLINE).await?;
     if matches!(phase, "secret" | "otp") {
         let state = store.load()?.context("protected state missing")?;
-        let direct = http.get(state.quick.url()).send().await?;
-        ensure!(direct.status() == http::StatusCode::FORBIDDEN, "direct quick URL bypassed protection");
+        // Why only a quick tunnel: a permanent one has no URL of its own.
+        if let BackendTunnel::Quick(quick) = &state.tunnel {
+            let direct = http.get(quick.url()).send().await?;
+            ensure!(direct.status() == http::StatusCode::FORBIDDEN, "direct quick URL bypassed protection");
+        }
     }
     let controller = std::env::var("FLAREWAY_LIVE_CONTROLLER")?.parse::<reqwest::Url>()?;
     ensure!(controller.scheme() == "http" && controller.host_str() == Some("127.0.0.1"), "controller must be local");

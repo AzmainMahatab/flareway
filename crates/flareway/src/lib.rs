@@ -58,7 +58,9 @@ pub use ready::{Lookup, READY_DEADLINE, wait_until_ready};
 pub use target::{CarrierTarget, ForwardTarget};
 pub use transport::EdgeTransport;
 #[cfg(feature = "relay")]
-pub use tunnel::{CredentialStore, MemoryCredentialStore, RelayAuth, RelayCheckpoint, RelayTunnelBuilder};
+pub use tunnel::{
+    BackendTunnel, CredentialStore, MemoryCredentialStore, RelayAuth, RelayBackend, RelayCheckpoint, RelayTunnelBuilder,
+};
 pub use tunnel::{QuickTunnelBuilder, TunnelHandle, default_http_client};
 #[cfg(feature = "relay")]
 pub use workers::{Cleanup, DeployedWorker, OwnershipCheck, WorkerName, cleanup_worker, list_workers};

@@ -5,8 +5,8 @@
 """Run opt-in live relay (`serve`) and quick-tunnel (`quick`) verification with disposable HTTP/SSH/SFTP origins.
 
 Usage:
-  uv run tools/live_relay.py --token-file PATH_TO_TOKEN_FILE [--protocol auto|quic|http2]
-  uv run tools/live_relay.py --from-env [--protocol auto|quic|http2]
+  uv run tools/live_relay.py --token-file PATH_TO_TOKEN_FILE [--protocol auto|quic|http2] [--backend auto|vpc|relay]
+  uv run tools/live_relay.py --from-env [--protocol auto|quic|http2] [--backend auto|vpc|relay]
   uv run tools/live_relay.py --quick [--protocol auto|quic|http2]
 Account credentials reach cargo's environment only. The Rust test deletes its exact test Worker.
 """
@@ -468,6 +468,7 @@ async def run(
     authentication: bool,
     browser_email: str | None,
     protocol: str,
+    backend: str,
 ) -> int:
     project = Path(__file__).resolve().parent.parent
     binary = await build_binary(project)
@@ -483,6 +484,7 @@ async def run(
         FLAREWAY_LOG_DIR=str(logs),
         FLAREWAY_LIVE_BINARY=str(binary),
         FLAREWAY_LIVE_PROTOCOL=protocol,
+        FLAREWAY_LIVE_BACKEND=backend,
     )
     with tempfile.TemporaryDirectory(prefix="flareway-live-origins-") as directory:
         secret_file = Path(directory) / "SSH secret with spaces %"
@@ -620,6 +622,7 @@ def main() -> int:
         help="With --auth, wait for a real browser OTP login for this authorized address",
     )
     parser.add_argument("--protocol", choices=("auto", "quic", "http2"), default="auto")
+    parser.add_argument("--backend", choices=("auto", "vpc", "relay"), default="auto")
     args = parser.parse_args()
     if args.browser_email is not None and not args.auth:
         parser.error("--browser-email requires --auth")
@@ -636,6 +639,7 @@ def main() -> int:
                 args.auth,
                 args.browser_email,
                 args.protocol,
+                args.backend,
             )
         )
     except (ValueError, RuntimeError, OSError, asyncssh.Error):

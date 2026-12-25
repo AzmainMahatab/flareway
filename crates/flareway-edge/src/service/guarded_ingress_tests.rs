@@ -14,6 +14,7 @@ fn guard(ssh: bool, email: bool) -> GuardedIngress {
 fn guard_with_carrier(ssh: bool, email: bool, carrier: CarrierGuardConfig) -> GuardedIngress {
     let email = email.then(|| {
         EmailOtp::new(
+            "test.trycloudflare.com".into(),
             vec!["dev@example.com".parse().expect("rule")],
             Vec::new(),
             None,
@@ -43,7 +44,6 @@ fn guard_with_email(ssh: bool, email: Option<EmailOtp>, carrier: CarrierGuardCon
     GuardedIngress::new(
         inner,
         "test-proof-secret-at-least-32-bytes".parse().expect("proof"),
-        "test.trycloudflare.com".into(),
         &"https://relay.example/".parse().expect("relay"),
         email,
         carrier,
@@ -252,6 +252,7 @@ fn build_cli_guard(
 ) -> (GuardedIngress, SessionRegistry) {
     let registry = SessionRegistry::new(Some(policy.clone()), true);
     let email_otp = EmailOtp::new(
+        "test.trycloudflare.com".into(),
         http_rules.into_iter().map(|rule| rule.parse().expect("rule")).collect(),
         tcp_rules.into_iter().map(|rule| rule.parse().expect("rule")).collect(),
         Some(issuer),
@@ -473,6 +474,7 @@ async fn email_otp_protects_prefixed_http_routes_and_returns_to_original_prefix_
         .route(PathPrefix::new(TCP_PATH_PREFIX).expect("path"), Service::Status(StatusCode::NOT_FOUND))
         .route(docs_prefix, Service::Http(docs_origin));
     let email_otp = EmailOtp::new(
+        "test.trycloudflare.com".into(),
         vec!["dev@example.com".parse().expect("rule")],
         Vec::new(),
         None,
@@ -482,7 +484,6 @@ async fn email_otp_protects_prefixed_http_routes_and_returns_to_original_prefix_
     let guard = GuardedIngress::new(
         inner,
         "test-proof-secret-at-least-32-bytes".parse().expect("proof"),
-        "test.trycloudflare.com".into(),
         &"https://relay.example/".parse().expect("relay"),
         Some(email_otp),
         CarrierGuardConfig::default(),

@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use clap::Args;
+use clap::{Args, ValueEnum};
 use flareway::health::{HealthPhase, HealthSnapshot};
-use flareway::{CredentialStore, Error, RelayCheckpoint, RelayTunnelBuilder, TunnelHandle};
+use flareway::{CredentialStore, Error, RelayBackend, RelayCheckpoint, RelayTunnelBuilder, TunnelHandle};
 use flareway_auth::carrier::AccessPolicy;
 use flareway_auth::noise::NoisePrivateKey;
 use flareway_relay::api::Credentials;
@@ -23,9 +23,32 @@ use crate::config::{self, ServeConfig};
 use crate::expose::ExposeArgs;
 use crate::health::{HealthArgs, HealthMeta, HealthReporter};
 use crate::logging::LoggingArgs;
-use crate::state::{ServeState, StateStore};
+use crate::state::StateStore;
 use crate::transport::{EdgeTransport, TransportArgs};
 use crate::{http_client, platform, session};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendArg {
+    /// `vpc` if the account token allows it and no email login is configured, otherwise `relay`.
+    #[default]
+    Auto,
+    /// A permanent tunnel of the account, reached through Workers VPC. The token also needs Cloudflare Tunnel: Edit and
+    /// Connectivity Directory: Admin.
+    Vpc,
+    /// A quick tunnel at trycloudflare.com, replaced whenever it expires. Workers Scripts: Edit is enough.
+    Relay,
+}
+
+impl From<BackendArg> for RelayBackend {
+    fn from(value: BackendArg) -> Self {
+        match value {
+            BackendArg::Auto => Self::Auto,
+            BackendArg::Vpc => Self::Vpc,
+            BackendArg::Relay => Self::Relay,
+        }
+    }
+}
 
 #[derive(Args, Default)]
 pub struct ServeArgs {
@@ -38,6 +61,9 @@ pub struct ServeArgs {
     /// Relay Worker name; the fixed URL becomes `https://NAME.<account-subdomain>.workers.dev`.
     #[arg(long)]
     name: Option<WorkerName>,
+    /// How the relay Worker reaches this connector.
+    #[arg(long, value_enum)]
+    backend: Option<BackendArg>,
     #[command(flatten)]
     expose: ExposeArgs,
     #[command(flatten)]
@@ -52,6 +78,7 @@ pub struct ServeArgs {
 
 pub struct ResolvedServe {
     name: WorkerName,
+    backend: RelayBackend,
     expose: ExposeArgs,
     account: AccountArgs,
     auth: AuthArgs,
@@ -106,6 +133,7 @@ fn resolve_with_config(
 ) -> anyhow::Result<(ResolvedServe, LoggingArgs)> {
     let cfg = config.unwrap_or_default();
     let name = args.name.or(cfg.name).context("provide --name on the command line or name in config")?;
+    let backend = args.backend.or(cfg.relay.backend).unwrap_or_default().into();
     let account = args.account.resolve(cfg.account_id, cfg.api_token_file)?;
 
     let (http, http_strip) =
@@ -158,7 +186,7 @@ fn resolve_with_config(
     }
     let logging = cli_logging.with_fallback(&cfg.logging);
 
-    Ok((ResolvedServe { name, expose, account, auth, transport, health, state_dir: args.state_dir }, logging))
+    Ok((ResolvedServe { name, backend, expose, account, auth, transport, health, state_dir: args.state_dir }, logging))
 }
 
 pub async fn run(args: ResolvedServe) -> anyhow::Result<()> {
@@ -184,6 +212,7 @@ pub async fn run_with_shutdown(args: ResolvedServe, shutdown: CancellationToken)
     let outcome: anyhow::Result<()> = async {
         let store = SavedCheckpoint(Arc::new(store));
         let builder = relay_tunnel(args.account.load()?, args.name, &args.expose, &auth, e2e_key, store)
+            .backend(args.backend)
             .transport(args.transport)
             .http_client(http_client()?)
             .health_handle(reporter.handle().clone());
@@ -251,7 +280,7 @@ async fn serve_until_stopped(tunnel: TunnelHandle, expose: &ExposeArgs, auth: &A
     Ok(tunnel.wait().await?)
 }
 
-/// Calls `print` now and after every replacement of a lost quick tunnel.
+/// Calls `print` now and after every replacement of a lost tunnel.
 async fn announce(mut health: watch::Receiver<HealthSnapshot>, print: impl Fn()) {
     const PUBLISHED: &[HealthPhase] = &[HealthPhase::Ready, HealthPhase::Degraded];
     loop {
@@ -271,30 +300,16 @@ struct SavedCheckpoint(Arc<StateStore>);
 
 impl CredentialStore for SavedCheckpoint {
     fn load(&self) -> flareway::Result<Option<RelayCheckpoint>> {
-        Ok(self.0.load().map_err(|err| state_error(&err))?.map(RelayCheckpoint::from))
+        self.0.load().map_err(|err| state_error(&err))
     }
 
     fn save(&self, checkpoint: &RelayCheckpoint) -> flareway::Result<()> {
-        self.0.save(&ServeState::from(checkpoint.clone())).map_err(|err| state_error(&err))
+        self.0.save(checkpoint).map_err(|err| state_error(&err))
     }
 }
 
 fn state_error(err: &anyhow::Error) -> Error {
     Error::StateStore(format!("{err:#}"))
-}
-
-impl From<ServeState> for RelayCheckpoint {
-    fn from(state: ServeState) -> Self {
-        let ServeState { quick, deployed_hostname, relay_secret, deployed_fingerprint, e2e_key } = state;
-        Self { quick, deployed_hostname, relay_secret, deployed_fingerprint, e2e_key }
-    }
-}
-
-impl From<RelayCheckpoint> for ServeState {
-    fn from(checkpoint: RelayCheckpoint) -> Self {
-        let RelayCheckpoint { quick, deployed_hostname, relay_secret, deployed_fingerprint, e2e_key } = checkpoint;
-        Self { quick, deployed_hostname, relay_secret, deployed_fingerprint, e2e_key }
-    }
 }
 
 /// Polls the policy file and passes every changed, readable policy to `update` until the tunnel has stopped.
@@ -341,6 +356,7 @@ mod live_tests;
 mod tests {
     use super::*;
     use crate::health::HealthHandle;
+    use flareway::BackendTunnel;
     use flareway_auth::Secret;
     use flareway_auth::carrier::CarrierSigningKey;
     use flareway_edge::credentials::TunnelCredentials;
@@ -445,7 +461,7 @@ mod tests {
         assert!(store.load().expect("load").is_none());
         let secret = Secret::random().expect("secret");
         let key = NoisePrivateKey::generate().expect("key");
-        let quick = QuickTunnel {
+        let tunnel = BackendTunnel::Quick(QuickTunnel {
             hostname: "box.trycloudflare.com".into(),
             auth_mode: AuthMode::Otp,
             credentials: TunnelCredentials {
@@ -453,11 +469,10 @@ mod tests {
                 tunnel_id: Uuid::from_u128(1),
                 secret: vec![1],
             },
-        };
+        });
         store
             .save(&RelayCheckpoint {
-                quick: quick.clone(),
-                deployed_hostname: Some("old.trycloudflare.com".into()),
+                tunnel: tunnel.clone(),
                 relay_secret: Some(secret.clone()),
                 deployed_fingerprint: Some("fingerprint".into()),
                 e2e_key: Some(key.clone()),
@@ -465,8 +480,7 @@ mod tests {
             .expect("save");
         drop(store);
         let saved = open().load().expect("load").expect("saved");
-        assert_eq!(saved.quick, quick);
-        assert_eq!(saved.deployed_hostname.as_deref(), Some("old.trycloudflare.com"));
+        assert_eq!(saved.tunnel, tunnel);
         assert!(saved.relay_secret.is_some_and(|saved| saved.matches(secret.expose())));
         assert_eq!(saved.deployed_fingerprint.as_deref(), Some("fingerprint"));
         assert_eq!(saved.e2e_key.map(|saved| saved.public_key()), Some(key.public_key()));

@@ -17,6 +17,7 @@ use crate::expose::{
 };
 use crate::logging::LoggingArgs;
 use crate::origin::{HttpOriginTarget, OriginAddr};
+use crate::serve_cmd::BackendArg;
 use crate::transport::{IpVersionArg, ProtocolArg};
 
 // Why: bounds arbitrary config files cleanly without restricting multi-route service profiles.
@@ -33,6 +34,7 @@ pub struct ServeConfig {
     pub tcp: Vec<TcpRoute>,
     pub e2e: bool,
     pub e2e_key_file: Option<PathBuf>,
+    pub relay: RelayConfigSection,
     pub auth: AuthConfigSection,
     pub transport: TransportConfigSection,
     pub logging: LoggingArgs,
@@ -43,6 +45,12 @@ pub struct ServeConfig {
 pub struct HealthConfigSection {
     pub addr: Option<OriginAddr>,
     pub file: Option<PathBuf>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RelayConfigSection {
+    pub backend: Option<BackendArg>,
 }
 
 #[derive(Default)]
@@ -74,6 +82,8 @@ struct RawServeConfig {
     #[serde(default)]
     e2e: bool,
     e2e_key_file: Option<PathBuf>,
+    #[serde(default)]
+    relay: RelayConfigSection,
     #[serde(default)]
     auth: RawAuthConfig,
     #[serde(default)]
@@ -183,6 +193,7 @@ pub fn parse_serve_config(text: &str, base_dir: &Path) -> anyhow::Result<ServeCo
         tcp,
         e2e: raw.e2e,
         e2e_key_file,
+        relay: raw.relay,
         auth,
         transport,
         logging,
@@ -305,6 +316,9 @@ tcp_secret_file = "secrets/tcp-secret"
 ssh_secret_file = "secrets/ssh-secret"
 access_policy = "{abs_policy_toml}"
 
+[relay]
+backend = "vpc"
+
 [transport]
 protocol = "http2"
 edge_ip_version = 4
@@ -323,6 +337,7 @@ file = "./run/health.json"
 
         let parsed = parse_serve_config(&doc, dir.path()).expect("valid profile");
         assert_eq!(parsed.name.as_ref().map(WorkerName::as_str), Some("mybox"));
+        assert_eq!(parsed.relay.backend, Some(BackendArg::Vpc));
         assert_eq!(parsed.account_id, Some("0123456789abcdef0123456789abcdef".parse::<Uuid>().expect("uuid")));
         assert_eq!(parsed.api_token_file, Some(dir.path().join("./secrets/cf-token")));
         assert_eq!(parsed.http.len(), 2);

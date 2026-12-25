@@ -20,6 +20,7 @@ use tokio::sync::{Mutex, Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use super::backend::{Acquired, BackendTunnel, RelayBackend, TunnelSource};
 use super::live_policy::{LivePolicy, PolicyRequests};
 use super::relay_auth::{RelayAuth, ResolvedAuth};
 use super::{E2eOption, TunnelHandle, await_ready, default_http_client};
@@ -35,11 +36,11 @@ use crate::transport::EdgeTransport;
 /// Persisted checkpoint enabling a [`RelayTunnelBuilder`] to reuse tunnel credentials and skip redundant Worker deploys.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayCheckpoint {
-    pub quick: QuickTunnel,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deployed_hostname: Option<String>,
+    #[serde(flatten)]
+    pub tunnel: BackendTunnel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_secret: Option<Secret>,
+    /// Identifies the deployment that points the Worker at `tunnel`; `None` until there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployed_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,9 +48,19 @@ pub struct RelayCheckpoint {
 }
 
 impl RelayCheckpoint {
-    fn needs_deploy(&self, fingerprint: &str) -> bool {
-        self.deployed_hostname.as_deref() != Some(self.quick.hostname.as_str())
-            || self.deployed_fingerprint.as_deref() != Some(fingerprint)
+    pub(super) const fn new(tunnel: BackendTunnel) -> Self {
+        Self { tunnel, relay_secret: None, deployed_fingerprint: None, e2e_key: None }
+    }
+
+    /// The same relay with another tunnel, which its Worker does not know yet.
+    pub(super) fn with_tunnel(self, tunnel: BackendTunnel) -> Self {
+        Self { tunnel, deployed_fingerprint: None, ..self }
+    }
+
+    /// Whether the Worker was deployed for this tunnel.
+    #[must_use]
+    pub const fn is_deployed(&self) -> bool {
+        self.deployed_fingerprint.is_some()
     }
 }
 
@@ -83,6 +94,7 @@ pub struct RelayTunnelBuilder {
     routes: RouteSet,
     e2e: E2eOption,
     auth: RelayAuth,
+    backend: RelayBackend,
     transport: EdgeTransport,
     ready_deadline: Option<Duration>,
     http: Option<reqwest::Client>,
@@ -107,6 +119,7 @@ impl RelayTunnelBuilder {
             routes: RouteSet { http: Vec::new(), ssh: None, tcp: Vec::new() },
             e2e: E2eOption::Off,
             auth: RelayAuth::default(),
+            backend: RelayBackend::default(),
             transport: EdgeTransport::default(),
             ready_deadline: Some(READY_DEADLINE),
             http: None,
@@ -201,6 +214,13 @@ impl RelayTunnelBuilder {
         self
     }
 
+    /// Chooses how the Worker reaches this connector.
+    #[must_use]
+    pub const fn backend(mut self, backend: RelayBackend) -> Self {
+        self.backend = backend;
+        self
+    }
+
     #[must_use]
     pub fn credential_store(mut self, store: impl CredentialStore + 'static) -> Self {
         self.store = Box::new(store);
@@ -288,15 +308,16 @@ impl RelayTunnelBuilder {
         }
         self.auth.warn_about_gaps(&self.routes);
         let auth = self.auth.resolve(&self.routes)?;
-        let RelayUrl { url, hostname } = resolve_relay_url(&relay, &self.name, &shutdown).await?;
+        let source = TunnelSource::new(network, relay, self.name, auth.mode(), self.backend)?;
+        // Why boxed, as `acquire` below: nested, retried requests whose state would otherwise sit in every caller.
+        let RelayUrl { url, hostname } = Box::pin(resolve_relay_url(&source.relay, &source.name, &shutdown)).await?;
 
         let health = self
             .health
-            .unwrap_or_else(|| HealthHandle::detached(HealthMeta::serve(self.name.as_str(), self.transport)));
+            .unwrap_or_else(|| HealthHandle::detached(HealthMeta::serve(source.name.as_str(), self.transport)));
         health.set_public_url(url.to_string());
 
-        let SavedTunnel { mut checkpoint, reusable } =
-            load_or_provision(&*self.store, &network, auth.mode(), &shutdown).await?;
+        let Acquired { mut checkpoint, reused } = Box::pin(source.acquire(&*self.store, &shutdown)).await?;
         let auth_changed = auth.prepare(&mut checkpoint)?;
         let (e2e_key, e2e_changed) = resolve_e2e_key(self.e2e, &mut checkpoint)?;
         if auth_changed || e2e_changed {
@@ -311,9 +332,7 @@ impl RelayTunnelBuilder {
         let (ready_tx, ready_rx) = oneshot::channel();
         let (policy, requests) = LivePolicy::new(&auth);
         let supervisor = RelaySupervisor {
-            network,
-            relay,
-            name: self.name,
+            source,
             routes: self.routes,
             e2e_key,
             auth,
@@ -328,7 +347,7 @@ impl RelayTunnelBuilder {
         let task_stop = stop.clone();
         let task = tokio::spawn(async move {
             let _stopping = task_stop.clone().drop_guard();
-            let outcome = supervisor.supervise(checkpoint, reusable, ready_tx, requests, &task_stop).await;
+            let outcome = supervisor.supervise(checkpoint, reused, ready_tx, requests, &task_stop).await;
             supervisor.health.mark_stopped();
             outcome
         });
@@ -338,7 +357,7 @@ impl RelayTunnelBuilder {
 }
 
 /// The quick-tunnel service and the edge, so that supervision can be tested without either.
-trait TunnelNetwork: Send + Sync + 'static {
+pub(super) trait TunnelNetwork: Send + Sync + 'static {
     fn provision(&self, mode: AuthMode) -> impl Future<Output = Result<QuickTunnel>> + Send;
 
     /// Serves one tunnel lifetime like [`session::run`].
@@ -385,9 +404,7 @@ impl TunnelNetwork for CloudflareNetwork {
 }
 
 struct RelaySupervisor<N> {
-    network: N,
-    relay: Relay,
-    name: WorkerName,
+    source: TunnelSource<N>,
     routes: RouteSet,
     e2e_key: Option<Arc<NoisePrivateKey>>,
     auth: ResolvedAuth,
@@ -404,7 +421,7 @@ impl<N: TunnelNetwork> RelaySupervisor<N> {
     async fn supervise(
         &self,
         checkpoint: RelayCheckpoint,
-        mut reusable: bool,
+        mut reused: bool,
         ready_tx: oneshot::Sender<()>,
         mut requests: PolicyRequests,
         stop: &CancellationToken,
@@ -416,20 +433,31 @@ impl<N: TunnelNetwork> RelaySupervisor<N> {
         while !stop.is_cancelled() {
             match self.serve_tunnel(&checkpoint, &mut ready_tx, &mut requests, stop).await {
                 Ok(()) => break,
-                Err(SessionError::Tunnel { source, connected })
-                    if !source.is_retryable() && (reusable || connected) =>
-                {
+                Err(SessionError::Tunnel { source, connected }) if !source.is_retryable() && (reused || connected) => {
                     let mut checkpoint = checkpoint.lock().await;
-                    warn!(%source, hostname = %checkpoint.quick.hostname, "quick tunnel refused permanently; provisioning a replacement");
-                    let Some(quick) = provision(&self.network, self.auth.mode(), stop).await? else { break };
-                    checkpoint.quick = quick;
-                    self.store.save(&checkpoint)?;
+                    warn!(%source, tunnel = %checkpoint.tunnel, "tunnel refused permanently; provisioning a replacement");
+                    let Some(tunnel) = self.source.replace(&checkpoint.tunnel, stop).await? else { break };
+                    self.install(tunnel, &mut checkpoint)?;
                     // Why: an immediately refused fresh tunnel must stop rather than create an unbounded provisioning loop.
-                    reusable = false;
+                    reused = false;
+                }
+                Err(SessionError::Publish(refusal)) => {
+                    let mut checkpoint = checkpoint.lock().await;
+                    let Some(tunnel) = self.source.fall_back(&checkpoint, refusal, stop).await? else { break };
+                    self.install(tunnel, &mut checkpoint)?;
+                    reused = false;
                 }
                 Err(err) => return Err(err.into()),
             }
         }
+        Ok(())
+    }
+
+    /// Saves `tunnel` as the one to serve from now on.
+    fn install(&self, tunnel: BackendTunnel, checkpoint: &mut RelayCheckpoint) -> Result<()> {
+        let next = checkpoint.clone().with_tunnel(tunnel);
+        self.store.save(&next)?;
+        *checkpoint = next;
         Ok(())
     }
 
@@ -443,13 +471,13 @@ impl<N: TunnelNetwork> RelaySupervisor<N> {
     ) -> Result<(), SessionError> {
         let (credentials, ingress) = {
             let checkpoint = checkpoint.lock().await;
-            (checkpoint.quick.credentials.clone(), self.build_ingress(&checkpoint).map_err(SessionError::Setup)?)
+            (checkpoint.tunnel.credentials().clone(), self.build_ingress(&checkpoint).map_err(SessionError::Setup)?)
         };
-        // Why the relay's name: the quick tunnel behind it is replaced when it expires, and users only know the relay.
+        // Why the relay's name: the tunnel behind it can be replaced, and users only know the relay.
         let config = self.transport.tunnel_config(credentials, ingress, self.hostname.as_str());
         let deployed = Notify::new();
         self.health.reset_for_reconnect();
-        let session = self.network.serve(config, &self.health, stop.clone(), || async {
+        let session = self.source.network.serve(config, &self.health, stop.clone(), || async {
             self.update_worker(&mut *checkpoint.lock().await).await?;
             deployed.notify_one();
             if let Some(deadline) = self.ready_deadline {
@@ -487,28 +515,19 @@ impl<N: TunnelNetwork> RelaySupervisor<N> {
 
     /// Deploys the Worker if its target or settings differ from the last deployment.
     async fn update_worker(&self, checkpoint: &mut RelayCheckpoint) -> Result<()> {
-        if !checkpoint.needs_deploy(&self.relay_settings(checkpoint)?.fingerprint()) {
+        if checkpoint.deployed_fingerprint == Some(self.relay_settings(checkpoint)?.fingerprint()) {
             return Ok(());
         }
         let previous = &*checkpoint;
-        let target: Uri = previous
-            .quick
-            .url()
-            .parse()
-            .map_err(|_| Error::InvalidConfig(format!("invalid quick tunnel URL: {}", previous.quick.url())))?;
         let fingerprint = retry::transient("deploying the relay Worker", is_transient, || async {
             // Why: read on every attempt, so a retry carries a policy changed in the meantime.
             let settings = self.relay_settings(previous)?;
-            self.relay.deploy(&self.name, &target, &settings).await?;
+            self.source.relay.deploy(&self.source.name, &settings).await?;
             Ok::<_, Error>(settings.fingerprint())
         })
         .await?;
-        info!(worker = %self.name, %target, "relay Worker deployed");
-        let next = RelayCheckpoint {
-            deployed_hostname: Some(previous.quick.hostname.clone()),
-            deployed_fingerprint: Some(fingerprint),
-            ..previous.clone()
-        };
+        info!(worker = %self.source.name, tunnel = %previous.tunnel, "relay Worker deployed");
+        let next = RelayCheckpoint { deployed_fingerprint: Some(fingerprint), ..previous.clone() };
         self.store.save(&next)?;
         *checkpoint = next;
         Ok(())
@@ -542,53 +561,6 @@ async fn resolve_relay_url(relay: &Relay, name: &WorkerName, shutdown: &Cancella
     let url: Uri = text.parse().map_err(|_| Error::InvalidConfig(format!("invalid relay URL: {text}")))?;
     let hostname = url.host().ok_or_else(|| Error::InvalidConfig(format!("relay URL {url} has no host")))?.to_owned();
     Ok(RelayUrl { url, hostname })
-}
-
-struct SavedTunnel {
-    checkpoint: RelayCheckpoint,
-    /// Whether the tunnel was provisioned by an earlier run, so that a refusal means it expired.
-    reusable: bool,
-}
-
-/// Loads the saved tunnel, provisioning one if none is saved or the broker mode changed.
-async fn load_or_provision(
-    store: &dyn CredentialStore,
-    network: &impl TunnelNetwork,
-    mode: AuthMode,
-    shutdown: &CancellationToken,
-) -> Result<SavedTunnel> {
-    let checkpoint = match store.load()? {
-        Some(checkpoint) if checkpoint.quick.auth_mode == mode => {
-            info!(hostname = %checkpoint.quick.hostname, "reusing saved quick tunnel");
-            return Ok(SavedTunnel { checkpoint, reusable: true });
-        }
-        Some(previous) => {
-            let quick = provision(network, mode, shutdown).await?.ok_or(Error::Cancelled)?;
-            RelayCheckpoint { quick, ..previous }
-        }
-        None => RelayCheckpoint {
-            quick: provision(network, mode, shutdown).await?.ok_or(Error::Cancelled)?,
-            deployed_hostname: None,
-            relay_secret: None,
-            deployed_fingerprint: None,
-            e2e_key: None,
-        },
-    };
-    store.save(&checkpoint)?;
-    Ok(SavedTunnel { checkpoint, reusable: false })
-}
-
-/// Provisions a quick tunnel, or returns `None` if `shutdown` fires first.
-async fn provision(
-    network: &impl TunnelNetwork,
-    mode: AuthMode,
-    shutdown: &CancellationToken,
-) -> Result<Option<QuickTunnel>> {
-    let quick = session::unless_cancelled(shutdown, network.provision(mode)).await?;
-    if let Some(quick) = &quick {
-        info!(hostname = %quick.hostname, "quick tunnel provisioned");
-    }
-    Ok(quick)
 }
 
 /// The Noise key to serve with, and whether a newly generated one was added to `checkpoint`.

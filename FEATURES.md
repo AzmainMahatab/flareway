@@ -14,6 +14,10 @@
   - WebSockets (and so SSH) pass through untouched.
   - When no connector answers, it serves a "Tunnel offline" page, with the cause in `X-Flareway-Offline-Reason`.
   - The URL is announced only after 15 s of uninterrupted successful probes of `/.flareway/ready`.
+- **Two ways behind the fixed URL:** `--backend vpc` uses a permanent tunnel of your account through Workers VPC:
+  restarts reconnect in seconds without touching the Worker, and server-sent events arrive as they are sent. `--backend
+  relay` uses a quick tunnel and needs only Workers Scripts: Edit. `auto`, the default, takes `vpc` when the token allows
+  it and no email login is configured.
 - **Quick tunnels:** `flareway quick --http <addr> --ssh <addr>` gives a random `*.trycloudflare.com` URL. Its
   readiness probes resolve through Cloudflare DNS, so Windows' negative DNS cache can't poison the new name.
 - **One hostname for SSH, TCP and multiple HTTP origins.** `/.flareway/ssh` carries SSH, `/.flareway/tcp/NAME` carries named TCP
@@ -29,7 +33,7 @@
 - **Cleanup:** `flareway cleanup --name NAME` deletes only an exactly named, flareway-tagged Worker and then
   removes its saved credentials. Active local connectors and references from other Workers prevent deletion.
 - **Status:** `flareway status [--account-id ID] [--json]` lists saved tunnels, whether a connector holds each one's lock, live runtime health (`phase`, connected/expected HA count, and active protocol) while running,
-  the auth mode, quick hostname and whether the relay points at it, from local state alone.
+  the auth mode, backend, tunnel and whether the relay points at it, from local state alone.
 - **Health reporting:** `serve` and `quick` accept `--health-addr ADDR` (serving `GET`/`HEAD` `/ready`, `/health`, `/`) and `--health-file PATH` (atomic JSON snapshots flushing `phase: "stopped"` on shutdown, also configurable under `[health]` in `serve --config`) exposing phase, readiness, connection counts, per-connection state, and active protocol (`quic`, `http2`, `mixed`) without credentials.
 - **Email login and live policies from code:** library users can require email OTP on a relay tunnel (`allow_email`,
   `allow_tcp_email`), sign in through the browser with their own launcher and token storage (`flareway::login`), and

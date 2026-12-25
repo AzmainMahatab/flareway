@@ -55,13 +55,7 @@ impl QuickTunnel {
         {
             return Err(ProtocolError::InvalidQuickTunnel("hostname must be below trycloudflare.com"));
         }
-        if self.credentials.account_tag.is_empty()
-            || self.credentials.tunnel_id.is_nil()
-            || self.credentials.secret.is_empty()
-        {
-            return Err(ProtocolError::InvalidQuickTunnel("credentials must not be empty"));
-        }
-        Ok(())
+        self.credentials.validate()
     }
 
     #[must_use]

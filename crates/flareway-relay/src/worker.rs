@@ -6,7 +6,6 @@ use std::str::FromStr;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use flareway_auth::Secret;
 use flareway_auth::carrier::WorkerPolicyJson;
-use http::Uri;
 use reqwest::multipart::{Form, Part};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -17,6 +16,8 @@ use crate::api::{ApiError, CloudflareApi, Page};
 
 pub const RELAY_SCRIPT: &str = include_str!("relay.js");
 const MAIN_MODULE: &str = "relay.js";
+/// The Worker's binding to its tunnel; only a relay that uses Workers VPC has it.
+const TUNNEL_BINDING: &str = "TUNNEL";
 // Why: pins the Workers runtime behaviour the relay was verified against (live tests, 2026-09).
 const COMPATIBILITY_DATE: &str = "2026-09-01";
 /// Tag on every Worker flareway uploads, so cleanup never touches anything else in the account.
@@ -28,8 +29,23 @@ const MAX_LIST_PAGES: usize = 1000;
 // Why: Cloudflare's error code for a missing Worker on GET /workers/workers/{name} (HTTP 404).
 const WORKER_NOT_FOUND_CODE: i64 = 10007;
 
-#[derive(Debug, Clone, Default, Serialize)]
+// Why: the connector answers a Workers VPC stream whatever address it names. An IP address needs no DNS lookup, which
+// Cloudflare documents as failing on HTTP/2 connectors.
+const VPC_TARGET: &str = "http://127.0.0.1";
+
+/// Where the relay Worker forwards requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayTarget {
+    /// The public URL of a quick tunnel, without a trailing slash.
+    Url(String),
+    /// The tunnel with this ID, through a Workers VPC network binding.
+    Vpc(Uuid),
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RelaySettings {
+    pub target: RelayTarget,
     pub relay_secret: Option<Secret>,
     pub tcp_secret: Option<Secret>,
     pub ssh_secret: Option<Secret>,
@@ -37,7 +53,7 @@ pub struct RelaySettings {
 }
 
 impl RelaySettings {
-    /// Includes executable content and secrets so unchanged hostnames do not hide deployment changes.
+    /// Covers everything a deployment uploads, so that any change to it is noticed.
     ///
     /// # Panics
     /// Only if serialization of the plain settings fields fails.
@@ -102,11 +118,43 @@ struct Metadata<'a> {
 }
 
 #[derive(Serialize)]
-struct Binding<'a> {
-    #[serde(rename = "type")]
-    kind: &'a str,
-    name: &'a str,
-    text: &'a str,
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Binding<'a> {
+    PlainText { name: &'a str, text: &'a str },
+    SecretText { name: &'a str, text: &'a str },
+    VpcNetwork { name: &'a str, tunnel_id: Uuid },
+}
+
+impl RelaySettings {
+    fn bindings(&self) -> Vec<Binding<'_>> {
+        let mut bindings = match &self.target {
+            RelayTarget::Url(url) => vec![Binding::PlainText { name: "TARGET", text: url }],
+            RelayTarget::Vpc(tunnel_id) => vec![
+                Binding::PlainText { name: "TARGET", text: VPC_TARGET },
+                Binding::VpcNetwork { name: TUNNEL_BINDING, tunnel_id: *tunnel_id },
+            ],
+        };
+        let secrets = [
+            ("RELAY_SECRET", self.relay_secret.as_ref().map(Secret::expose)),
+            ("TCP_SECRET", self.tcp_secret.as_ref().map(Secret::expose)),
+            ("SSH_SECRET", self.ssh_secret.as_ref().map(Secret::expose)),
+            ("ACCESS_POLICY", self.access_policy.as_ref().map(WorkerPolicyJson::as_str)),
+        ];
+        bindings
+            .extend(secrets.into_iter().filter_map(|(name, text)| text.map(|text| Binding::SecretText { name, text })));
+        bindings
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkerSettings {
+    #[serde(default)]
+    bindings: Vec<BoundName>,
+}
+
+#[derive(Deserialize)]
+struct BoundName {
+    name: String,
 }
 
 #[derive(Serialize)]
@@ -205,6 +253,10 @@ impl Relay {
         Self { api }
     }
 
+    pub(crate) const fn api(&self) -> &CloudflareApi {
+        &self.api
+    }
+
     /// The account's `<subdomain>.workers.dev`; an account gets one when Workers is first opened in the dashboard.
     pub async fn account_subdomain(&self) -> Result<String, ApiError> {
         let request = self.api.account_request(Method::GET, "workers/subdomain");
@@ -212,32 +264,18 @@ impl Relay {
         Ok(found.subdomain)
     }
 
-    /// Uploads (or replaces) the relay Worker pointing at `target`, and serves it on `workers.dev`.
+    /// Uploads (or replaces) the relay Worker, and serves it on `workers.dev`.
     ///
     /// # Panics
     ///
     /// Never in practice: the only `expect` serializes a struct of plain strings to JSON.
-    pub async fn deploy(&self, name: &WorkerName, target: &Uri, settings: &RelaySettings) -> Result<(), ApiError> {
+    pub async fn deploy(&self, name: &WorkerName, settings: &RelaySettings) -> Result<(), ApiError> {
         let existing = self.worker("check relay ownership", name).await?;
         let exists = verify_owner(existing.as_ref(), name, OwnershipCheck::RequireTag)?;
-        let target = target.to_string();
-        let mut bindings = vec![Binding { kind: "plain_text", name: "TARGET", text: target.trim_end_matches('/') }];
-        for (name, secret) in [
-            ("RELAY_SECRET", &settings.relay_secret),
-            ("TCP_SECRET", &settings.tcp_secret),
-            ("SSH_SECRET", &settings.ssh_secret),
-        ] {
-            if let Some(secret) = secret {
-                bindings.push(Binding { kind: "secret_text", name, text: secret.expose() });
-            }
-        }
-        if let Some(policy) = &settings.access_policy {
-            bindings.push(Binding { kind: "secret_text", name: "ACCESS_POLICY", text: policy.as_str() });
-        }
         let metadata = Metadata {
             main_module: MAIN_MODULE,
             compatibility_date: COMPATIBILITY_DATE,
-            bindings,
+            bindings: settings.bindings(),
             keep_bindings: [],
             tags: [WORKER_TAG],
         };
@@ -318,6 +356,13 @@ impl Relay {
         Ok(verify_owner(existing.as_ref(), name, check)?.then_some(DeletableWorker { api: &self.api, name }))
     }
 
+    /// Whether the existing Worker `name` forwards through a Workers VPC tunnel binding.
+    pub async fn uses_tunnel_binding(&self, name: &WorkerName) -> Result<bool, ApiError> {
+        let request = self.api.account_request(Method::GET, &format!("workers/scripts/{name}/settings"));
+        let settings: WorkerSettings = self.api.send("read the relay Worker's bindings", request).await?;
+        Ok(settings.bindings.iter().any(|binding| binding.name == TUNNEL_BINDING))
+    }
+
     async fn worker(&self, operation: &str, name: &WorkerName) -> Result<Option<WorkerRecord>, ApiError> {
         self.api
             .send_optional(
@@ -341,13 +386,16 @@ mod tests {
 
     #[test]
     fn settings_changes_invalidate_the_deployment_checkpoint() {
-        let public = RelaySettings::default();
-        let protected = RelaySettings {
-            relay_secret: Some(Secret::random().expect("proof")),
+        let public = RelaySettings {
+            target: RelayTarget::Url("https://x.trycloudflare.com".into()),
+            relay_secret: None,
             tcp_secret: None,
             ssh_secret: None,
             access_policy: None,
         };
+        let moved = RelaySettings { target: RelayTarget::Vpc(Uuid::from_u128(1)), ..public.clone() };
+        assert_ne!(public.fingerprint(), moved.fingerprint());
+        let protected = RelaySettings { relay_secret: Some(Secret::random().expect("proof")), ..public.clone() };
         assert_ne!(public.fingerprint(), protected.fingerprint());
         let mut with_tcp = protected.clone();
         with_tcp.tcp_secret = Some(Secret::random().expect("TCP key"));
@@ -394,18 +442,40 @@ mod tests {
 
     #[test]
     fn metadata_matches_the_upload_format() {
-        let metadata = Metadata {
-            main_module: MAIN_MODULE,
-            compatibility_date: COMPATIBILITY_DATE,
-            bindings: vec![Binding { kind: "plain_text", name: "TARGET", text: "https://x.trycloudflare.com" }],
-            keep_bindings: [],
-            tags: [WORKER_TAG],
+        let secret = Secret::random().expect("secret");
+        let mut settings = RelaySettings {
+            target: RelayTarget::Url("https://x.trycloudflare.com".into()),
+            relay_secret: Some(secret.clone()),
+            tcp_secret: None,
+            ssh_secret: None,
+            access_policy: None,
         };
-        let json: serde_json::Value = serde_json::to_value(&metadata).expect("serializable");
+        let upload = |settings: &RelaySettings| -> serde_json::Value {
+            let metadata = Metadata {
+                main_module: MAIN_MODULE,
+                compatibility_date: COMPATIBILITY_DATE,
+                bindings: settings.bindings(),
+                keep_bindings: [],
+                tags: [WORKER_TAG],
+            };
+            serde_json::to_value(&metadata).expect("serializable")
+        };
+        let json = upload(&settings);
         assert_eq!(json["main_module"], "relay.js");
-        assert_eq!(json["bindings"][0]["type"], "plain_text");
-        assert_eq!(json["bindings"][0]["name"], "TARGET");
+        assert_eq!(
+            json["bindings"],
+            serde_json::json!([
+                {"type": "plain_text", "name": "TARGET", "text": "https://x.trycloudflare.com"},
+                {"type": "secret_text", "name": "RELAY_SECRET", "text": secret.expose()},
+            ])
+        );
         assert_eq!(json["tags"][0], "flareway");
         assert_eq!(json["keep_bindings"], serde_json::json!([]));
+
+        settings.target = RelayTarget::Vpc(Uuid::from_u128(7));
+        assert_eq!(
+            upload(&settings)["bindings"][1],
+            serde_json::json!({"type": "vpc_network", "name": "TUNNEL", "tunnel_id": Uuid::from_u128(7)})
+        );
     }
 }
