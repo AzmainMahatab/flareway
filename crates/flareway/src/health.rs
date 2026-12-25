@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flareway_edge::discovery::IpVersion;
-use flareway_edge::tunnel::{DEFAULT_HA_CONNECTIONS, Protocol, ProtocolMode, TunnelEvent};
+use flareway_edge::tunnel::{ConnectionProtocol, DEFAULT_HA_CONNECTIONS, ProtocolMode, TunnelEvent};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -60,13 +60,16 @@ pub enum ConnectionState {
 pub enum ActiveProtocol {
     Quic,
     Http2,
+    #[serde(rename = "websocket")]
+    WebSocket,
 }
 
-impl From<Protocol> for ActiveProtocol {
-    fn from(value: Protocol) -> Self {
+impl From<ConnectionProtocol> for ActiveProtocol {
+    fn from(value: ConnectionProtocol) -> Self {
         match value {
-            Protocol::Quic => Self::Quic,
-            Protocol::Http2 => Self::Http2,
+            ConnectionProtocol::Quic => Self::Quic,
+            ConnectionProtocol::Http2 => Self::Http2,
+            ConnectionProtocol::WebSocket => Self::WebSocket,
         }
     }
 }
@@ -76,15 +79,34 @@ impl From<Protocol> for ActiveProtocol {
 pub enum ProtocolSummary {
     Quic,
     Http2,
+    #[serde(rename = "websocket")]
+    WebSocket,
     Mixed,
 }
 
+impl From<ActiveProtocol> for ProtocolSummary {
+    fn from(value: ActiveProtocol) -> Self {
+        match value {
+            ActiveProtocol::Quic => Self::Quic,
+            ActiveProtocol::Http2 => Self::Http2,
+            ActiveProtocol::WebSocket => Self::WebSocket,
+        }
+    }
+}
+
 impl ProtocolSummary {
+    /// The protocol that all of `active` share, if there are any.
+    fn of(mut active: impl Iterator<Item = ActiveProtocol>) -> Option<Self> {
+        let first = active.next()?;
+        Some(if active.all(|protocol| protocol == first) { first.into() } else { Self::Mixed })
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Quic => "quic",
             Self::Http2 => "http2",
+            Self::WebSocket => "websocket",
             Self::Mixed => "mixed",
         }
     }
@@ -257,6 +279,16 @@ impl HealthTracker {
         self.recompute(now_unix);
     }
 
+    /// Sets how many connections the tunnel keeps when all is well.
+    pub fn expect_connections(&mut self, count: u8, now_unix: u64) {
+        self.snapshot.expected_connections = count;
+        self.snapshot.connections.retain(|conn| conn.index < count);
+        for index in 0..count {
+            self.ensure_slot(index);
+        }
+        self.recompute(now_unix);
+    }
+
     pub fn mark_connecting(&mut self, now_unix: u64) {
         if self.stage == TrackerStage::Starting {
             self.stage = TrackerStage::Connecting;
@@ -352,26 +384,11 @@ impl HealthTracker {
     }
 
     fn recompute(&mut self, now_unix: u64) {
-        let mut connected = 0usize;
-        let mut has_quic = false;
-        let mut has_http2 = false;
-        for conn in &self.snapshot.connections {
-            if conn.state == ConnectionState::Connected {
-                connected += 1;
-                match conn.protocol {
-                    Some(ActiveProtocol::Quic) => has_quic = true,
-                    Some(ActiveProtocol::Http2) => has_http2 = true,
-                    None => {}
-                }
-            }
-        }
-        self.snapshot.connected_connections = u8::try_from(connected).unwrap_or(u8::MAX);
-        self.snapshot.protocol = match (has_quic, has_http2) {
-            (false, false) => None,
-            (true, false) => Some(ProtocolSummary::Quic),
-            (false, true) => Some(ProtocolSummary::Http2),
-            (true, true) => Some(ProtocolSummary::Mixed),
-        };
+        let connected = || self.snapshot.connections.iter().filter(|conn| conn.state == ConnectionState::Connected);
+        let protocol = ProtocolSummary::of(connected().filter_map(|conn| conn.protocol));
+        let count = u8::try_from(connected().count()).unwrap_or(u8::MAX);
+        self.snapshot.connected_connections = count;
+        self.snapshot.protocol = protocol;
         let (phase, ready) = match self.stage {
             TrackerStage::Stopped => (HealthPhase::Stopped, false),
             TrackerStage::Stopping => (HealthPhase::Stopping, false),
@@ -426,6 +443,10 @@ impl HealthHandle {
 
     pub fn set_public_url(&self, url: String) {
         self.mutate(|tracker, now| tracker.set_public_url(url, now));
+    }
+
+    pub fn expect_connections(&self, count: u8) {
+        self.mutate(|tracker, now| tracker.expect_connections(count, now));
     }
 
     pub fn mark_connecting(&self) {

@@ -30,15 +30,21 @@ pub enum RelayBackend {
     /// A permanent tunnel of the account at this hostname in one of its zones, without a Worker. The account token
     /// needs `Cloudflare Tunnel: Edit`, and `Zone: Read` and `DNS: Edit` for that zone.
     Zone(ZoneHostname),
+    /// No tunnel: a Durable Object of the Worker joins clients and connector over port 443, for networks that block port
+    /// 7844. Carries SSH and TCP only. `Workers Scripts: Edit` is enough.
+    DurableObject,
 }
 
-/// The tunnel behind a relay Worker, with what it takes to serve it.
+/// What is behind a relay Worker, with what it takes to serve it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendTunnel {
     Quick(QuickTunnel),
     /// A permanent tunnel of the account, reached through Workers VPC or a DNS record.
     Named(TunnelCredentials),
+    // Why braces: a unit variant cannot be flattened into the saved checkpoint.
+    /// The Worker's own Durable Object instead of a tunnel.
+    DurableObject {},
 }
 
 impl BackendTunnel {
@@ -47,14 +53,7 @@ impl BackendTunnel {
         match self {
             Self::Quick(quick) => quick.validate(),
             Self::Named(credentials) => credentials.validate(),
-        }
-    }
-
-    #[must_use]
-    pub const fn credentials(&self) -> &TunnelCredentials {
-        match self {
-            Self::Quick(quick) => &quick.credentials,
-            Self::Named(credentials) => credentials,
+            Self::DurableObject {} => Ok(()),
         }
     }
 
@@ -63,7 +62,7 @@ impl BackendTunnel {
     pub fn login_host(&self) -> Option<&str> {
         match self {
             Self::Quick(quick) => Some(&quick.hostname),
-            Self::Named(_) => None,
+            Self::Named(_) | Self::DurableObject {} => None,
         }
     }
 
@@ -71,6 +70,7 @@ impl BackendTunnel {
         match self {
             Self::Quick(quick) => RelayTarget::Url(quick.url()),
             Self::Named(credentials) => RelayTarget::Vpc(credentials.tunnel_id),
+            Self::DurableObject {} => RelayTarget::DurableObject,
         }
     }
 }
@@ -81,6 +81,7 @@ impl std::fmt::Display for BackendTunnel {
         match self {
             Self::Quick(quick) => f.write_str(&quick.hostname),
             Self::Named(credentials) => credentials.tunnel_id.fmt(f),
+            Self::DurableObject {} => f.write_str("durable object"),
         }
     }
 }
@@ -111,6 +112,12 @@ impl<N: TunnelNetwork> TunnelSource<N> {
     ) -> Result<Self> {
         // Why: the login broker only sends browsers back to a trycloudflare.com host, which a permanent tunnel lacks.
         let backend = match (requested, mode) {
+            (RelayBackend::DurableObject, AuthMode::Otp) => {
+                return Err(Error::InvalidConfig(
+                    "the do-relay backend has no email login: protect its routes with a shared secret or an access policy"
+                        .into(),
+                ));
+            }
             (RelayBackend::Vpc | RelayBackend::Zone(_), AuthMode::Otp) => {
                 return Err(Error::InvalidConfig(
                     "email login needs a quick tunnel: use the relay or auto backend, or sign in with a password or \
@@ -130,6 +137,12 @@ impl<N: TunnelNetwork> TunnelSource<N> {
         let reusable = |fits: fn(&BackendTunnel, AuthMode) -> bool| {
             saved.clone().filter(|checkpoint| fits(&checkpoint.tunnel, self.mode))
         };
+        if self.backend == RelayBackend::DurableObject {
+            return match reusable(|tunnel, _| matches!(tunnel, BackendTunnel::DurableObject {})) {
+                Some(checkpoint) => Ok(Acquired::reused(checkpoint)),
+                None => Acquired::fresh(BackendTunnel::DurableObject {}, saved, store),
+            };
+        }
         if self.backend != RelayBackend::Relay {
             if let Some(checkpoint) = reusable(|tunnel, _| matches!(tunnel, BackendTunnel::Named(_))) {
                 return Ok(Acquired::reused(checkpoint));
@@ -156,6 +169,8 @@ impl<N: TunnelNetwork> TunnelSource<N> {
     ) -> Result<Option<BackendTunnel>> {
         match refused {
             BackendTunnel::Quick(_) => self.quick(stop).await,
+            // The Worker is gone; the same kind of relay is deployed again.
+            BackendTunnel::DurableObject {} => Ok(Some(BackendTunnel::DurableObject {})),
             BackendTunnel::Named(refused) => {
                 session::unless_cancelled(stop, async {
                     // Why: two connectors that replaced each other's tunnel would never stop doing so.
@@ -202,7 +217,9 @@ impl<N: TunnelNetwork> TunnelSource<N> {
         match self.backend {
             RelayBackend::Zone(_) => zone_error(err),
             _ if !err.is_permission_denied() => Error::Relay(err),
-            RelayBackend::Auto | RelayBackend::Vpc | RelayBackend::Relay => Error::VpcAccess(err),
+            RelayBackend::Auto | RelayBackend::Vpc | RelayBackend::Relay | RelayBackend::DurableObject => {
+                Error::VpcAccess(err)
+            }
         }
     }
 

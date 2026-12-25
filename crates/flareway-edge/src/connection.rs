@@ -70,8 +70,12 @@ impl Dial {
         let location = details.location;
         info!(conn_index = self.conn_index, %location, edge = %self.edge, ?protocol, "registered tunnel connection");
         // Why: the observer is optional; a dropped receiver must not affect the connection.
-        let _ =
-            events.send(TunnelEvent::Connected { conn_index: self.conn_index, location, edge: self.edge, protocol });
+        let _ = events.send(TunnelEvent::Connected {
+            conn_index: self.conn_index,
+            location,
+            edge: self.edge,
+            protocol: protocol.into(),
+        });
     }
 }
 

@@ -1,12 +1,11 @@
 import { expect, test } from "bun:test";
 import { Miniflare } from "miniflare";
-import { readFileSync } from "node:fs";
+import { relayWorker, text } from "./worker.js";
 
 const TCP_SECRET = "relay-test-tcp-shared-secret-32-bytes";
 const SSH_SECRET = "relay-test-ssh-override-secret-32-byte";
 const PROOF = "connector-test-proof-32-bytes-minimum";
 const B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-const relaySource = readFileSync(new URL("../src/relay.js", import.meta.url), "utf8");
 // RFC 8032 Ed25519 PKCS#8 v1 vector (verified identical in Rust flareway-auth).
 const RFC8032_PKCS8_HEX =
   "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
@@ -32,29 +31,9 @@ async function withWorker(protection, check, originHeaders = {}, originStatus = 
     },
   });
   const env = Object.fromEntries(
-    Object.entries({ TARGET: `http://127.0.0.1:${origin.port}`, ...protection }).map(([key, value]) => [
-      key,
-      { type: "text", value },
-    ]),
+    Object.entries({ TARGET: `http://127.0.0.1:${origin.port}`, ...protection }).map(([key, value]) => [key, text(value)]),
   );
-  const mf = new Miniflare({
-    cf: false,
-    workers: [
-      {
-        config: {
-          name: "relay",
-          compatibilityDate: "2026-09-01",
-          manifest: {
-            mainModule: "relay.js",
-            modules: {
-              "relay.js": { type: "esm", contents: relaySource },
-            },
-          },
-          env,
-        },
-      },
-    ],
-  });
+  const mf = new Miniflare({ cf: false, workers: [relayWorker(env)] });
   try {
     const baseUrl = await mf.ready;
     // Why: send real HTTP requests directly to workerd's loopback listener instead of Miniflare's
@@ -583,6 +562,22 @@ test("ACCESS_POLICY verifies PoP signatures, enforces nonce replay protection, a
   );
 });
 
+test("without a hub the link protocol's addresses and header mean nothing special", async () => {
+  await withWorker({ RELAY_SECRET: PROOF }, async (request, _host, seen) => {
+    for (const path of ["/.flareway/connector", "/.flareway/link", "/.flareway/ssh", "/.flareway/ready"]) {
+      const response = await request(path, { headers: { "x-flareway-link": "new" } });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("origin");
+      expect(response.headers.has("x-flareway-link")).toBe(false);
+    }
+    expect(seen.length).toBe(4);
+    for (const headers of seen) {
+      expect(headers.has("x-flareway-link")).toBe(false);
+      expect(headers.get("x-flareway-relay-secret")).toBe(PROOF);
+    }
+  });
+});
+
 test("tunnel redirects move to the relay host and unparseable locations pass through", async () => {
   const cases = [
     ["/next?x=1", (/** @type {string} */ relayHost) => `https://${relayHost}/next?x=1`],
@@ -618,24 +613,16 @@ const TUNNEL_WORKER = `export default {
 };`;
 
 test("a tunnel binding carries the requests, redirects to the relay's own host and the offline page", async () => {
-  const worker = (/** @type {string} */ name, /** @type {string} */ contents, /** @type {object} */ env) => ({
+  const tunnel = {
     config: {
-      name,
+      name: "tunnel",
       compatibilityDate: "2026-09-01",
-      manifest: { mainModule: "main.js", modules: { "main.js": { type: "esm", contents } } },
-      env,
+      manifest: { mainModule: "main.js", modules: { "main.js": { type: "esm", contents: TUNNEL_WORKER } } },
+      env: {},
     },
-  });
-  const mf = new Miniflare({
-    cf: false,
-    workers: [
-      worker("relay", relaySource, {
-        TARGET: { type: "text", value: "http://127.0.0.1" },
-        TUNNEL: { type: "worker", worker: "tunnel" },
-      }),
-      worker("tunnel", TUNNEL_WORKER, {}),
-    ],
-  });
+  };
+  const relay = relayWorker({ TARGET: text("http://127.0.0.1"), TUNNEL: { type: "worker", worker: "tunnel" } });
+  const mf = new Miniflare({ cf: false, workers: [relay, tunnel] });
   try {
     const baseUrl = await mf.ready;
     const page = await fetch(new URL("/page?x=1", baseUrl));

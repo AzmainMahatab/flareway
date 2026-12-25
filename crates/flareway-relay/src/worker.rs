@@ -7,18 +7,28 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use flareway_auth::Secret;
 use flareway_auth::carrier::WorkerPolicyJson;
 use reqwest::multipart::{Form, Part};
-use reqwest::{Method, StatusCode};
+use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::api::{ApiError, CloudflareApi, Page};
+use crate::api::{ApiError, CloudflareApi, Page, Refusal};
 use crate::zone::ZoneDns;
 
-pub const RELAY_SCRIPT: &str = include_str!("relay.js");
 const MAIN_MODULE: &str = "relay.js";
+/// The Worker's script, by module name. Every target gets all of them.
+const MODULES: [(&str, &str); 3] = [
+    (MAIN_MODULE, include_str!("relay.js")),
+    ("hub.js", include_str!("hub.js")),
+    ("shared.js", include_str!("shared.js")),
+];
 /// The Worker's binding to its tunnel; only a relay that uses Workers VPC has it.
 const TUNNEL_BINDING: &str = "TUNNEL";
+/// The Worker's binding to its Durable Object, and the class behind it.
+const HUB_BINDING: &str = "HUB";
+const HUB_CLASS: &str = "Hub";
+/// Creates the class. The free plan allows only classes that store in SQLite.
+const HUB_MIGRATION: Migration<'static> = Migration { new_tag: "v1", new_sqlite_classes: [HUB_CLASS] };
 // Why: pins the Workers runtime behaviour the relay was verified against (live tests, 2026-09).
 const COMPATIBILITY_DATE: &str = "2026-09-01";
 /// Tag on every Worker flareway uploads, so cleanup never touches anything else in the account.
@@ -27,14 +37,17 @@ pub const WORKER_TAG: &str = "flareway";
 const LIST_PAGE_SIZE: usize = 100;
 // Why: bounds pagination at 100,000 Workers so a malformed server cannot loop forever.
 const MAX_LIST_PAGES: usize = 1000;
-// Why: Cloudflare's error code for a missing Worker on GET /workers/workers/{name} (HTTP 404).
-const WORKER_NOT_FOUND_CODE: i64 = 10007;
+/// Cloudflare's answer to GET /workers/workers/{name} for a missing Worker.
+const WORKER_NOT_FOUND: Refusal = Refusal { status: StatusCode::NOT_FOUND, code: 10007 };
+/// Cloudflare's answer to a version that binds a Durable Object class the Worker does not have yet (seen live
+/// 2026-12-26).
+const CLASS_NOT_CREATED: Refusal = Refusal { status: StatusCode::BAD_REQUEST, code: 10061 };
 
 // Why: the connector answers a Workers VPC stream whatever address it names. An IP address needs no DNS lookup, which
 // Cloudflare documents as failing on HTTP/2 connectors.
 const VPC_TARGET: &str = "http://127.0.0.1";
 
-/// Where the relay Worker forwards requests.
+/// How the relay Worker reaches the connector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelayTarget {
@@ -42,6 +55,8 @@ pub enum RelayTarget {
     Url(String),
     /// The tunnel with this ID, through a Workers VPC network binding.
     Vpc(Uuid),
+    /// No tunnel: the connector dials the Worker's Durable Object, which joins it with the clients.
+    DurableObject,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,7 +76,10 @@ impl RelaySettings {
     #[must_use]
     pub fn fingerprint(&self) -> String {
         let mut hash = Sha256::new();
-        hash.update(RELAY_SCRIPT);
+        for (name, script) in MODULES {
+            hash.update(name);
+            hash.update(script);
+        }
         hash.update(COMPATIBILITY_DATE);
         hash.update(serde_json::to_vec(self).expect("invariant: relay settings contain serializable secrets"));
         URL_SAFE_NO_PAD.encode(hash.finalize())
@@ -116,6 +134,14 @@ struct Metadata<'a> {
     // Why: version uploads replace the full binding set; omitted secrets must disappear when protection is disabled.
     keep_bindings: [&'a str; 0],
     tags: [&'a str; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migrations: Option<Migration<'a>>,
+}
+
+#[derive(Serialize)]
+struct Migration<'a> {
+    new_tag: &'a str,
+    new_sqlite_classes: [&'a str; 1],
 }
 
 #[derive(Serialize)]
@@ -124,6 +150,7 @@ enum Binding<'a> {
     PlainText { name: &'a str, text: &'a str },
     SecretText { name: &'a str, text: &'a str },
     VpcNetwork { name: &'a str, tunnel_id: Uuid },
+    DurableObjectNamespace { name: &'a str, class_name: &'a str },
 }
 
 impl RelaySettings {
@@ -134,6 +161,9 @@ impl RelaySettings {
                 Binding::PlainText { name: "TARGET", text: VPC_TARGET },
                 Binding::VpcNetwork { name: TUNNEL_BINDING, tunnel_id: *tunnel_id },
             ],
+            RelayTarget::DurableObject => {
+                vec![Binding::DurableObjectNamespace { name: HUB_BINDING, class_name: HUB_CLASS }]
+            }
         };
         let secrets = [
             ("RELAY_SECRET", self.relay_secret.as_ref().map(Secret::expose)),
@@ -144,6 +174,36 @@ impl RelaySettings {
         bindings
             .extend(secrets.into_iter().filter_map(|(name, text)| text.map(|text| Binding::SecretText { name, text })));
         bindings
+    }
+
+    /// The migration that a Worker without the target's class needs.
+    const fn migration(&self) -> Option<Migration<'static>> {
+        match self.target {
+            RelayTarget::DurableObject => Some(HUB_MIGRATION),
+            RelayTarget::Url(_) | RelayTarget::Vpc(_) => None,
+        }
+    }
+
+    fn metadata(&self, migrations: Option<Migration<'static>>) -> Metadata<'_> {
+        Metadata {
+            main_module: MAIN_MODULE,
+            compatibility_date: COMPATIBILITY_DATE,
+            bindings: self.bindings(),
+            keep_bindings: [],
+            tags: [WORKER_TAG],
+            migrations,
+        }
+    }
+
+    fn upload_form(&self, migrations: Option<Migration<'static>>) -> Result<Form, ApiError> {
+        let metadata =
+            serde_json::to_string(&self.metadata(migrations)).expect("invariant: metadata is plain serializable data");
+        let mut form = Form::new().part("metadata", Part::text(metadata).mime_str("application/json")?);
+        for (name, script) in MODULES {
+            let module = Part::text(script).file_name(name).mime_str("application/javascript+module")?;
+            form = form.part(name, module);
+        }
+        Ok(form)
     }
 }
 
@@ -211,7 +271,8 @@ pub struct DeletableWorker<'a> {
 }
 
 impl DeletableWorker<'_> {
-    /// Deletes the Worker. Cloudflare still refuses while other Workers reference it.
+    /// Deletes the Worker, and with it its Durable Object, whose open sockets do not prevent that. Cloudflare still
+    /// refuses while other Workers reference it.
     pub async fn delete(self) -> Result<(), ApiError> {
         let request = self.api.account_request(Method::DELETE, &format!("workers/scripts/{}", self.name));
         self.api.send_unit("delete the relay Worker", request).await
@@ -279,40 +340,49 @@ impl Relay {
     pub async fn deploy(&self, name: &WorkerName, settings: &RelaySettings) -> Result<(), ApiError> {
         let existing = self.worker("check relay ownership", name).await?;
         let exists = verify_owner(existing.as_ref(), name, OwnershipCheck::RequireTag)?;
-        let metadata = Metadata {
-            main_module: MAIN_MODULE,
-            compatibility_date: COMPATIBILITY_DATE,
-            bindings: settings.bindings(),
-            keep_bindings: [],
-            tags: [WORKER_TAG],
-        };
-        let metadata = serde_json::to_string(&metadata).expect("invariant: metadata is plain serializable data");
-        let form = Form::new().part("metadata", Part::text(metadata).mime_str("application/json")?).part(
-            MAIN_MODULE,
-            Part::text(RELAY_SCRIPT).file_name(MAIN_MODULE).mime_str("application/javascript+module")?,
-        );
         if exists {
-            let upload =
-                self.api.account_request(Method::POST, &format!("workers/scripts/{name}/versions")).multipart(form);
-            let version: UploadedVersion = self.api.send("upload the relay version", upload).await?;
-            let deployment = Deployment {
-                strategy: "percentage",
-                versions: [DeploymentVersion { version_id: version.id, percentage: 100 }],
-            };
-            let deploy = self
-                .api
-                .account_request(Method::POST, &format!("workers/scripts/{name}/deployments"))
-                .json(&deployment);
-            self.api.send_unit("deploy the relay version", deploy).await?;
+            self.replace(name, settings).await?;
         } else {
             // Why: Cloudflare's version API requires an existing Worker; its initial upload creates and deploys it.
-            let upload = self.api.account_request(Method::PUT, &format!("workers/scripts/{name}")).multipart(form);
-            self.api.send_unit("create the relay Worker", upload).await?;
+            self.upload_whole("create the relay Worker", name, settings).await?;
         }
 
         let toggle = SubdomainToggle { enabled: true, previews_enabled: false };
         let enable = self.api.account_request(Method::POST, &format!("workers/scripts/{name}/subdomain")).json(&toggle);
         self.api.send_unit("enable the workers.dev route", enable).await
+    }
+
+    /// Deploys a new version of an existing Worker, creating the Durable Object class first where it is missing.
+    async fn replace(&self, name: &WorkerName, settings: &RelaySettings) -> Result<(), ApiError> {
+        const OPERATION: &str = "upload the relay version";
+        let upload = self.version_upload(name, settings)?;
+        let uploaded: Option<UploadedVersion> = self.api.send_optional(OPERATION, upload, CLASS_NOT_CREATED).await?;
+        let version = if let Some(version) = uploaded {
+            version
+        } else {
+            // Why: Cloudflare creates classes only in an unversioned upload. That one keeps the previous version's
+            // secrets whatever `keep_bindings` says, so the version is still needed to remove them.
+            self.upload_whole("create the relay's Durable Object class", name, settings).await?;
+            self.api.send(OPERATION, self.version_upload(name, settings)?).await?
+        };
+        let deployment = Deployment {
+            strategy: "percentage",
+            versions: [DeploymentVersion { version_id: version.id, percentage: 100 }],
+        };
+        let deploy =
+            self.api.account_request(Method::POST, &format!("workers/scripts/{name}/deployments")).json(&deployment);
+        self.api.send_unit("deploy the relay version", deploy).await
+    }
+
+    fn version_upload(&self, name: &WorkerName, settings: &RelaySettings) -> Result<RequestBuilder, ApiError> {
+        let request = self.api.account_request(Method::POST, &format!("workers/scripts/{name}/versions"));
+        Ok(request.multipart(settings.upload_form(None)?))
+    }
+
+    /// Uploads and deploys in one step. Cloudflare refuses this where the Worker already has the class.
+    async fn upload_whole(&self, operation: &str, name: &WorkerName, settings: &RelaySettings) -> Result<(), ApiError> {
+        let request = self.api.account_request(Method::PUT, &format!("workers/scripts/{name}"));
+        self.api.send_unit(operation, request.multipart(settings.upload_form(settings.migration())?)).await
     }
 
     /// The account's flareway-tagged Workers, in Cloudflare's order. A tagged Worker whose name is not a valid
@@ -375,7 +445,7 @@ impl Relay {
             .send_optional(
                 operation,
                 self.api.account_request(Method::GET, &format!("workers/workers/{name}")),
-                WORKER_NOT_FOUND_CODE,
+                WORKER_NOT_FOUND,
             )
             .await
     }
@@ -402,6 +472,8 @@ mod tests {
         };
         let moved = RelaySettings { target: RelayTarget::Vpc(Uuid::from_u128(1)), ..public.clone() };
         assert_ne!(public.fingerprint(), moved.fingerprint());
+        let hub = RelaySettings { target: RelayTarget::DurableObject, ..public.clone() };
+        assert_ne!(moved.fingerprint(), hub.fingerprint());
         let protected = RelaySettings { relay_secret: Some(Secret::random().expect("proof")), ..public.clone() };
         assert_ne!(public.fingerprint(), protected.fingerprint());
         let mut with_tcp = protected.clone();
@@ -457,16 +529,7 @@ mod tests {
             ssh_secret: None,
             access_policy: None,
         };
-        let upload = |settings: &RelaySettings| -> serde_json::Value {
-            let metadata = Metadata {
-                main_module: MAIN_MODULE,
-                compatibility_date: COMPATIBILITY_DATE,
-                bindings: settings.bindings(),
-                keep_bindings: [],
-                tags: [WORKER_TAG],
-            };
-            serde_json::to_value(&metadata).expect("serializable")
-        };
+        let upload = |settings: &RelaySettings| serde_json::to_value(settings.metadata(None)).expect("serializable");
         let json = upload(&settings);
         assert_eq!(json["main_module"], "relay.js");
         assert_eq!(
@@ -478,11 +541,46 @@ mod tests {
         );
         assert_eq!(json["tags"][0], "flareway");
         assert_eq!(json["keep_bindings"], serde_json::json!([]));
+        assert_eq!(json.get("migrations"), None);
 
         settings.target = RelayTarget::Vpc(Uuid::from_u128(7));
         assert_eq!(
             upload(&settings)["bindings"][1],
             serde_json::json!({"type": "vpc_network", "name": "TUNNEL", "tunnel_id": Uuid::from_u128(7)})
         );
+    }
+
+    #[test]
+    fn a_durable_object_relay_binds_its_class_and_creates_it_only_when_asked() {
+        let secret = Secret::random().expect("secret");
+        let settings = RelaySettings {
+            target: RelayTarget::DurableObject,
+            relay_secret: Some(secret.clone()),
+            tcp_secret: None,
+            ssh_secret: None,
+            access_policy: None,
+        };
+        let creating = serde_json::to_value(settings.metadata(settings.migration())).expect("serializable");
+        assert_eq!(
+            creating["bindings"],
+            serde_json::json!([
+                {"type": "durable_object_namespace", "name": "HUB", "class_name": "Hub"},
+                {"type": "secret_text", "name": "RELAY_SECRET", "text": secret.expose()},
+            ])
+        );
+        assert_eq!(creating["migrations"], serde_json::json!({"new_tag": "v1", "new_sqlite_classes": ["Hub"]}));
+        let updating = serde_json::to_value(settings.metadata(None)).expect("serializable");
+        assert_eq!(updating.get("migrations"), None);
+        assert_eq!(updating["bindings"], creating["bindings"]);
+    }
+
+    #[test]
+    fn uploads_every_module_the_script_imports() {
+        for (importer, script) in MODULES {
+            for line in script.lines().filter(|line| line.contains(" from \"")) {
+                let imported = line.split('"').nth(1).and_then(|path| path.strip_prefix("./"));
+                assert!(MODULES.iter().any(|(name, _)| Some(*name) == imported), "{importer}: {line}");
+            }
+        }
     }
 }

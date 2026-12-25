@@ -16,6 +16,27 @@ use crate::service::{HttpOrigin, SSH_PATH, Service, TcpOrigin};
 // Why: every step below is in-process or loopback and takes milliseconds; the limit only turns a hang into a failure.
 const STEP: Duration = Duration::from_secs(10);
 
+#[test]
+fn a_client_cannot_name_its_own_address_or_host() {
+    let claimed = || {
+        HeaderMap::from_iter([
+            (FORWARDED_HOST, HeaderValue::from_static("evil.example")),
+            (CONNECTING_IP, HeaderValue::from_static("192.0.2.1")),
+            (HeaderName::from_static(CLIENT_IP_HEADER), HeaderValue::from_static("192.0.2.1")),
+        ])
+    };
+    let host = HeaderValue::from_static("box.example");
+    let mut headers = claimed();
+    Eyeball { host: host.clone(), address: Some(HeaderValue::from_static("203.0.113.7")) }.stamp(&mut headers);
+    assert_eq!(headers[FORWARDED_HOST], "box.example");
+    assert_eq!(headers[CONNECTING_IP], "203.0.113.7");
+    assert_eq!(headers[CLIENT_IP_HEADER], "203.0.113.7");
+
+    let mut headers = claimed();
+    Eyeball { host, address: None }.stamp(&mut headers);
+    assert!(!headers.contains_key(CONNECTING_IP) && !headers.contains_key(CLIENT_IP_HEADER));
+}
+
 struct Peer {
     stream: DuplexStream,
     serving: JoinHandle<()>,
@@ -178,4 +199,14 @@ async fn a_refused_websocket_gets_the_services_plain_answer() {
     peer.send("GET / HTTP/1.1\r\nHost: a.example\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n")
         .await;
     assert!(peer.read_until("\r\n\r\n").await.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_sends_no_request_is_dropped_and_a_worker_may_stay_idle() {
+    let eyeball = Eyeball { host: HeaderValue::from_static("relay.example"), address: None };
+    for (eyeball, stays) in [(Some(eyeball), false), (None, true)] {
+        let (_silent, far) = tokio::io::duplex(1024);
+        let serving = serve_eyeball(far, eyeball, Arc::default(), "relay.example".into(), CancellationToken::new());
+        assert_eq!(timeout(Duration::from_mins(5), serving).await.is_err(), stays);
+    }
 }

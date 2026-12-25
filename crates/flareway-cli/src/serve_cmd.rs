@@ -28,7 +28,7 @@ use crate::transport::{EdgeTransport, TransportArgs};
 use crate::{http_client, platform, session};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum BackendArg {
     /// `vpc` if the account token allows it and no email login is configured, otherwise `relay`.
     #[default]
@@ -41,6 +41,9 @@ pub enum BackendArg {
     /// A permanent tunnel at `--hostname`, a name in a domain of your own, without a Worker. The token needs Cloudflare
     /// Tunnel: Edit, and Zone: Read and DNS: Edit for that domain.
     Zone,
+    /// No tunnel: a Durable Object of the Worker passes SSH and TCP on over port 443, for networks that block port 7844.
+    /// Clients need flareway. Workers Scripts: Edit is enough.
+    DoRelay,
 }
 
 /// Combines the command line with the configuration file; a hostname alone asks for the `zone` backend.
@@ -57,6 +60,7 @@ fn resolve_backend(
         BackendArg::Auto => RelayBackend::Auto,
         BackendArg::Vpc => RelayBackend::Vpc,
         BackendArg::Relay => RelayBackend::Relay,
+        BackendArg::DoRelay => RelayBackend::DurableObject,
         BackendArg::Zone => {
             RelayBackend::Zone(hostname.or(config.hostname).context("the zone backend needs --hostname")?)
         }
@@ -385,7 +389,7 @@ mod tests {
     use flareway_auth::carrier::CarrierSigningKey;
     use flareway_edge::credentials::TunnelCredentials;
     use flareway_edge::quick::{AuthMode, QuickTunnel};
-    use flareway_edge::tunnel::{Protocol, TunnelEvent};
+    use flareway_edge::tunnel::{ConnectionProtocol, TunnelEvent};
     use std::cell::Cell;
     use tokio::sync::mpsc;
     use uuid::Uuid;
@@ -443,7 +447,7 @@ mod tests {
             conn_index: 0,
             location: "test".into(),
             edge: "127.0.0.1:7844".parse().expect("edge"),
-            protocol: Protocol::Quic,
+            protocol: ConnectionProtocol::Quic,
         };
         let lost = TunnelEvent::Disconnected { conn_index: 0, error: "lost".into(), retry_in: SETTLED };
         let health = HealthHandle::detached(HealthMeta::serve("box", EdgeTransport::default()));
@@ -567,6 +571,7 @@ file = "./serve-health.json"
             (None, None, config(None, host("b.example.com")), at("b.example.com")),
             (None, host("a.example.com"), config(Some(BackendArg::Zone), host("b.example.com")), at("a.example.com")),
             (Some(BackendArg::Relay), None, config(None, host("b.example.com")), RelayBackend::Relay),
+            (Some(BackendArg::DoRelay), None, config(None, None), RelayBackend::DurableObject),
         ] {
             assert_eq!(resolve_backend(backend, hostname, config).expect("resolves"), expected);
         }

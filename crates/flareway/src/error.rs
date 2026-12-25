@@ -59,9 +59,7 @@ pub enum Error {
     #[error(transparent)]
     ZoneHostname(#[from] flareway_relay::zone::InvalidHostname),
     #[cfg(feature = "relay")]
-    #[error(
-        "another connector created a new tunnel for {name}; stop that one, or clean {name} up before starting again"
-    )]
+    #[error("another connector serves {name} now; stop that one, or clean {name} up before starting again")]
     TunnelTakenOver { name: String },
     #[cfg(feature = "relay")]
     #[error("live access policy updates need a relay tunnel started with an access policy or carrier email rules")]

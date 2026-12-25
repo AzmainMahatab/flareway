@@ -129,6 +129,16 @@ uv run tools/live_password.py --token-file PATH_TO_TOKEN_FILE --flareway target/
 uv run tools/live_passkey.py --token-file PATH_TO_TOKEN_FILE --flareway target/debug/flareway --domain example.com
 ```
 
+### Over port 443
+
+`tools/live_do_relay.py` copies a file each way with `scp` through the `do-relay` backend. Meanwhile it kills
+the Durable Object, as an eviction does, which closes the connections of both ends. It also checks keys, a restart and
+cleanup. `--mib` sets the size of a copy, which counts against the account's daily limits:
+
+```sh
+uv run tools/live_do_relay.py --token-file PATH_TO_TOKEN_FILE --flareway target/debug/flareway
+```
+
 ### Android
 
 `tools/probes/android` is an app without Java code, so nothing in it can give the library a `Context`. It serves a quick

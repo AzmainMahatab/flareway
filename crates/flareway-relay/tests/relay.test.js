@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { headerText, upstreamUrl } from "../src/relay.js";
+import { upstreamUrl } from "../src/relay.js";
+import { headerText } from "../src/shared.js";
 
 test("offline reasons become bounded header-safe text", () => {
   expect(headerText("fetch failed: TypeError: Network\r\nconnection lost — retry")).toBe(

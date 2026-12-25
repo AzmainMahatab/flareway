@@ -36,6 +36,12 @@ pub enum EdgeError {
 
     #[error("timed out waiting for {0}")]
     Timeout(&'static str),
+
+    #[error("another connector took over this address")]
+    Replaced,
+
+    #[error("the relay Worker no longer exists")]
+    RelayGone,
 }
 
 impl EdgeError {
@@ -44,6 +50,7 @@ impl EdgeError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Protocol(err) => err.is_retryable(),
+            Self::Replaced | Self::RelayGone => false,
             _ => true,
         }
     }

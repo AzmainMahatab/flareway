@@ -26,6 +26,7 @@ base64.workspace = true
 bytes.workspace = true
 fastrand.workspace = true
 flareway-auth.workspace = true
+flareway-link.workspace = true
 flareway-protocol.workspace = true
 futures-util.workspace = true
 h2.workspace = true
@@ -47,7 +48,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "time", "macros"] }
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
-tokio-util = { workspace = true, features = ["rt", "io"] }
+tokio-util = { workspace = true, features = ["rt", "io", "join-map"] }
 tower-service.workspace = true
 tracing.workspace = true
 url.workspace = true

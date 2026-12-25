@@ -372,7 +372,7 @@ mod tests {
     use super::*;
     use crate::transport::EdgeTransport;
     use flareway_edge::discovery::IpVersion;
-    use flareway_edge::tunnel::{Protocol, ProtocolMode, TunnelEvent};
+    use flareway_edge::tunnel::{ConnectionProtocol, ProtocolMode, TunnelEvent};
     use std::net::{IpAddr, Ipv4Addr};
 
     fn test_meta() -> HealthMeta {
@@ -405,7 +405,7 @@ mod tests {
                 conn_index: 0,
                 location: "iad01".into(),
                 edge: edge_v6,
-                protocol: Protocol::Quic,
+                protocol: ConnectionProtocol::Quic,
             },
             102,
         );
@@ -424,7 +424,7 @@ mod tests {
                 conn_index: 1,
                 location: "ewr01".into(),
                 edge: edge_v4,
-                protocol: Protocol::Http2,
+                protocol: ConnectionProtocol::Http2,
             },
             104,
         );
@@ -509,7 +509,7 @@ mod tests {
             conn_index: 0,
             location: "dfw01".into(),
             edge: "198.41.192.10:7844".parse().expect("edge"),
-            protocol: Protocol::Quic,
+            protocol: ConnectionProtocol::Quic,
         });
         handle.mark_published();
 

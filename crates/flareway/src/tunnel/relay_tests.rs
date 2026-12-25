@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use flareway_auth::carrier::{CarrierAuthKind, CarrierIdentity, CarrierSigningKey};
 use flareway_edge::ProtocolError;
 use flareway_edge::credentials::TunnelCredentials;
-use flareway_edge::tunnel::{Protocol, TunnelEvent};
+use flareway_edge::tunnel::{ConnectionProtocol, TunnelEvent};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -282,7 +282,7 @@ impl EdgeSession {
             conn_index: 0,
             location: "test".into(),
             edge: "127.0.0.1:7844".parse().expect("edge"),
-            protocol: Protocol::Quic,
+            protocol: ConnectionProtocol::Quic,
         };
         self.events.send(connected).expect("session runs");
     }
@@ -297,6 +297,9 @@ impl EdgeSession {
         self.end.send(EdgeError::Timeout("DNS")).expect("session runs");
     }
 }
+
+/// The name of a session with the Worker's own Durable Object.
+const OBJECT_RELAY: &str = "durable object";
 
 /// Runs the real session driver over an edge connection the test controls.
 struct ScriptedNetwork {
@@ -314,7 +317,7 @@ impl TunnelNetwork for ScriptedNetwork {
 
     async fn serve<F, Fut>(
         &self,
-        config: TunnelConfig,
+        connector: Connector,
         health: &HealthHandle,
         stop: CancellationToken,
         publish: F,
@@ -324,12 +327,16 @@ impl TunnelNetwork for ScriptedNetwork {
         Fut: Future<Output = Result<()>> + Send,
     {
         let (events, events_rx) = mpsc::unbounded_channel();
-        let fixed = &*config.hostname == "box.alice.workers.dev"
-            || config.hostname.starts_with("app.example.")
-            || config.hostname.ends_with(".example.com");
-        assert!(fixed, "audit events name the fixed address, not the tunnel behind it: {}", config.hostname);
+        let (hostname, tunnel) = match connector {
+            Connector::Tunnel(config) => (config.hostname, config.credentials.account_tag),
+            Connector::ObjectRelay(config) => (config.hostname, OBJECT_RELAY.to_owned()),
+        };
+        let fixed = &*hostname == "box.alice.workers.dev"
+            || hostname.starts_with("app.example.")
+            || hostname.ends_with(".example.com");
+        assert!(fixed, "audit events name the fixed address, not the tunnel behind it: {hostname}");
         let (end, ended) = oneshot::channel();
-        self.sessions.send(EdgeSession { tunnel: config.credentials.account_tag, events, end }).expect("test runs");
+        self.sessions.send(EdgeSession { tunnel, events, end }).expect("test runs");
         let stop = stop.child_token();
         let tunnel = async {
             tokio::select! {
@@ -1048,8 +1055,67 @@ async fn a_record_of_someone_else_or_a_foreign_domain_stops_the_zone_backend() {
 }
 
 #[tokio::test]
-async fn permanent_tunnels_refuse_email_login() {
-    for backend in [RelayBackend::Vpc, zone("app.example.com")] {
+async fn the_do_relay_worker_exists_before_the_connector_dials_and_a_restart_reuses_it() {
+    let mut api = Api::start().await;
+    // A tunnel of another backend must not be served.
+    let store = SharedStore::holding("saved");
+    for expected_uploads in [1, 0] {
+        let (network, mut edge) = Edge::scripted(&[]);
+        let starting = vpc_builder(RelayBackend::DurableObject, &store).start_on(
+            network,
+            api.relay.clone(),
+            CancellationToken::new(),
+        );
+        let (tunnel, _session) = bounded(async {
+            tokio::join!(starting, async {
+                for _ in 0..expected_uploads {
+                    assert!(api.upload().await.binding("RELAY_SECRET").is_some(), "the secret lets the connector in");
+                }
+                let session = edge.session().await;
+                assert_eq!(session.tunnel, OBJECT_RELAY);
+                session.connect();
+                session
+            })
+        })
+        .await;
+        api.assert_no_upload();
+        assert_eq!(tunnel.as_ref().expect("live").health().expected_connections, 1);
+        bounded(tunnel.expect("live").shutdown()).await.expect("clean stop");
+    }
+    assert_eq!(api.tunnels(), Vec::<Uuid>::new());
+}
+
+#[tokio::test]
+async fn a_deleted_do_relay_worker_is_deployed_again_but_a_takeover_stops_the_connector() {
+    let mut api = Api::start().await;
+    let store = SharedStore::default();
+    let (network, mut edge) = Edge::scripted(&[]);
+    let running = start(vpc_builder(RelayBackend::DurableObject, &store), network, &mut edge, &api).await;
+    api.upload().await;
+    running.session.end.send(EdgeError::RelayGone).expect("session runs");
+    let again = edge.session().await;
+    api.upload().await;
+    again.connect();
+    again.end.send(EdgeError::Replaced).expect("session runs");
+    let outcome = bounded(running.tunnel.wait()).await;
+    assert!(matches!(&outcome, Err(Error::TunnelTakenOver { name }) if name == "box"), "{outcome:?}");
+    api.assert_no_upload();
+}
+
+#[tokio::test]
+async fn the_do_relay_backend_refuses_what_needs_web_pages() {
+    let hash = "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+    let accounts = format!("alice:{hash}").parse().expect("accounts");
+    let password = PasswordOptions { accounts, basic: false };
+    for refused in [builder().http("/", "8080").expect("route"), builder().password(password)] {
+        let outcome = bounded(refused.backend(RelayBackend::DurableObject).start(CancellationToken::new())).await;
+        assert!(matches!(outcome.map(drop), Err(Error::InvalidConfig(_))));
+    }
+}
+
+#[tokio::test]
+async fn only_quick_tunnels_offer_email_login() {
+    for backend in [RelayBackend::Vpc, zone("app.example.com"), RelayBackend::DurableObject] {
         let tunnel = builder().backend(backend).allow_tcp_email("*@example.com").expect("rule");
         let outcome = bounded(tunnel.start(CancellationToken::new())).await;
         assert!(matches!(outcome.map(drop), Err(Error::InvalidConfig(_))));

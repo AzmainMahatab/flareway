@@ -69,6 +69,7 @@ impl From<&RelayCheckpoint> for Summary {
             BackendTunnel::Quick(_) => ("relay", "public"),
             BackendTunnel::Named(_) if state.zone_hostname.is_some() => ("zone", "public"),
             BackendTunnel::Named(_) => ("vpc", "public"),
+            BackendTunnel::DurableObject {} => ("do-relay", "public"),
         };
         let relay_target = if state.is_deployed() { "deployed" } else { "pending" };
         Self { auth, backend, tunnel: state.tunnel.to_string(), relay_target }
@@ -158,7 +159,7 @@ mod tests {
     use flareway_edge::credentials::TunnelCredentials;
     use flareway_edge::discovery::IpVersion;
     use flareway_edge::quick::QuickTunnel;
-    use flareway_edge::tunnel::{Protocol, ProtocolMode, TunnelEvent};
+    use flareway_edge::tunnel::{ConnectionProtocol, ProtocolMode, TunnelEvent};
     use std::net::SocketAddr;
 
     fn sample_health(name: &str) -> HealthSnapshot {
@@ -172,7 +173,12 @@ mod tests {
         let edge: SocketAddr = "198.41.192.10:7844".parse().expect("edge");
         for idx in 0..4 {
             tracker.on_tunnel_event(
-                &TunnelEvent::Connected { conn_index: idx, location: "iad01".into(), edge, protocol: Protocol::Quic },
+                &TunnelEvent::Connected {
+                    conn_index: idx,
+                    location: "iad01".into(),
+                    edge,
+                    protocol: ConnectionProtocol::Quic,
+                },
                 101,
             );
         }

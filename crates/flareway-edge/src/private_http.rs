@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -19,12 +20,15 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Status
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, WriteHalf};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard, PollSender};
 use tracing::debug;
 
+use flareway_auth::CLIENT_IP_HEADER;
+
+use crate::carrier::end_transport;
 use crate::ingress::Ingress;
 use crate::service::{EdgeRequest, Exchange};
 use crate::transport::{EdgeBody, EdgeResponder, EdgeWriter};
@@ -32,24 +36,67 @@ use flareway_protocol::headers;
 
 // Why: the relay Worker names the public host here, because a binding's own URL can only carry the private address.
 const FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+const CONNECTING_IP: HeaderName = HeaderName::from_static("cf-connecting-ip");
 // Why: matches the 64 KiB chunks the origin side reads, so one ready chunk crosses in one step.
 const UPGRADE_BUFFER: usize = 64 * 1024;
 // Why: 16 chunks of at most 64 KiB bound an unread response to the 1 MiB window of the other edge streams.
 const ANSWER_FRAMES: usize = 16;
 
+/// How long a client that dialed through a relay may take to send a request.
+// Why: it sends one at once. Without a limit, links that only stay open would pile up.
+const REQUEST_LIMIT: Duration = Duration::from_secs(30);
+
 type Jobs = mpsc::UnboundedSender<BoxFuture<'static, ()>>;
 
-/// Serves the requests of one stream until the peer closes it, or until `shutdown` and the exchange in progress ends.
+/// Who speaks on a stream that comes from a client itself, and not from a Worker that vouches for its headers.
+#[derive(Debug, Clone)]
+pub(crate) struct Eyeball {
+    /// The public host the client opened.
+    pub(crate) host: HeaderValue,
+    /// The client's address, if the relay named one.
+    pub(crate) address: Option<HeaderValue>,
+}
+
+impl Eyeball {
+    /// Replaces what the client says about itself in headers that only Cloudflare or a Worker may set.
+    fn stamp(&self, headers: &mut HeaderMap) {
+        headers.insert(FORWARDED_HOST, self.host.clone());
+        for name in [CONNECTING_IP, HeaderName::from_static(CLIENT_IP_HEADER)] {
+            match &self.address {
+                Some(address) => headers.insert(name, address.clone()),
+                None => headers.remove(name),
+            };
+        }
+    }
+}
+
+/// Serves the requests of one stream from a Worker, like [`serve_eyeball`].
 pub(crate) async fn serve<T>(io: T, ingress: Arc<Ingress>, tunnel: Arc<str>, shutdown: CancellationToken)
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_eyeball(io, None, ingress, tunnel, shutdown).await;
+}
+
+/// Serves the requests of one stream until the peer closes it, or until `shutdown` and the exchange in progress ends.
+pub(crate) async fn serve_eyeball<T>(
+    io: T,
+    eyeball: Option<Eyeball>,
+    ingress: Arc<Ingress>,
+    tunnel: Arc<str>,
+    shutdown: CancellationToken,
+) where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (jobs, queue) = mpsc::unbounded_channel();
-    let exchanges = Exchanges { ingress, tunnel, jobs };
+    let mut http = hyper::server::conn::http1::Builder::new();
+    if eyeball.is_some() {
+        http.timer(TokioTimer::new()).header_read_timeout(REQUEST_LIMIT);
+    }
+    let exchanges = Exchanges { eyeball, ingress, tunnel, jobs };
     let connection = async move {
         let service = hyper::service::service_fn(move |request| exchanges.answer(request));
-        let connection =
-            hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(io), service).with_upgrades();
+        let connection = http.serve_connection(TokioIo::new(io), service).with_upgrades();
         tokio::pin!(connection);
         let ended = tokio::select! {
             ended = &mut connection => ended,
@@ -81,6 +128,7 @@ async fn run_all(mut queue: mpsc::UnboundedReceiver<BoxFuture<'static, ()>>) {
 }
 
 struct Exchanges {
+    eyeball: Option<Eyeball>,
     ingress: Arc<Ingress>,
     tunnel: Arc<str>,
     jobs: Jobs,
@@ -117,6 +165,9 @@ impl Exchanges {
         let tunnel = Arc::clone(&self.tunnel);
         let exchange = if asks_for_websocket(&request) { Exchange::WebSocket } else { Exchange::Http };
         let upgrade = hyper::upgrade::on(&mut request);
+        if let Some(eyeball) = &self.eyeball {
+            eyeball.stamp(request.headers_mut());
+        }
         let Some(request) = as_edge_request(request) else {
             head.refuse(StatusCode::BAD_REQUEST);
             return std::future::ready(()).boxed();
@@ -168,7 +219,8 @@ async fn pump_until_served(service: impl Future<Output = ()>, upgrade: OnUpgrade
         };
         let outward = async {
             tokio::io::copy(&mut from_service, &mut to_eyeball).await?;
-            to_eyeball.shutdown().await
+            end_transport(&mut to_eyeball).await;
+            Ok::<_, io::Error>(())
         };
         tokio::select! {
             sent = outward => if let Err(err) = sent {

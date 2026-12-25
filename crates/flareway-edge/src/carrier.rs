@@ -7,34 +7,31 @@
 use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use bytes::Bytes;
-use flareway_auth::carrier::{CarrierRoute, CarrierSigningKey, CarrierToken, normalize_host_port, sign_pop_header};
+use flareway_auth::carrier::{CarrierRoute, CarrierSigningKey, CarrierToken};
 use flareway_auth::noise::{
     HANDSHAKE_MESSAGE_BYTES, MAX_NOISE_PLAINTEXT_BYTES, NoiseInitiator, NoisePrivateKey, NoisePublicKey,
     NoiseResponder, NoiseTransport,
 };
-use flareway_auth::{AuthError, CARRIER_POP_HEADER, CARRIER_TOKEN_HEADER, Secret, TCP_SECRET_HEADER};
+use flareway_auth::{AuthError, Secret};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use http::{HeaderName, HeaderValue, Uri};
-use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::ServerName;
+use http::Uri;
+use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_util::sync::CancellationToken;
 
-use crate::tls::crypto_provider;
-
+pub(crate) mod dial;
 mod stream;
 
+pub use dial::{CarrierSocket, CarrierTransport};
+use dial::{connect_with_tls, public_tls_config};
 pub use stream::CarrierStream;
 
 // Why: cloudflared pings every 9/10 of its 60 s pong wait (`websocket/connection.go`); idle SSH sessions through
@@ -43,9 +40,11 @@ const PING_PERIOD: Duration = Duration::from_secs(54);
 // Why: one read per burst; 32 KiB matches cloudflared's io.Copy buffer size and stays under Noise's 65519 B limit.
 const READ_CHUNK: usize = 32 * 1024;
 const _: () = assert!(READ_CHUNK <= MAX_NOISE_PLAINTEXT_BYTES);
-const HTTPS_PORT: u16 = 443;
 // Why: a revoked session must close promptly even if the remote peer or the origin stops reading.
 const CANCEL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+// Why: a link closes once the other end confirmed everything, which takes minutes to fail when that end is gone. The
+// WebSocket's closing handshake is over by then, so only a few round trips are worth waiting for.
+const TRANSPORT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const E2E_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
@@ -68,16 +67,17 @@ impl CarrierError {
     /// Returns whether the relay or connector rejected the carrier WebSocket upgrade for authentication (`401`/`403`).
     #[must_use]
     pub fn is_auth_rejected(&self) -> bool {
-        matches!(
-            self,
-            Self::WebSocket(tungstenite::Error::Http(response))
-                if matches!(response.status(), http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN)
-        )
+        matches!(self.refused_with(), Some(http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN))
+    }
+
+    /// The status of the answer that refused the WebSocket upgrade.
+    pub(crate) fn refused_with(&self) -> Option<http::StatusCode> {
+        match self {
+            Self::WebSocket(tungstenite::Error::Http(response)) => Some(response.status()),
+            _ => None,
+        }
     }
 }
-
-/// Connected TLS-backed client carrier WebSocket stream.
-pub type CarrierSocket = WebSocketStream<TlsStream<TcpStream>>;
 
 /// Client credential attached to outbound carrier WebSocket upgrades.
 #[derive(Clone, Default)]
@@ -132,15 +132,11 @@ impl CarrierClient {
         Self { tls, auth }
     }
 
-    pub async fn connect(&self, url: &Uri) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
+    pub async fn connect(&self, url: &Uri) -> Result<CarrierSocket, CarrierError> {
         self.connect_with_auth(url, &self.auth).await
     }
 
-    pub async fn connect_with_auth(
-        &self,
-        url: &Uri,
-        auth: &CarrierAuth,
-    ) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
+    pub async fn connect_with_auth(&self, url: &Uri, auth: &CarrierAuth) -> Result<CarrierSocket, CarrierError> {
         self.connect_with_auth_and_subprotocol(url, auth, None).await
     }
 
@@ -149,7 +145,7 @@ impl CarrierClient {
         url: &Uri,
         auth: &CarrierAuth,
         subprotocol: Option<&str>,
-    ) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
+    ) -> Result<CarrierSocket, CarrierError> {
         connect_with_tls(url, auth, subprotocol, Arc::clone(&self.tls)).await
     }
 
@@ -165,92 +161,8 @@ impl CarrierClient {
 }
 
 /// Opens a carrier WebSocket to an `https://` URL.
-pub async fn connect(url: &Uri, auth: &CarrierAuth) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
+pub async fn connect(url: &Uri, auth: &CarrierAuth) -> Result<CarrierSocket, CarrierError> {
     connect_with_tls(url, auth, None, public_tls_config()).await
-}
-
-async fn connect_with_tls(
-    url: &Uri,
-    auth: &CarrierAuth,
-    subprotocol: Option<&str>,
-    tls: Arc<ClientConfig>,
-) -> Result<WebSocketStream<TlsStream<TcpStream>>, CarrierError> {
-    let invalid = || CarrierError::InvalidUrl(url.to_string());
-    if url.scheme_str() != Some("https") {
-        return Err(invalid());
-    }
-    let host = url.host().ok_or_else(invalid)?;
-    let port = url.port_u16().unwrap_or(HTTPS_PORT);
-    let server_name = ServerName::try_from(host.to_owned()).map_err(|_| invalid())?;
-
-    let tcp = TcpStream::connect((host, port)).await?;
-    tcp.set_nodelay(true)?;
-    let tls = TlsConnector::from(tls).connect(server_name, tcp).await?;
-    let ws_url = Uri::builder()
-        .scheme("wss")
-        .authority(url.authority().ok_or_else(invalid)?.clone())
-        .path_and_query(url.path_and_query().map_or("/", http::uri::PathAndQuery::as_str))
-        .build()
-        .map_err(|_| invalid())?;
-    let unix_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| io::Error::other("system clock predates the Unix epoch"))?
-        .as_secs();
-    let request = handshake_request(ws_url, auth, subprotocol, unix_secs)?;
-    let (socket, response) = tokio_tungstenite::client_async(request, tls).await?;
-    if let Some(expected) = subprotocol {
-        let matched = response
-            .headers()
-            .get(http::header::SEC_WEBSOCKET_PROTOCOL)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.trim() == expected);
-        if !matched {
-            return Err(CarrierError::E2e("server did not negotiate E2E encryption on this route"));
-        }
-    }
-    Ok(socket)
-}
-
-fn handshake_request(
-    url: Uri,
-    auth: &CarrierAuth,
-    subprotocol: Option<&str>,
-    unix_secs: u64,
-) -> Result<tungstenite::handshake::client::Request, CarrierError> {
-    let header_pair = match auth {
-        CarrierAuth::None => None,
-        CarrierAuth::SharedSecret(secret) => Some((TCP_SECRET_HEADER, secret.expose().to_owned())),
-        CarrierAuth::Token(token) => Some((CARRIER_TOKEN_HEADER, token.expose().to_owned())),
-        CarrierAuth::SigningKey(key) => {
-            let host = url.host().ok_or_else(|| CarrierError::InvalidUrl(url.to_string()))?;
-            let normalized_host = normalize_host_port(host, url.port_u16())?;
-            let pop = sign_pop_header(key, &normalized_host, url.path(), unix_secs)?;
-            Some((CARRIER_POP_HEADER, pop))
-        }
-    };
-    let mut request = url.into_client_request()?;
-    if let Some((name, raw_value)) = header_pair {
-        let header_name = HeaderName::from_static(name);
-        let mut value =
-            HeaderValue::from_str(&raw_value).map_err(|_| AuthError::Invalid("invalid credential header"))?;
-        value.set_sensitive(true);
-        request.headers_mut().insert(header_name, value);
-    }
-    if let Some(proto) = subprotocol {
-        let value = HeaderValue::from_str(proto).map_err(|_| CarrierError::E2e("invalid WebSocket subprotocol"))?;
-        request.headers_mut().insert(http::header::SEC_WEBSOCKET_PROTOCOL, value);
-    }
-    Ok(request)
-}
-
-fn public_tls_config() -> Arc<ClientConfig> {
-    let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    let config = ClientConfig::builder_with_provider(crypto_provider())
-        .with_safe_default_protocol_versions()
-        .expect("invariant: the crypto backend supports default TLS versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Arc::new(config)
 }
 
 #[derive(Clone)]
@@ -455,11 +367,17 @@ where
     // Why: end the transport explicitly (HTTP/2 END_STREAM, TLS close_notify). Dropping an h2 stream resets it, and
     // a reset discards frames still queued for sending, which lost the final WebSocket close frame.
     let socket = sink.reunite(stream).expect("invariant: both halves come from the same split");
-    let mut transport = socket.into_inner();
-    if let Err(err) = transport.shutdown().await {
-        tracing::debug!(%err, "carrier transport was already gone at shutdown");
-    }
+    end_transport(&mut socket.into_inner()).await;
     Ok(PipeStats { bytes_in, bytes_out, cancelled: cancel.is_cancelled() })
+}
+
+/// Ends the transport of a finished session, without waiting long for an end that is gone.
+pub(crate) async fn end_transport(transport: &mut (impl AsyncWrite + Unpin)) {
+    match tokio::time::timeout(TRANSPORT_CLOSE_TIMEOUT, transport.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::debug!(%err, "carrier transport was already gone at shutdown"),
+        Err(_) => tracing::debug!("the other end did not confirm the end of the carrier transport"),
+    }
 }
 
 async fn inbound<S, W>(
@@ -597,40 +515,10 @@ fn is_closed(err: &tungstenite::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::duplex;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{ReadBuf, duplex};
     use tokio_tungstenite::tungstenite::protocol::Role;
-
-    #[test]
-    fn handshake_carries_credentials_only_in_sensitive_headers_with_fresh_pop_nonces() {
-        let url: Uri = "wss://relay.example/.flareway/ssh".parse().expect("URL");
-
-        let secret = Secret::random().expect("secret");
-        let req_secret = handshake_request(url.clone(), &CarrierAuth::SharedSecret(secret.clone()), None, 100)
-            .expect("secret handshake");
-        assert_eq!(req_secret.headers()[TCP_SECRET_HEADER].to_str().expect("header"), secret.expose());
-        assert!(req_secret.headers()[TCP_SECRET_HEADER].is_sensitive());
-        assert!(!req_secret.headers().contains_key(http::header::SEC_WEBSOCKET_PROTOCOL));
-        assert!(!format!("{req_secret:?}").contains(secret.expose()));
-
-        let token: CarrierToken = "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhbGljZSJ9.c2ln".parse().expect("token");
-        let req_token =
-            handshake_request(url.clone(), &CarrierAuth::Token(token.clone()), Some("flareway-e2e-noise-nk-v1"), 100)
-                .expect("token handshake");
-        assert_eq!(req_token.headers()[CARRIER_TOKEN_HEADER].to_str().expect("header"), token.expose());
-        assert!(req_token.headers()[CARRIER_TOKEN_HEADER].is_sensitive());
-        assert_eq!(req_token.headers()[http::header::SEC_WEBSOCKET_PROTOCOL], "flareway-e2e-noise-nk-v1");
-        assert!(!format!("{req_token:?}").contains(token.expose()));
-
-        let key = Arc::new(CarrierSigningKey::generate().expect("key"));
-        let auth_key = CarrierAuth::SigningKey(Arc::clone(&key));
-        let pop1 = handshake_request(url.clone(), &auth_key, None, 500).expect("pop 1");
-        let pop2 = handshake_request(url, &auth_key, None, 500).expect("pop 2");
-        let h1 = pop1.headers()[CARRIER_POP_HEADER].to_str().expect("pop1");
-        let h2 = pop2.headers()[CARRIER_POP_HEADER].to_str().expect("pop2");
-        assert!(pop1.headers()[CARRIER_POP_HEADER].is_sensitive());
-        assert_ne!(h1, h2, "each handshake must mint a fresh random nonce");
-        assert!(!format!("{auth_key:?}").contains("BEGIN"));
-    }
 
     #[tokio::test]
     async fn carries_bytes_both_ways_and_closes_cleanly() {
@@ -673,6 +561,42 @@ mod tests {
         assert_eq!(client_stats.bytes_in, 5);
         assert_eq!(server_stats.bytes_in, 200_000);
         assert_eq!(server_stats.bytes_out, 5);
+    }
+
+    /// A transport whose other end never confirms that it closed.
+    struct Unconfirmed(tokio::io::DuplexStream);
+
+    impl AsyncRead for Unconfirmed {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Unconfirmed {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_session_does_not_wait_for_a_transport_that_never_closes() {
+        let (peer_io, carrier_io) = duplex(16 * 1024);
+        let mut peer = WebSocketStream::from_raw_socket(peer_io, Role::Client, None).await;
+        let carrier = WebSocketStream::from_raw_socket(Unconfirmed(carrier_io), Role::Server, None).await;
+        let (_app, end) = duplex(1024);
+        let (read, write) = tokio::io::split(end);
+        let session = tokio::spawn(pipe_cancellable(carrier, read, write, CancellationToken::new()));
+        peer.close(None).await.expect("the peer closes");
+        let ended = tokio::time::timeout(Duration::from_secs(60), session).await.expect("the session ends");
+        assert!(!ended.expect("task").expect("a clean end").cancelled);
     }
 
     // The paused clock advances only once every task is blocked, so the pipe is stalled when the time limit runs.

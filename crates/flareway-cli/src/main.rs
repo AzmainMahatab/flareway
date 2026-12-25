@@ -31,8 +31,10 @@ mod transport;
 
 pub(crate) use flareway::{origin, target};
 
-use clap::{CommandFactory, Parser, Subcommand};
 use std::process::ExitCode;
+
+use anyhow::Context as _;
+use clap::{CommandFactory, Parser, Subcommand};
 
 /// SSH and dev HTTP over HTTPS on Cloudflare, with no domain and no cloudflared binary.
 #[derive(Parser)]
@@ -84,11 +86,10 @@ enum RunCommand {
     Service(service_cmd::ServiceArgs),
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<ExitCode> {
+fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Run(command) => Ok(run(*command, &cli.logging).await?),
+        Command::Run(command) => block_on(run(*command, &cli.logging))?,
         Command::Print(command) => {
             // Why: generated text is the program's data output on stdout and needs no state directory or log sinks;
             // a failure here happens without a logger, so the runtime reports it on stderr.
@@ -96,6 +97,17 @@ async fn main() -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Runs `work` to its end and leaves behind what still blocks a thread.
+///
+/// Why: dropping the runtime would wait for a pending read of standard input. An `ssh` that runs `flareway proxy` keeps
+/// that open until the proxy exits, so both would wait forever.
+fn block_on<T>(work: impl Future<Output = T>) -> anyhow::Result<T> {
+    let runtime = tokio::runtime::Runtime::new().context("starting the async runtime")?;
+    let outcome = runtime.block_on(work);
+    runtime.shutdown_background();
+    Ok(outcome)
 }
 
 async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Result<ExitCode> {
@@ -199,4 +211,32 @@ impl StandardCommand {
 /// The HTTP client for Cloudflare's APIs, identifying flareway.
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
     Ok(flareway::default_http_client()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::block_on;
+
+    #[test]
+    fn a_finished_command_does_not_wait_for_a_read_that_never_returns() {
+        let (_open_input, input) = mpsc::channel::<()>();
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = block_on(async {
+                let (started, reading) = tokio::sync::oneshot::channel();
+                drop(tokio::task::spawn_blocking(move || {
+                    started.send(()).expect("the command waits for the read to start");
+                    input.recv()
+                }));
+                reading.await.expect("the read starts");
+                "done"
+            });
+            ended.send(outcome.expect("runtime")).expect("the test waits");
+        });
+        // Why: nothing here takes time; the limit only turns a hang into a failure.
+        assert_eq!(end.recv_timeout(Duration::from_secs(10)), Ok("done"));
+    }
 }

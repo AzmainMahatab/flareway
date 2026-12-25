@@ -53,7 +53,10 @@ Pre-itemized build history (phases 0–8) lives in [completed phases](docs/roadm
 - [~] R45 Built-in Password authentication for HTTP and CLI login — single-origin password-manager autofill form (plus optional HTTP Basic Auth for WebDAV) and CLI PKCE login working across `vpc`, `relay`, `zone`, and `quick` with zero external broker dependency, coexisting with Passkey and Email OTP [details](docs/roadmap/R45.md#r45-built-in-password-authentication-for-http-and-cli-login) ⏸ since 2026-12-26: a person confirms that a password manager saves and fills the login form
 - [x] R46 Built-in Passkey (WebAuthn) authentication for fixed-origin tunnels — WebAuthn Passkey enrollment, revocation, and 1-tap biometric/password-manager browser & CLI login on fixed origins (`*.workers.dev` and custom domains), coexisting with Password and Email OTP [details](docs/roadmap/R46.md#r46-built-in-passkey-webauthn-authentication-for-fixed-origin-tunnels)
 - [x] R47 Custom-domain Named Tunnel backend (`zone`) — route a user-owned Cloudflare DNS hostname directly to the connector via `R44`'s Named Tunnel and managed CNAME with no Worker hop or 100k/day Worker cap [details](docs/roadmap/R47.md#r47-custom-domain-named-tunnel-backend-zone)
-- [ ] R48 Durable Object WebSocket relay backend (`do-relay`) — lowest-priority outbound `wss://:443` relay on `*.workers.dev` for port-7844 firewalls and independent free-tier fallback needing neither `trycloudflare.com` nor Workers VPC [draft] [details](docs/roadmap/R48.md#r48-durable-object-websocket-relay-backend-do-relay)
+- [~] R48 Durable Object WebSocket relay backend (`do-relay`) — outbound `wss://:443` relay on `*.workers.dev` for port-7844 firewalls and independent free-tier fallback needing neither `trycloudflare.com` nor Workers VPC [details](docs/roadmap/R48.md#r48-durable-object-websocket-relay-backend-do-relay)
+  - [x] R48a SSH and TCP — `ssh`, `scp` and TCP forwards work through `serve --backend do-relay` with the same credentials and encryption as elsewhere, and copies of any size survive dropped connections [details](docs/roadmap/R48.md#r48a-ssh-and-tcp)
+  - [ ] R48b HTTP and sign-in — HTTP routes, server-sent events and password, passkey and email login work through `do-relay` [draft] [details](docs/roadmap/R48.md#r48b-http-and-sign-in)
+  - [ ] R48c Automatic choice — `--backend auto` serves over port 443 when port 7844 cannot be reached, and says so [draft] [details](docs/roadmap/R48.md#r48c-automatic-choice)
 
 ## Reliability
 
@@ -80,6 +83,7 @@ Pre-itemized build history (phases 0–8) lives in [completed phases](docs/roadm
 - [x] S4 Token maps keyed by raw secrets — `flow.rs` keys pending, ticket and session maps by a SHA-256 digest with constant-time `Secret` equality instead of `BTreeMap<Secret, _>` [details](docs/roadmap/S4.md#s4-token-maps-keyed-by-raw-secrets)
 - [x] S5 Readiness probe rebuilds its HTTP client — `ready.rs` builds a new `reqwest::Client` (TLS roots included) every 2 s probe [details](docs/roadmap/S5.md#s5-readiness-probe-rebuilds-its-http-client)
 - [x] S6 Cloudflare's login identity expires within seconds — symmetric 30 s broker clock skew and full 4 h local sessions/tokens decouple Email OTP from Cloudflare's ~5 s `identity_exp` (`cloudflare/cloudflared#1752`) [details](docs/roadmap/S6.md#s6-cloudflares-login-identity-expires-within-seconds)
+- [ ] S7 Relay test timed out once on Windows ARM — `a_fresh_tunnel_refused_after_connecting_is_replaced` reached its 20 s limit in one CI run [details](docs/roadmap/S7.md#s7-relay-test-timed-out-once-on-windows-arm)
 
 ## Library candidates
 

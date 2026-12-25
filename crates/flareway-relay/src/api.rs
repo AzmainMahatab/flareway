@@ -90,6 +90,14 @@ pub(crate) struct Page<T> {
     pub(crate) info: Option<ResultInfo>,
 }
 
+/// A refusal that a caller expects and handles.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Refusal {
+    pub(crate) status: StatusCode,
+    /// Cloudflare's own error code.
+    pub(crate) code: i64,
+}
+
 #[derive(Deserialize)]
 struct ApiMessage {
     #[serde(default)]
@@ -150,17 +158,17 @@ impl CloudflareApi {
         parse_page_envelope(operation, status, &body)
     }
 
-    /// Sends a lookup request where HTTP 404 carrying `absent_code` means the resource does not exist.
+    /// Like [`Self::send`], but the `expected` refusal answers `None`.
     pub(crate) async fn send_optional<T: DeserializeOwned>(
         &self,
         operation: &str,
         request: RequestBuilder,
-        absent_code: i64,
+        expected: Refusal,
     ) -> Result<Option<T>, ApiError> {
         let response = request.send().await?;
         let status = response.status();
         let body = response.text().await?;
-        parse_optional_envelope(operation, status, &body, absent_code)
+        parse_optional_envelope(operation, status, &body, expected)
     }
 
     /// Like [`Self::send`] for operations whose `result` carries nothing we use (it may even be `null`).
@@ -229,7 +237,7 @@ fn parse_optional_envelope<T: DeserializeOwned>(
     operation: &str,
     status: StatusCode,
     body: &str,
-    absent_code: i64,
+    expected: Refusal,
 ) -> Result<Option<T>, ApiError> {
     let envelope: Envelope<T> = serde_json::from_str(body).map_err(|_| ApiError::UnexpectedBody {
         operation: operation.to_owned(),
@@ -244,7 +252,7 @@ fn parse_optional_envelope<T: DeserializeOwned>(
         });
     }
     let errors = envelope.errors.as_deref().unwrap_or(&[]);
-    if status == StatusCode::NOT_FOUND && errors.iter().any(|e| e.code == absent_code) {
+    if status == expected.status && errors.iter().any(|e| e.code == expected.code) {
         return Ok(None);
     }
     Err(ApiError::Refused { operation: operation.to_owned(), status, details: describe(errors) })
@@ -287,16 +295,17 @@ mod tests {
     }
 
     #[test]
-    fn optional_envelope_treats_only_matching_not_found_code_as_absent() {
+    fn optional_envelope_treats_only_the_expected_refusal_as_absent() {
+        let expected = Refusal { status: StatusCode::NOT_FOUND, code: 10007 };
         let absent = r#"{"success":false,"errors":[{"code":10007,"message":"not found"}],"result":null}"#;
         assert_eq!(
-            parse_optional_envelope::<Subdomain>("get", StatusCode::NOT_FOUND, absent, 10007).expect("ok"),
+            parse_optional_envelope::<Subdomain>("get", StatusCode::NOT_FOUND, absent, expected).expect("ok"),
             None
         );
         let wrong_route = r#"{"success":false,"errors":[{"code":7003,"message":"Could not route"}],"result":null}"#;
-        assert!(parse_optional_envelope::<Subdomain>("get", StatusCode::NOT_FOUND, wrong_route, 10007).is_err());
+        assert!(parse_optional_envelope::<Subdomain>("get", StatusCode::NOT_FOUND, wrong_route, expected).is_err());
         let forbidden = r#"{"success":false,"errors":[{"code":10007,"message":"forbidden"}],"result":null}"#;
-        assert!(parse_optional_envelope::<Subdomain>("get", StatusCode::FORBIDDEN, forbidden, 10007).is_err());
+        assert!(parse_optional_envelope::<Subdomain>("get", StatusCode::FORBIDDEN, forbidden, expected).is_err());
     }
 
     #[test]

@@ -155,10 +155,28 @@ impl ResolvedAuth {
             || self.policy.is_some()
     }
 
-    /// Gives a protected tunnel behind a Worker its relay secret and removes it from any other; returns whether it
+    /// Refuses what the Durable Object relay cannot carry yet.
+    pub(super) fn check_backend(&self, routes: &RouteSet, backend: &RelayBackend) -> Result<()> {
+        let needs_pages = routes.has_http() || self.password.is_some() || self.passkeys.is_some();
+        if *backend == RelayBackend::DurableObject && needs_pages {
+            return Err(Error::InvalidConfig(
+                "the do-relay backend carries SSH and TCP only so far: remove HTTP routes and password or passkey \
+                 accounts, and protect it with a secret or an access policy"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Gives a tunnel behind a Worker its relay secret if it needs one and removes it otherwise; returns whether it
     /// changed.
     pub(super) fn prepare(&self, checkpoint: &mut RelayCheckpoint, backend: &RelayBackend) -> Result<bool> {
-        let needs_proof = self.is_protected() && !matches!(backend, RelayBackend::Zone(_));
+        let needs_proof = match backend {
+            RelayBackend::Zone(_) => false,
+            // Why always: the secret is also what lets this connector in.
+            RelayBackend::DurableObject => true,
+            RelayBackend::Auto | RelayBackend::Vpc | RelayBackend::Relay => self.is_protected(),
+        };
         match (needs_proof, checkpoint.relay_secret.is_some()) {
             (true, false) => checkpoint.relay_secret = Some(Secret::random()?),
             (false, true) => checkpoint.relay_secret = None,
@@ -195,7 +213,7 @@ impl ResolvedAuth {
             return Ok(inner);
         }
         let front = match (backend, &checkpoint.relay_secret) {
-            (RelayBackend::Zone(_), _) => Front::Edge,
+            (RelayBackend::Zone(_) | RelayBackend::DurableObject, _) => Front::Edge,
             (_, Some(proof)) => Front::Relay(proof.clone()),
             (_, None) => return Err(Error::InvalidConfig("a protected relay needs a relay secret".into())),
         };

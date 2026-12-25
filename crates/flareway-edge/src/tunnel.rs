@@ -28,6 +28,24 @@ pub enum Protocol {
     Quic,
 }
 
+/// What an established connection to Cloudflare speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionProtocol {
+    Http2,
+    Quic,
+    /// To a Durable Object, over port 443.
+    WebSocket,
+}
+
+impl From<Protocol> for ConnectionProtocol {
+    fn from(value: Protocol) -> Self {
+        match value {
+            Protocol::Http2 => Self::Http2,
+            Protocol::Quic => Self::Quic,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProtocolMode {
     #[default]
@@ -52,7 +70,7 @@ const BACKOFF_MAX_DOUBLINGS: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TunnelEvent {
-    Connected { conn_index: u8, location: String, edge: SocketAddr, protocol: Protocol },
+    Connected { conn_index: u8, location: String, edge: SocketAddr, protocol: ConnectionProtocol },
     Disconnected { conn_index: u8, error: String, retry_in: Duration },
     Unregistered { conn_index: u8 },
     Stopping,
@@ -557,7 +575,7 @@ mod tests {
         })
         .await
         .expect("fallback deadline");
-        assert_eq!(connected, Protocol::Http2);
+        assert_eq!(connected, ConnectionProtocol::Http2);
         stop.cancel();
         tokio::time::timeout(Duration::from_secs(45), running)
             .await

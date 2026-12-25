@@ -1,6 +1,7 @@
 //! Tunnel session driver: coordinates the edge supervisor, publish future, health tracker, and cancellation.
 
 use flareway_edge::EdgeError;
+use flareway_edge::object_relay::{self, ObjectRelayConfig};
 use flareway_edge::tunnel::{self, TunnelConfig, TunnelEvent};
 use futures_util::future::OptionFuture;
 use tokio::sync::mpsc;
@@ -57,6 +58,24 @@ where
     health.mark_connecting();
     let tunnel = tunnel::run(config, events_tx, stop.clone());
     drive(tunnel, events, health, stop, publish).await
+}
+
+/// Runs one connector of a Durable Object relay like [`run`]; the relay has to be deployed already.
+pub async fn run_object_relay<E, F, Fut>(
+    config: ObjectRelayConfig,
+    health: &HealthHandle,
+    shutdown: CancellationToken,
+    publish: F,
+) -> Result<(), SessionError<E>>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), E>>,
+{
+    let (events_tx, events) = mpsc::unbounded_channel();
+    let stop = shutdown.child_token();
+    health.mark_connecting();
+    let connector = object_relay::run(config, events_tx, stop.clone());
+    drive(connector, events, health, stop, publish).await
 }
 
 /// Pure session driver separating tunnel supervision from edge I/O for deterministic testing.
@@ -143,7 +162,7 @@ mod tests {
             conn_index: 0,
             location: "test".into(),
             edge: "127.0.0.1:7844".parse().expect("edge"),
-            protocol: flareway_edge::tunnel::Protocol::Quic,
+            protocol: flareway_edge::tunnel::ConnectionProtocol::Quic,
         }
     }
 

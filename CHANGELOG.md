@@ -7,9 +7,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `flareway serve --backend do-relay` carries SSH and TCP over port 443 through a Durable Object, for networks that block port 7844. Sessions survive dropped connections. In the library: `RelayBackend::DurableObject`. Clients need this version of flareway.
 - `flareway serve --hostname app.example.com` (`--backend zone`, `[relay] hostname`) serves at a name in your own Cloudflare zone through a permanent tunnel and a DNS record, without a Worker. `flareway cleanup` deletes both. In the library: `RelayBackend::Zone`, `ZoneHostname` and `cleanup_zone`.
 - Passkey login on `flareway serve`: `--auth-passkey-file` (`[auth] passkey_file`) and `flareway auth passkey invite|list|revoke`. In the library: `RelayTunnelBuilder::passkeys`, `PasskeyStore`, `PasskeyBook` and `passkey_invitation_url`.
-- Password login on every backend and on `flareway quick`: `--auth-password-file`, `--auth-basic` for WebDAV clients, `[auth] password_file` and `basic`, and `flareway auth hash-password`. In the library: `password` on both tunnel builders, `PasswordOptions`, `PasswordAccounts` and `PasswordHash`.
+- Password login on every backend except `do-relay`, and on `flareway quick`: `--auth-password-file`, `--auth-basic` for WebDAV clients, `[auth] password_file` and `basic`, and `flareway auth hash-password`. In the library: `password` on both tunnel builders, `PasswordOptions`, `PasswordAccounts` and `PasswordHash`.
 - `--login-lifetime` (`[auth] login_lifetime`, `login_lifetime` in the library) sets how long logins last.
 - `/.flareway/auth/logout` signs a browser out.
 - `flareway serve --backend auto|vpc|relay` (`[relay] backend` in the configuration file, `RelayTunnelBuilder::backend` in the library). `vpc` puts a permanent tunnel of the account behind the relay Worker through Workers VPC: no `trycloudflare.com` hostname, no Worker upload on restart, and server-sent events without buffering. `auto` is the default.
@@ -29,6 +30,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `TunnelEvent::Connected` carries a `ConnectionProtocol`, `ActiveProtocol` and `ProtocolSummary` have `WebSocket`, `BackendTunnel` has `DurableObject` and no longer `credentials`, and `CarrierSocket` runs over a `CarrierTransport`.
 - `RelayBackend` is no longer `Copy`, `RelayCheckpoint` has the field `zone_hostname`, and `CarrierGuardConfig` holds the shared secrets themselves. `verify_pop_header` takes a `SeenProofs` log.
 - `RelayCheckpoint` holds a `BackendTunnel`, quick or permanent, in place of `quick` and `deployed_hostname`. Saved state from earlier versions still loads.
 - `flareway status` has the columns `BACKEND` and `TUNNEL` in place of `QUICK HOSTNAME`; the JSON fields are `backend` and `tunnel`.
@@ -46,6 +48,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - Email OTP logins (HTTP sessions and CLI/embedded carrier tokens) now last the full four hours instead of expiring after ~5 seconds when Cloudflare's broker returns a near-immediate `identity_exp` (`cloudflare/cloudflared#1752`), and broker callback verification now allows symmetric 30-second clock skew on `exp` and `identity_exp` (matching `iat`/`nbf` and the relay Worker).
 - A revoked carrier session ends within two seconds even when the local origin or the remote client has stopped reading; it stayed open before.
+- `flareway proxy` exits when its session ends, also while `ssh` keeps its input open. Before, `ssh` hung after the server had gone.
 - Browser login errors no longer quote an invalid token response, which could contain the token.
 
 ## [0.1.0] - 2026-11-29

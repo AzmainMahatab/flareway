@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/flareway", "crates/flareway-auth", "crates/flareway-cli", "crates/flareway-edge", "crates/flareway-proto", "crates/flareway-protocol", "crates/flareway-relay"]
+members = ["crates/flareway", "crates/flareway-auth", "crates/flareway-cli", "crates/flareway-edge", "crates/flareway-link", "crates/flareway-proto", "crates/flareway-protocol", "crates/flareway-relay"]
 
 [workspace.package]
 version = "0.1.0"
@@ -43,6 +43,7 @@ fastrand = "2.5.0"
 flareway = { path = "crates/flareway" }
 flareway-auth = { path = "crates/flareway-auth", default-features = false }
 flareway-edge = { path = "crates/flareway-edge", default-features = false }
+flareway-link = { path = "crates/flareway-link" }
 flareway-proto = { path = "crates/flareway-proto" }
 flareway-protocol = { path = "crates/flareway-protocol" }
 flareway-relay = { path = "crates/flareway-relay", default-features = false }

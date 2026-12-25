@@ -9,8 +9,10 @@ use flareway_auth::flow::LoginLifetime;
 use flareway_auth::noise::NoisePrivateKey;
 use flareway_auth::{MailRule, Secret};
 use flareway_edge::EdgeError;
+use flareway_edge::credentials::TunnelCredentials;
 use flareway_edge::discovery::{EdgeEndpoint, IpVersion};
 use flareway_edge::ingress::Ingress;
+use flareway_edge::object_relay::ObjectRelayConfig;
 use flareway_edge::quick::{self, AuthMode, QuickTunnel};
 use flareway_edge::service::{PasskeyStore, PasswordOptions};
 use flareway_edge::tunnel::{ProtocolMode, TunnelConfig};
@@ -340,11 +342,12 @@ impl RelayTunnelBuilder {
         }
         self.auth.warn_about_gaps(&self.routes);
         let auth = self.auth.resolve(&self.routes)?;
+        auth.check_backend(&self.routes, &self.backend)?;
         let source = TunnelSource::new(network, relay, self.name, auth.mode(), self.backend)?;
         // Why boxed, as `acquire` below: nested, retried requests whose state would otherwise sit in every caller.
         let RelayUrl { url, hostname } = match &source.backend {
             RelayBackend::Zone(hostname) => RelayUrl::new(&format!("https://{hostname}"))?,
-            RelayBackend::Auto | RelayBackend::Vpc | RelayBackend::Relay => {
+            RelayBackend::Auto | RelayBackend::Vpc | RelayBackend::Relay | RelayBackend::DurableObject => {
                 Box::pin(resolve_relay_url(&source.relay, &source.name, &shutdown)).await?
             }
         };
@@ -353,6 +356,9 @@ impl RelayTunnelBuilder {
             .health
             .unwrap_or_else(|| HealthHandle::detached(HealthMeta::serve(source.name.as_str(), self.transport)));
         health.set_public_url(url.to_string());
+        if source.backend == RelayBackend::DurableObject {
+            health.expect_connections(1);
+        }
 
         let Acquired { mut checkpoint, reused } = Box::pin(source.acquire(&*self.store, &shutdown)).await?;
         let auth_changed = auth.prepare(&mut checkpoint, &source.backend)?;
@@ -393,6 +399,12 @@ impl RelayTunnelBuilder {
     }
 }
 
+/// What connects this process to its fixed address for one lifetime.
+pub(super) enum Connector {
+    Tunnel(TunnelConfig),
+    ObjectRelay(ObjectRelayConfig),
+}
+
 /// The quick-tunnel service and the edge, so that supervision can be tested without either.
 pub(super) trait TunnelNetwork: Send + Sync + 'static {
     fn provision(&self, mode: AuthMode) -> impl Future<Output = Result<QuickTunnel>> + Send;
@@ -400,7 +412,7 @@ pub(super) trait TunnelNetwork: Send + Sync + 'static {
     /// Serves one tunnel lifetime like [`session::run`].
     fn serve<F, Fut>(
         &self,
-        config: TunnelConfig,
+        connector: Connector,
         health: &HealthHandle,
         stop: CancellationToken,
         publish: F,
@@ -426,7 +438,7 @@ impl TunnelNetwork for CloudflareNetwork {
 
     async fn serve<F, Fut>(
         &self,
-        config: TunnelConfig,
+        connector: Connector,
         health: &HealthHandle,
         stop: CancellationToken,
         publish: F,
@@ -435,8 +447,13 @@ impl TunnelNetwork for CloudflareNetwork {
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
     {
-        let config = TunnelConfig { edge: self.edge.clone(), ..config };
-        session::run(config, health, stop, publish).await
+        match connector {
+            Connector::Tunnel(config) => {
+                let config = TunnelConfig { edge: self.edge.clone(), ..config };
+                session::run(config, health, stop, publish).await
+            }
+            Connector::ObjectRelay(config) => session::run_object_relay(config, health, stop, publish).await,
+        }
     }
 }
 
@@ -470,6 +487,9 @@ impl<N: TunnelNetwork> RelaySupervisor<N> {
         while !stop.is_cancelled() {
             match self.serve_tunnel(&checkpoint, &mut ready_tx, &mut requests, stop).await {
                 Ok(()) => break,
+                Err(SessionError::Tunnel { source: EdgeError::Replaced, .. }) => {
+                    return Err(Error::TunnelTakenOver { name: self.source.name.to_string() });
+                }
                 Err(SessionError::Tunnel { source, connected }) if !source.is_retryable() && (reused || connected) => {
                     let mut checkpoint = checkpoint.lock().await;
                     warn!(%source, tunnel = %checkpoint.tunnel, "tunnel refused permanently; provisioning a replacement");
@@ -506,21 +526,25 @@ impl<N: TunnelNetwork> RelaySupervisor<N> {
         requests: &mut PolicyRequests,
         stop: &CancellationToken,
     ) -> Result<(), SessionError> {
-        let (credentials, ingress) = {
-            let checkpoint = checkpoint.lock().await;
-            (checkpoint.tunnel.credentials().clone(), self.build_ingress(&checkpoint).map_err(SessionError::Setup)?)
-        };
-        // Why the relay's name: the tunnel behind it can be replaced, and users only know the relay.
-        let config = self.transport.tunnel_config(credentials, ingress, self.hostname.as_str());
+        // Why first with a Durable Object: the connector connects to the Worker itself.
+        if self.source.backend == RelayBackend::DurableObject {
+            let publishing = async { self.publish(&mut *checkpoint.lock().await).await };
+            if session::unless_cancelled(stop, publishing).await.map_err(SessionError::Publish)?.is_none() {
+                return Ok(());
+            }
+        }
+        let connector = self.connector(&*checkpoint.lock().await).map_err(SessionError::Setup)?;
         let deployed = Notify::new();
         self.health.reset_for_reconnect();
-        let session = self.source.network.serve(config, &self.health, stop.clone(), || async {
+        let session = self.source.network.serve(connector, &self.health, stop.clone(), || async {
             self.publish(&mut *checkpoint.lock().await).await?;
             deployed.notify_one();
             if let Some(deadline) = self.ready_deadline {
                 let lookup = match self.source.backend {
                     RelayBackend::Zone(_) => Lookup::Cloudflare,
-                    RelayBackend::Auto | RelayBackend::Vpc | RelayBackend::Relay => Lookup::System,
+                    RelayBackend::Auto | RelayBackend::Vpc | RelayBackend::Relay | RelayBackend::DurableObject => {
+                        Lookup::System
+                    }
                 };
                 wait_until_ready(&self.hostname, lookup, deadline).await?;
             }
@@ -558,7 +582,7 @@ impl<N: TunnelNetwork> RelaySupervisor<N> {
     async fn publish(&self, checkpoint: &mut RelayCheckpoint) -> Result<()> {
         match &self.source.backend {
             RelayBackend::Zone(hostname) => self.update_dns(hostname, checkpoint).await,
-            RelayBackend::Auto | RelayBackend::Vpc | RelayBackend::Relay => {
+            RelayBackend::Auto | RelayBackend::Vpc | RelayBackend::Relay | RelayBackend::DurableObject => {
                 self.remove_former_record(checkpoint, None).await?;
                 self.update_worker(checkpoint).await
             }
@@ -567,7 +591,9 @@ impl<N: TunnelNetwork> RelaySupervisor<N> {
 
     /// Points `hostname` at the tunnel, and deletes the record of the hostname used before.
     async fn update_dns(&self, hostname: &ZoneHostname, checkpoint: &mut RelayCheckpoint) -> Result<()> {
-        let tunnel = checkpoint.tunnel.credentials().tunnel_id;
+        let BackendTunnel::Named(TunnelCredentials { tunnel_id: tunnel, .. }) = checkpoint.tunnel else {
+            unreachable!("invariant: the zone backend only acquires permanent tunnels")
+        };
         let fingerprint = format!("{hostname} {tunnel}");
         if checkpoint.deployed_fingerprint.as_ref() == Some(&fingerprint) {
             return Ok(());
@@ -629,6 +655,28 @@ impl<N: TunnelNetwork> RelaySupervisor<N> {
         self.store.save(&next)?;
         *checkpoint = next;
         Ok(())
+    }
+
+    /// What serves the checkpoint's tunnel.
+    fn connector(&self, checkpoint: &RelayCheckpoint) -> Result<Connector> {
+        let ingress = self.build_ingress(checkpoint)?;
+        // Why the relay's name: the tunnel behind it can be replaced, and users only know the relay.
+        let hostname = self.hostname.as_str();
+        let credentials = match &checkpoint.tunnel {
+            BackendTunnel::Quick(quick) => &quick.credentials,
+            BackendTunnel::Named(credentials) => credentials,
+            BackendTunnel::DurableObject {} => {
+                let secret = checkpoint.relay_secret.clone();
+                return Ok(Connector::ObjectRelay(ObjectRelayConfig {
+                    url: self.url.clone(),
+                    secret: secret.expect("invariant: `prepare` gave the Durable Object relay its secret"),
+                    ingress,
+                    hostname: hostname.into(),
+                    tls: None,
+                }));
+            }
+        };
+        Ok(Connector::Tunnel(self.transport.tunnel_config(credentials.clone(), ingress, hostname)))
     }
 
     fn relay_settings(&self, checkpoint: &RelayCheckpoint) -> Result<RelaySettings> {

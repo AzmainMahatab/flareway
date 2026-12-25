@@ -47,6 +47,8 @@ pub const CLIENT_JTI_HEADER: &str = "x-flareway-client-jti";
 pub const CLIENT_KID_HEADER: &str = "x-flareway-client-kid";
 pub const CLIENT_IAT_HEADER: &str = "x-flareway-client-iat";
 pub const CLIENT_IP_HEADER: &str = "x-flareway-client-ip";
+/// Asks a relay for a link that survives lost connections, and carries the ticket to dial it again.
+pub const LINK_HEADER: &str = "x-flareway-link";
 
 /// Relay and carrier authentication headers that must never reach proxied local origins.
 pub const STRIPPED_ORIGIN_HEADERS: &[&str] = &[
@@ -60,6 +62,7 @@ pub const STRIPPED_ORIGIN_HEADERS: &[&str] = &[
     CLIENT_JTI_HEADER,
     CLIENT_KID_HEADER,
     CLIENT_IAT_HEADER,
+    LINK_HEADER,
 ];
 
 #[derive(Debug, thiserror::Error)]
