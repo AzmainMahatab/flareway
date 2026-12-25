@@ -6,10 +6,11 @@
 
 Chrome's own `WebAuthn` code runs, with a virtual authenticator in place of a fingerprint reader. Chrome is started
 headless with an empty profile. Each backend creates one `flareway-test-` Worker (and `vpc` one tunnel) and deletes them with
-`flareway cleanup`, also after a failure.
+`flareway cleanup`, also after a failure. With `--domain`, only `zone` runs: it creates one tunnel and one DNS record at a
+random `flareway-test-` name in that domain, and deletes both.
 
 Usage: uv run tools/live_passkey.py --token-file PATH_TO_TOKEN_FILE --flareway PATH_TO_BINARY [--backend NAME ...]
-    [--screenshots DIRECTORY]
+    [--domain ZONE] [--screenshots DIRECTORY]
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ import httpx
 from live_password import (
     FRONT_PAGE,
     RESOLVE_DEADLINE,
+    address_options,
     answer_with_head,
     check,
     echo,
@@ -253,7 +255,8 @@ async def run(backend: str, args: argparse.Namespace, state: Path) -> None:
         "--auth-passkey-file",
         str(command.passkeys),
     ]
-    serve = [*command.binary, "serve", "--name", worker, "--backend", backend, *options]
+    address = address_options(backend, worker, args.domain)
+    serve = [*command.binary, "serve", "--name", worker, *address, *options]
     try:
         async with (
             running(serve, env, re.compile(r"HTTP: (https://\S+)")) as announced,
@@ -289,7 +292,8 @@ def main() -> None:
     )
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--flareway", type=Path, required=True)
-    parser.add_argument("--backend", choices=BACKENDS, action="append")
+    parser.add_argument("--backend", choices=(*BACKENDS, "zone"), action="append")
+    parser.add_argument("--domain", help="a zone of the account, for the zone backend")
     parser.add_argument("--screenshots", type=Path)
     args = parser.parse_args()
     logging.basicConfig(
@@ -297,7 +301,7 @@ def main() -> None:
     )
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
-    for backend in args.backend or BACKENDS:
+    for backend in args.backend or (("zone",) if args.domain else BACKENDS):
         LOGGER.info("backend %s", backend)
         with tempfile.TemporaryDirectory(prefix="flareway-passkey-") as state:
             asyncio.run(run(backend, args, Path(state)))

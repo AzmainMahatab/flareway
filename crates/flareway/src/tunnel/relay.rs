@@ -16,13 +16,14 @@ use flareway_edge::service::{PasskeyStore, PasswordOptions};
 use flareway_edge::tunnel::{ProtocolMode, TunnelConfig};
 use flareway_relay::api::{ApiError, CloudflareApi, Credentials};
 use flareway_relay::worker::{Relay, RelaySettings, WorkerName, relay_url};
+use flareway_relay::zone::ZoneHostname;
 use http::Uri;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use super::backend::{Acquired, BackendTunnel, RelayBackend, TunnelSource};
+use super::backend::{Acquired, BackendTunnel, RelayBackend, TunnelSource, zone_error};
 use super::live_policy::{LivePolicy, PolicyRequests};
 use super::relay_auth::{RelayAuth, ResolvedAuth};
 use super::{E2eOption, TunnelHandle, await_ready, default_http_client};
@@ -45,13 +46,16 @@ pub struct RelayCheckpoint {
     /// Identifies the deployment that points the Worker at `tunnel`; `None` until there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployed_fingerprint: Option<String>,
+    /// The hostname whose DNS record leads to this tunnel, with [`RelayBackend::Zone`]. Kept until the record is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_hostname: Option<ZoneHostname>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e2e_key: Option<NoisePrivateKey>,
 }
 
 impl RelayCheckpoint {
     pub(super) const fn new(tunnel: BackendTunnel) -> Self {
-        Self { tunnel, relay_secret: None, deployed_fingerprint: None, e2e_key: None }
+        Self { tunnel, relay_secret: None, deployed_fingerprint: None, zone_hostname: None, e2e_key: None }
     }
 
     /// The same relay with another tunnel, which its Worker does not know yet.
@@ -59,7 +63,7 @@ impl RelayCheckpoint {
         Self { tunnel, deployed_fingerprint: None, ..self }
     }
 
-    /// Whether the Worker was deployed for this tunnel.
+    /// Whether the fixed address was pointed at this tunnel.
     #[must_use]
     pub const fn is_deployed(&self) -> bool {
         self.deployed_fingerprint.is_some()
@@ -89,7 +93,8 @@ impl CredentialStore for MemoryCredentialStore {
     }
 }
 
-/// Builder for a fixed `https://<name>.<account-subdomain>.workers.dev` relay tunnel.
+/// Builder for a tunnel with a fixed address: `https://<name>.<account-subdomain>.workers.dev`, or a hostname in a zone
+/// of the account with [`RelayBackend::Zone`].
 pub struct RelayTunnelBuilder {
     credentials: Credentials,
     name: WorkerName,
@@ -241,9 +246,9 @@ impl RelayTunnelBuilder {
         self
     }
 
-    /// Chooses how the Worker reaches this connector.
+    /// Chooses how the fixed address reaches this connector.
     #[must_use]
-    pub const fn backend(mut self, backend: RelayBackend) -> Self {
+    pub fn backend(mut self, backend: RelayBackend) -> Self {
         self.backend = backend;
         self
     }
@@ -337,7 +342,12 @@ impl RelayTunnelBuilder {
         let auth = self.auth.resolve(&self.routes)?;
         let source = TunnelSource::new(network, relay, self.name, auth.mode(), self.backend)?;
         // Why boxed, as `acquire` below: nested, retried requests whose state would otherwise sit in every caller.
-        let RelayUrl { url, hostname } = Box::pin(resolve_relay_url(&source.relay, &source.name, &shutdown)).await?;
+        let RelayUrl { url, hostname } = match &source.backend {
+            RelayBackend::Zone(hostname) => RelayUrl::new(&format!("https://{hostname}"))?,
+            RelayBackend::Auto | RelayBackend::Vpc | RelayBackend::Relay => {
+                Box::pin(resolve_relay_url(&source.relay, &source.name, &shutdown)).await?
+            }
+        };
 
         let health = self
             .health
@@ -345,7 +355,7 @@ impl RelayTunnelBuilder {
         health.set_public_url(url.to_string());
 
         let Acquired { mut checkpoint, reused } = Box::pin(source.acquire(&*self.store, &shutdown)).await?;
-        let auth_changed = auth.prepare(&mut checkpoint)?;
+        let auth_changed = auth.prepare(&mut checkpoint, &source.backend)?;
         let (e2e_key, e2e_changed) = resolve_e2e_key(self.e2e, &mut checkpoint)?;
         if auth_changed || e2e_changed {
             self.store.save(&checkpoint)?;
@@ -505,10 +515,14 @@ impl<N: TunnelNetwork> RelaySupervisor<N> {
         let deployed = Notify::new();
         self.health.reset_for_reconnect();
         let session = self.source.network.serve(config, &self.health, stop.clone(), || async {
-            self.update_worker(&mut *checkpoint.lock().await).await?;
+            self.publish(&mut *checkpoint.lock().await).await?;
             deployed.notify_one();
             if let Some(deadline) = self.ready_deadline {
-                wait_until_ready(&self.hostname, Lookup::System, deadline).await?;
+                let lookup = match self.source.backend {
+                    RelayBackend::Zone(_) => Lookup::Cloudflare,
+                    RelayBackend::Auto | RelayBackend::Vpc | RelayBackend::Relay => Lookup::System,
+                };
+                wait_until_ready(&self.hostname, lookup, deadline).await?;
             }
             if let Some(tx) = ready_tx.take() {
                 // Why: a caller that dropped its start future no longer needs the signal.
@@ -522,7 +536,7 @@ impl<N: TunnelNetwork> RelaySupervisor<N> {
                 deployed.notified().await;
                 loop {
                     requests.next().await;
-                    let outcome = self.update_worker(&mut *checkpoint.lock().await).await;
+                    let outcome = self.publish(&mut *checkpoint.lock().await).await;
                     requests.answer(outcome);
                 }
             };
@@ -538,6 +552,63 @@ impl<N: TunnelNetwork> RelaySupervisor<N> {
             outcome = session => outcome,
             never = updates_until_stop => match never {},
         }
+    }
+
+    /// Makes the fixed address lead to the tunnel with the current settings, unless it does already.
+    async fn publish(&self, checkpoint: &mut RelayCheckpoint) -> Result<()> {
+        match &self.source.backend {
+            RelayBackend::Zone(hostname) => self.update_dns(hostname, checkpoint).await,
+            RelayBackend::Auto | RelayBackend::Vpc | RelayBackend::Relay => {
+                self.remove_former_record(checkpoint, None).await?;
+                self.update_worker(checkpoint).await
+            }
+        }
+    }
+
+    /// Points `hostname` at the tunnel, and deletes the record of the hostname used before.
+    async fn update_dns(&self, hostname: &ZoneHostname, checkpoint: &mut RelayCheckpoint) -> Result<()> {
+        let tunnel = checkpoint.tunnel.credentials().tunnel_id;
+        let fingerprint = format!("{hostname} {tunnel}");
+        if checkpoint.deployed_fingerprint.as_ref() == Some(&fingerprint) {
+            return Ok(());
+        }
+        self.remove_former_record(checkpoint, Some(hostname)).await?;
+        let (dns, name) = (self.source.relay.dns(), &self.source.name);
+        // Why before the record exists: a crash in between must not leave a record that cleanup does not know.
+        let next =
+            RelayCheckpoint { zone_hostname: Some(hostname.clone()), deployed_fingerprint: None, ..checkpoint.clone() };
+        self.store.save(&next)?;
+        *checkpoint = next;
+        retry::transient("updating the DNS record", ApiError::is_transient, || dns.point(hostname, name, tunnel))
+            .await
+            .map_err(zone_error)?;
+        info!(%hostname, %tunnel, "DNS record points at the tunnel");
+        let next = RelayCheckpoint { deployed_fingerprint: Some(fingerprint), ..checkpoint.clone() };
+        self.store.save(&next)?;
+        *checkpoint = next;
+        Ok(())
+    }
+
+    /// Deletes the DNS record of an earlier run, unless this run uses the same hostname.
+    async fn remove_former_record(
+        &self,
+        checkpoint: &mut RelayCheckpoint,
+        current: Option<&ZoneHostname>,
+    ) -> Result<()> {
+        let Some(former) = checkpoint.zone_hostname.clone().filter(|former| Some(former) != current) else {
+            return Ok(());
+        };
+        let dns = self.source.relay.dns();
+        retry::transient("deleting the former DNS record", ApiError::is_transient, || {
+            dns.remove(&former, &self.source.name)
+        })
+        .await
+        .map_err(zone_error)?;
+        info!(hostname = %former, "the DNS record of an earlier run was deleted");
+        let next = RelayCheckpoint { zone_hostname: None, ..checkpoint.clone() };
+        self.store.save(&next)?;
+        *checkpoint = next;
+        Ok(())
     }
 
     /// Deploys the Worker if its target or settings differ from the last deployment.
@@ -567,7 +638,7 @@ impl<N: TunnelNetwork> RelaySupervisor<N> {
     fn build_ingress(&self, checkpoint: &RelayCheckpoint) -> Result<Ingress> {
         let sessions = self.policy.sessions();
         let inner = self.routes.build_ingress(Some(sessions), self.e2e_key.as_ref())?;
-        self.auth.guard(inner, checkpoint, &self.url, sessions)
+        self.auth.guard(inner, checkpoint, &self.source.backend, &self.url, sessions)
     }
 }
 
@@ -580,14 +651,20 @@ struct RelayUrl {
     hostname: String,
 }
 
+impl RelayUrl {
+    fn new(text: &str) -> Result<Self> {
+        let url: Uri = text.parse().map_err(|_| Error::InvalidConfig(format!("invalid public URL: {text}")))?;
+        let hostname =
+            url.host().ok_or_else(|| Error::InvalidConfig(format!("public URL {url} has no host")))?.to_owned();
+        Ok(Self { url, hostname })
+    }
+}
+
 async fn resolve_relay_url(relay: &Relay, name: &WorkerName, shutdown: &CancellationToken) -> Result<RelayUrl> {
     let lookup =
         retry::transient("checking the Cloudflare account", ApiError::is_transient, || relay.account_subdomain());
     let subdomain = session::unless_cancelled(shutdown, lookup).await?.ok_or(Error::Cancelled)?;
-    let text = relay_url(name, &subdomain);
-    let url: Uri = text.parse().map_err(|_| Error::InvalidConfig(format!("invalid relay URL: {text}")))?;
-    let hostname = url.host().ok_or_else(|| Error::InvalidConfig(format!("relay URL {url} has no host")))?.to_owned();
-    Ok(RelayUrl { url, hostname })
+    RelayUrl::new(&relay_url(name, &subdomain))
 }
 
 /// The Noise key to serve with, and whether a newly generated one was added to `checkpoint`.

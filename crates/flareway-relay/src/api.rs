@@ -13,6 +13,10 @@ const MAX_ERROR_BODY_CHARS: usize = 300;
 pub enum ApiError {
     #[error("Worker {0} is not tagged as owned by flareway; refusing to modify it")]
     UnmanagedWorker(String),
+    #[error("no active zone of this account holds {0}, or the token lacks Zone: Read for it")]
+    NoZone(String),
+    #[error("{0} already has a DNS record that flareway did not create for this tunnel; refusing to change it")]
+    UnmanagedRecord(String),
     #[error("Cloudflare API request failed: {0}")]
     Transport(#[from] reqwest::Error),
     #[error("Cloudflare API {operation} failed (HTTP {status}): {details}")]
@@ -31,7 +35,7 @@ impl ApiError {
             Self::Refused { status, .. } | Self::UnexpectedBody { status, .. } => {
                 *status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
             }
-            Self::UnmanagedWorker(_) => false,
+            Self::UnmanagedWorker(_) | Self::NoZone(_) | Self::UnmanagedRecord(_) => false,
         }
     }
 
@@ -114,8 +118,12 @@ impl CloudflareApi {
 
     /// A request to `/accounts/{account}/{path}`, authenticated.
     pub(crate) fn account_request(&self, method: Method, path: &str) -> RequestBuilder {
-        let url = format!("{}/accounts/{}/{path}", self.base, self.credentials.account_id);
-        self.http.request(method, url).bearer_auth(&self.credentials.api_token)
+        self.request(method, &format!("accounts/{}/{path}", self.credentials.account_id))
+    }
+
+    /// A request to `/{path}`, authenticated.
+    pub(crate) fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.http.request(method, format!("{}/{path}", self.base)).bearer_auth(&self.credentials.api_token)
     }
 
     /// Sends a request and unwraps the `{success, errors, result}` envelope.

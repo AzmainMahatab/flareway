@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Args, ValueEnum};
 use flareway::health::{HealthPhase, HealthSnapshot};
-use flareway::{CredentialStore, Error, RelayBackend, RelayCheckpoint, RelayTunnelBuilder, TunnelHandle};
+use flareway::{CredentialStore, Error, RelayBackend, RelayCheckpoint, RelayTunnelBuilder, TunnelHandle, ZoneHostname};
 use flareway_auth::carrier::AccessPolicy;
 use flareway_auth::noise::NoisePrivateKey;
 use flareway_relay::api::Credentials;
@@ -19,7 +19,7 @@ const POLICY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 use crate::account::{AccountArgs, ServeAccountArgs};
 use crate::auth_options::{AuthArgs, AuthConfig, PasswordArgs};
-use crate::config::{self, ServeConfig};
+use crate::config::{self, RelayConfigSection, ServeConfig};
 use crate::expose::ExposeArgs;
 use crate::health::{HealthArgs, HealthMeta, HealthReporter};
 use crate::logging::LoggingArgs;
@@ -38,16 +38,29 @@ pub enum BackendArg {
     Vpc,
     /// A quick tunnel at trycloudflare.com, replaced whenever it expires. Workers Scripts: Edit is enough.
     Relay,
+    /// A permanent tunnel at `--hostname`, a name in a domain of your own, without a Worker. The token needs Cloudflare
+    /// Tunnel: Edit, and Zone: Read and DNS: Edit for that domain.
+    Zone,
 }
 
-impl From<BackendArg> for RelayBackend {
-    fn from(value: BackendArg) -> Self {
-        match value {
-            BackendArg::Auto => Self::Auto,
-            BackendArg::Vpc => Self::Vpc,
-            BackendArg::Relay => Self::Relay,
+/// Combines the command line with the configuration file; a hostname alone asks for the `zone` backend.
+fn resolve_backend(
+    backend: Option<BackendArg>,
+    hostname: Option<ZoneHostname>,
+    config: RelayConfigSection,
+) -> anyhow::Result<RelayBackend> {
+    let implied = |hostname: &Option<ZoneHostname>| hostname.as_ref().map(|_| BackendArg::Zone);
+    let chosen = backend.or_else(|| implied(&hostname)).or(config.backend).or_else(|| implied(&config.hostname));
+    let chosen = chosen.unwrap_or_default();
+    anyhow::ensure!(hostname.is_none() || chosen == BackendArg::Zone, "--hostname needs --backend zone");
+    Ok(match chosen {
+        BackendArg::Auto => RelayBackend::Auto,
+        BackendArg::Vpc => RelayBackend::Vpc,
+        BackendArg::Relay => RelayBackend::Relay,
+        BackendArg::Zone => {
+            RelayBackend::Zone(hostname.or(config.hostname).context("the zone backend needs --hostname")?)
         }
-    }
+    })
 }
 
 #[derive(Args, Default)]
@@ -58,12 +71,16 @@ pub struct ServeArgs {
     /// Override the state root directory (used by background service definitions).
     #[arg(long, hide = true, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
-    /// Relay Worker name; the fixed URL becomes `https://NAME.<account-subdomain>.workers.dev`.
+    /// Name of the tunnel and its relay Worker; the fixed URL becomes `https://NAME.<account-subdomain>.workers.dev`,
+    /// except with `--hostname`.
     #[arg(long)]
     name: Option<WorkerName>,
-    /// How the relay Worker reaches this connector.
+    /// How the fixed URL reaches this connector.
     #[arg(long, value_enum)]
     backend: Option<BackendArg>,
+    /// Serve at this name in a domain of your own, such as app.example.com. Implies `--backend zone`.
+    #[arg(long, value_name = "FQDN")]
+    hostname: Option<ZoneHostname>,
     #[command(flatten)]
     expose: ExposeArgs,
     #[command(flatten)]
@@ -133,7 +150,7 @@ fn resolve_with_config(
 ) -> anyhow::Result<(ResolvedServe, LoggingArgs)> {
     let cfg = config.unwrap_or_default();
     let name = args.name.or(cfg.name).context("provide --name on the command line or name in config")?;
-    let backend = args.backend.or(cfg.relay.backend).unwrap_or_default().into();
+    let backend = resolve_backend(args.backend, args.hostname, cfg.relay)?;
     let account = args.account.resolve(cfg.account_id, cfg.api_token_file)?;
 
     let (http, http_strip) =
@@ -482,6 +499,7 @@ mod tests {
                 tunnel: tunnel.clone(),
                 relay_secret: Some(secret.clone()),
                 deployed_fingerprint: Some("fingerprint".into()),
+                zone_hostname: Some("app.example.com".parse().expect("hostname")),
                 e2e_key: Some(key.clone()),
             })
             .expect("save");
@@ -490,6 +508,7 @@ mod tests {
         assert_eq!(saved.tunnel, tunnel);
         assert!(saved.relay_secret.is_some_and(|saved| saved.matches(secret.expose())));
         assert_eq!(saved.deployed_fingerprint.as_deref(), Some("fingerprint"));
+        assert_eq!(saved.zone_hostname.map(|name| name.to_string()).as_deref(), Some("app.example.com"));
         assert_eq!(saved.e2e_key.map(|saved| saved.public_key()), Some(key.public_key()));
 
         std::fs::write(
@@ -535,6 +554,25 @@ log_retain = 9
 addr = 20241
 file = "./serve-health.json"
 "#;
+
+    #[test]
+    fn a_hostname_selects_the_zone_backend_and_the_command_line_wins() {
+        let host = |name: &str| Some(name.parse::<ZoneHostname>().expect("hostname"));
+        let at = |name: &str| RelayBackend::Zone(name.parse().expect("hostname"));
+        let config = |backend, hostname| RelayConfigSection { backend, hostname };
+        for (backend, hostname, config, expected) in [
+            (None, None, config(None, None), RelayBackend::Auto),
+            (None, host("a.example.com"), config(None, None), at("a.example.com")),
+            (None, host("a.example.com"), config(Some(BackendArg::Vpc), None), at("a.example.com")),
+            (None, None, config(None, host("b.example.com")), at("b.example.com")),
+            (None, host("a.example.com"), config(Some(BackendArg::Zone), host("b.example.com")), at("a.example.com")),
+            (Some(BackendArg::Relay), None, config(None, host("b.example.com")), RelayBackend::Relay),
+        ] {
+            assert_eq!(resolve_backend(backend, hostname, config).expect("resolves"), expected);
+        }
+        assert!(resolve_backend(Some(BackendArg::Vpc), host("a.example.com"), config(None, None)).is_err());
+        assert!(resolve_backend(Some(BackendArg::Zone), None, config(None, None)).is_err());
+    }
 
     #[test]
     fn resolve_applies_config_defaults() {

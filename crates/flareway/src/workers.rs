@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use flareway_relay::api::{ApiError, CloudflareApi, Credentials};
 use flareway_relay::worker::Relay;
 pub use flareway_relay::worker::{DeployedWorker, OwnershipCheck, WorkerName};
+pub use flareway_relay::zone::ZoneHostname;
 
 use tracing::debug;
 use uuid::Uuid;
@@ -12,12 +13,12 @@ use uuid::Uuid;
 use crate::error::Result;
 use crate::retry;
 
-/// What [`cleanup_worker`] found and did. Either way the account no longer has the Worker or its tunnel.
+/// What [`cleanup_worker`] or [`cleanup_zone`] found and did. Either way the account no longer has what it deletes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cleanup {
-    /// The Worker or its tunnel existed and is now gone.
+    /// The Worker, DNS record or tunnel existed and is now gone.
     Deleted,
-    /// The account had neither.
+    /// The account had none of them.
     AlreadyAbsent,
 }
 
@@ -46,6 +47,35 @@ pub async fn cleanup_worker(
     check: OwnershipCheck,
 ) -> Result<Cleanup> {
     cleanup(&Relay::new(CloudflareApi::new(http, credentials)), name, check).await
+}
+
+/// Deletes the DNS record that flareway created at `hostname` for the tunnel `name`, and that tunnel, retrying
+/// transient Cloudflare failures. Repeating a cleanup succeeds.
+///
+/// A record that flareway did not create for this tunnel is left alone. Stop a connector still serving the tunnel first.
+///
+/// `http` should carry a request timeout; [`crate::default_http_client`] has one.
+pub async fn cleanup_zone(
+    http: reqwest::Client,
+    credentials: Credentials,
+    name: &WorkerName,
+    hostname: &ZoneHostname,
+) -> Result<Cleanup> {
+    remove_zone(&Relay::new(CloudflareApi::new(http, credentials)), name, hostname).await
+}
+
+async fn remove_zone(relay: &Relay, name: &WorkerName, hostname: &ZoneHostname) -> Result<Cleanup> {
+    // Why remembered across attempts: see `cleanup`.
+    let found = AtomicBool::new(false);
+    let dns = relay.dns();
+    retry::transient("deleting the DNS record and tunnel", ApiError::is_transient, || async {
+        found.fetch_or(dns.remove(hostname, name).await?, Ordering::Relaxed);
+        let Some(tunnel) = relay.find_tunnel(name).await? else { return Ok(()) };
+        found.store(true, Ordering::Relaxed);
+        relay.delete_tunnel(tunnel).await
+    })
+    .await?;
+    Ok(if found.into_inner() { Cleanup::Deleted } else { Cleanup::AlreadyAbsent })
 }
 
 async fn list(relay: &Relay) -> Result<Vec<DeployedWorker>> {
@@ -276,6 +306,31 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("HTTP 400") && text.contains("still referenced (10064)"), "{text}");
         assert_eq!(cloudflare.requests().await, [GET_BOX, FIND_TUNNEL, DELETE_BOX]);
+    }
+
+    #[tokio::test]
+    async fn zone_cleanup_deletes_the_tunnel_and_only_the_record_made_for_it() {
+        const ZONES: &str = "GET /client/v4/zones?name=example.com&account.id=acct&status=active HTTP/1.1";
+        const RECORDS: &str = "GET /client/v4/zones/z1/dns_records?name=example.com HTTP/1.1";
+        const DELETE_RECORD: &str = "DELETE /client/v4/zones/z1/dns_records/r1 HTTP/1.1";
+        let zone = r#"{"success":true,"errors":[],"result":[{"id":"z1","name":"example.com"}]}"#;
+        let ours = r#"{"success":true,"errors":[],"result":[
+            {"id":"t1","type":"TXT","content":"note","comment":null},
+            {"id":"r1","type":"CNAME","content":"x.cfargotunnel.com","proxied":true,"comment":"Managed by flareway (box)"}]}"#;
+        let foreign = r#"{"success":true,"errors":[],"result":[
+            {"id":"r1","type":"CNAME","content":"x.cfargotunnel.com","proxied":true,"comment":"Managed by flareway (other)"}]}"#;
+        let ok = |body| Reply::Json(200, body);
+        for (records, replies, expected) in [
+            (ours, vec![ok(DELETED), ok(TUNNEL), ok(DELETED)], vec![DELETE_RECORD, FIND_TUNNEL, DELETE_TUNNEL]),
+            (foreign, vec![ok(TUNNEL), ok(DELETED)], vec![FIND_TUNNEL, DELETE_TUNNEL]),
+        ] {
+            let script = [ok(zone), ok(records)].into_iter().chain(replies).collect();
+            let cloudflare = FakeCloudflare::start(script).await;
+            let hostname = "example.com".parse().expect("hostname");
+            let outcome = remove_zone(&cloudflare.relay, &box_name(), &hostname).await.expect("deleted");
+            assert_eq!(outcome, Cleanup::Deleted);
+            assert_eq!(cloudflare.requests().await, [vec![ZONES, RECORDS], expected].concat());
+        }
     }
 
     // The paused clock skips the retry delays.

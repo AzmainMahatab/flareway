@@ -33,7 +33,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum Lookup {
     /// The system resolver; right for names that already exist, such as `*.workers.dev`.
     System,
-    /// Ask Cloudflare's resolvers directly. A brand-new quick hostname must not be looked up through the OS first:
+    /// Ask Cloudflare's resolvers directly. A brand-new hostname must not be looked up through the OS first:
     /// Windows caches the early NXDOMAIN and keeps failing after the name exists.
     Cloudflare,
 }
@@ -89,9 +89,11 @@ fn probe_client(lookup: Lookup) -> Result<reqwest::Client> {
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(0);
     if matches!(lookup, Lookup::Cloudflare) {
-        let resolver =
-            Resolver::builder_with_config(ResolverConfig::udp_and_tcp(&CLOUDFLARE), TokioRuntimeProvider::default())
-                .build()?;
+        let mut resolver =
+            Resolver::builder_with_config(ResolverConfig::udp_and_tcp(&CLOUDFLARE), TokioRuntimeProvider::default());
+        // Why: a new DNS record took 9-14 s to appear in live tests, and a remembered miss would outlast that.
+        resolver.options_mut().negative_max_ttl = Some(Duration::ZERO);
+        let resolver = resolver.build()?;
         client = client.dns_resolver(Arc::new(CloudflareDns(resolver)));
     }
     Ok(client.build()?)

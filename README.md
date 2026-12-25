@@ -133,6 +133,20 @@ flareway serve --name app --http unix:/run/gunicorn.sock
 - The URL is printed once it reliably reaches the connector.
 - While the connector is stopped, the URL shows a "Tunnel offline" page.
 
+### In your own domain
+
+If you have a domain on Cloudflare DNS, `--hostname` serves there directly, without a Worker and its limit of 100,000
+requests per day:
+
+```sh
+flareway serve --name mybox --hostname app.example.com --http 8080 --ssh 22
+```
+
+The token needs **Cloudflare Tunnel: Edit** for the account, and **Zone: Read** and **DNS: Edit** for the domain. flareway
+creates the DNS record and changes no record that it did not create. Email login does not work here; use a password or
+passkeys. Cloudflare's free certificate covers `app.example.com`, but not `a.b.example.com`. While the connector is
+stopped, visitors see Cloudflare's error page. Details are in [ADR 021](docs/adr/021-own-domain-without-a-worker.md).
+
 Instead of the token environment variable, `--api-token-file PATH` reads a file containing only the token and an
 optional final newline. Use exactly one token source; the dashboard-format file used by the live test is separate.
 
@@ -237,7 +251,7 @@ running tunnel ends its logins within seconds. Passkeys, a password and email ca
 
 ### Email
 
-To require Cloudflare email OTP at the fixed URL (not on the `vpc` backend):
+To require Cloudflare email OTP at the fixed URL (not on the `vpc` and `zone` backends):
 
 ```sh
 # Protect everything exposed on this tunnel (HTTP, SSH and --tcp)
@@ -394,7 +408,8 @@ flareway cleanup --name mybox
 
 Cleanup uses the same account/token options as `serve`. It requires the exact Worker name and its `flareway` tag,
 refuses while a local connector holds the state lock, and lets Cloudflare refuse deletion when other Workers
-reference it. Repeated cleanup succeeds. SSH aliases are managed separately on the client machine.
+reference it. It also deletes the tunnel and, for `--hostname`, the DNS record that flareway created; if the saved state
+is lost, name the record with `--hostname`. Repeated cleanup succeeds. SSH aliases are managed separately on the client machine.
 
 `flareway forward` and `ssh add` also accept `--token-file PATH`, `--key-file PATH`, `--login` and `--no-auth`, matching `proxy`.
 

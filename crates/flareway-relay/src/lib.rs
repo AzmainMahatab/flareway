@@ -6,3 +6,4 @@
 pub mod api;
 pub mod named_tunnel;
 pub mod worker;
+pub mod zone;

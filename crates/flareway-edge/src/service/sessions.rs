@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use flareway_auth::AuthError;
 use flareway_auth::carrier::{
-    AccessPolicy, CarrierAuthKind, CarrierIdentity, CarrierRoute, Subject, TokenId, verify_token,
+    AccessPolicy, CarrierAuthKind, CarrierIdentity, CarrierRoute, SeenProofs, Subject, TokenId, verify_pop_header,
+    verify_token,
 };
 use flareway_auth::passkey::PasskeyId;
 use tokio_util::sync::CancellationToken;
@@ -19,6 +20,7 @@ struct RegistryState {
     active: BTreeMap<u64, ActiveSession>,
     /// Tokens issued to passkey logins that have not expired. Kept here because a sign-in is rebuilt with its tunnel.
     passkey_tokens: BTreeMap<TokenId, PasskeyToken>,
+    seen_proofs: SeenProofs,
 }
 
 struct PasskeyToken {
@@ -110,6 +112,21 @@ impl SessionRegistry {
         let state = self.inner.lock().expect("invariant: session registry mutex is not poisoned");
         let policy = state.policy.as_ref().ok_or(AuthError::Invalid("no access policy is in force"))?;
         verify_token(token, host, route, policy, unix_seconds)
+    }
+
+    /// Verifies a client's proof that it holds its key, for `route` at `path` on `host`, and accepts it only once.
+    pub(super) fn verify_proof(
+        &self,
+        proof: &str,
+        host: &str,
+        path: &str,
+        route: &CarrierRoute,
+        unix_seconds: u64,
+    ) -> Result<CarrierIdentity, AuthError> {
+        let mut state = self.inner.lock().expect("invariant: session registry mutex is not poisoned");
+        let RegistryState { policy, seen_proofs, .. } = &mut *state;
+        let policy = policy.as_ref().ok_or(AuthError::Invalid("no access policy is in force"))?;
+        verify_pop_header(proof, host, path, route, policy, seen_proofs, unix_seconds)
     }
 
     /// Checks whether the current active policy has explicitly revoked `sub`.

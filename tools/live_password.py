@@ -5,9 +5,11 @@
 """Sign in with a password through real tunnels: the login page, HTTP Basic, `flareway login`, and signing out.
 
 Runs once per backend. `vpc` and `relay` create one `flareway-test-` Worker each (and `vpc` one tunnel) and delete them
-with `flareway cleanup`, also after a failure; `quick` needs no account.
+with `flareway cleanup`, also after a failure; `quick` needs no account. With `--domain`, only `zone` runs: it creates one
+tunnel and one DNS record at a random `flareway-test-` name in that domain, and deletes both.
 
 Usage: uv run tools/live_password.py --token-file PATH_TO_TOKEN_FILE --flareway PATH_TO_BINARY [--backend NAME ...]
+    [--domain ZONE]
 """
 
 from __future__ import annotations
@@ -48,6 +50,14 @@ def read_credentials(path: Path) -> tuple[str, str]:
     return lines[lines.index("Account ID") + 1], lines[
         lines.index("Your API Token") + 1
     ]
+
+
+def address_options(backend: str, worker: str, domain: str | None) -> list[str]:
+    if backend != "zone":
+        return ["--backend", backend]
+    if domain is None:
+        raise SystemExit("the zone backend needs --domain")
+    return ["--hostname", f"{worker}.{domain}"]
 
 
 def check(holds: bool, claim: str) -> None:
@@ -274,7 +284,8 @@ async def run(backend: str, args: argparse.Namespace, state: Path) -> None:
     else:
         account_id, token = read_credentials(args.token_file)
         env |= {"CLOUDFLARE_ACCOUNT_ID": account_id, "CLOUDFLARE_API_TOKEN": token}
-        command = [*binary, "serve", "--name", worker, "--backend", backend, *options]
+        address = address_options(backend, worker, args.domain)
+        command = [*binary, "serve", "--name", worker, *address, *options]
     try:
         async with running(
             command, env, re.compile(r"HTTP: (https://\S+)")
@@ -312,13 +323,14 @@ def main() -> None:
     )
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--flareway", type=Path, required=True)
-    parser.add_argument("--backend", choices=BACKENDS, action="append")
+    parser.add_argument("--backend", choices=(*BACKENDS, "zone"), action="append")
+    parser.add_argument("--domain", help="a zone of the account, for the zone backend")
     args = parser.parse_args()
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    for backend in args.backend or BACKENDS:
+    for backend in args.backend or (("zone",) if args.domain else BACKENDS):
         LOGGER.info("backend %s", backend)
         with tempfile.TemporaryDirectory(prefix="flareway-password-") as state:
             asyncio.run(run(backend, args, Path(state)))

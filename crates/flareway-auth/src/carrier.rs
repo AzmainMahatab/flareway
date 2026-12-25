@@ -589,6 +589,16 @@ impl CarrierIdentity {
         self.sub.as_ref().map_or("anonymous", Subject::as_str)
     }
 
+    /// A client that presented a shared secret, which names nobody.
+    ///
+    /// # Panics
+    /// Never: the fixed subject is valid.
+    #[must_use]
+    pub fn shared_secret() -> Self {
+        let sub = SHARED_SECRET_SUBJECT.parse().expect("invariant: the fixed subject is valid");
+        Self { sub: Some(sub), auth: CarrierAuthKind::SharedSecret, jti: None, kid: None, iat: None }
+    }
+
     /// Parses trusted `x-flareway-client-*` headers injected by the Worker after proof validation.
     pub fn from_relay_headers(headers: &HeaderMap) -> Result<Option<Self>, AuthError> {
         let sub = single_header(headers, CLIENT_SUB_HEADER)?;
@@ -606,13 +616,7 @@ impl CarrierIdentity {
                 if sub != Some(SHARED_SECRET_SUBJECT) || jti.is_some() || kid.is_some() || iat.is_some() {
                     return Err(AuthError::Invalid("invalid shared-secret identity headers"));
                 }
-                Ok(Some(Self {
-                    sub: Some(SHARED_SECRET_SUBJECT.parse()?),
-                    auth: auth_kind,
-                    jti: None,
-                    kid: None,
-                    iat: None,
-                }))
+                Ok(Some(Self::shared_secret()))
             }
             CarrierAuthKind::Token => {
                 let sub = sub.ok_or(AuthError::Invalid("missing token subject header"))?.parse()?;
@@ -1057,13 +1061,34 @@ pub fn sign_pop_header_with_nonce(
     Ok(format!("{POP_VERSION}.{kid}.{unix_seconds}.{nonce_b64}.{sig_b64}"))
 }
 
-/// Verifies an `x-flareway-carrier-pop` header against `expected_host`, `path`, `route`, `policy` and `unix_seconds`.
+/// The proofs of possession accepted recently, so that none is accepted twice.
+#[derive(Debug, Default)]
+pub struct SeenProofs {
+    /// The last second at which each nonce's timestamp is still accepted.
+    valid_until: BTreeMap<String, u64>,
+}
+
+impl SeenProofs {
+    /// Remembers `nonce`, or refuses it if it was used before.
+    fn accept(&mut self, nonce: &str, valid_until: u64, now: u64) -> Result<(), AuthError> {
+        self.valid_until.retain(|_, valid_until| now <= *valid_until);
+        if self.valid_until.contains_key(nonce) {
+            return Err(AuthError::Invalid("proof-of-possession was used before"));
+        }
+        self.valid_until.insert(nonce.to_owned(), valid_until);
+        Ok(())
+    }
+}
+
+/// Verifies an `x-flareway-carrier-pop` header against `expected_host`, `path`, `route`, `policy` and `unix_seconds`,
+/// and records it in `seen`.
 pub fn verify_pop_header(
     header: &str,
     expected_host: &str,
     path: &str,
     route: &CarrierRoute,
     policy: &AccessPolicy,
+    seen: &mut SeenProofs,
     unix_seconds: u64,
 ) -> Result<CarrierIdentity, AuthError> {
     let mut parts = header.split('.');
@@ -1106,6 +1131,8 @@ pub fn verify_pop_header(
     let normalized_host = normalize_authority(expected_host)?;
     let message = pop_signing_message(&normalized_host, path, ts, nonce_b64);
     entry.pubkey.verify(message.as_bytes(), &sig_bytes)?;
+    // Why only now: a proof that anyone could have made up must not take memory or use up a nonce.
+    seen.accept(nonce_b64, ts.saturating_add(CARRIER_CLOCK_SKEW_SECS), unix_seconds)?;
 
     Ok(CarrierIdentity {
         sub: Some(entry.sub.clone()),
@@ -1255,6 +1282,32 @@ mod tests {
     }
 
     #[test]
+    fn a_proof_is_accepted_once() {
+        let client = CarrierSigningKey::generate().expect("client");
+        let mut policy = AccessPolicy::empty();
+        policy.upsert_key("bob".parse().expect("sub"), client.public_key(), vec![CarrierScope::Ssh]).expect("upsert");
+        let ssh_header = sign_pop_header(&client, "box.acct.workers.dev", "/.flareway/ssh", 5_000).expect("ssh pop");
+        let mut seen = SeenProofs::default();
+        let mut verify = |header: &str, now| {
+            verify_pop_header(
+                header,
+                "box.acct.workers.dev",
+                "/.flareway/ssh",
+                &CarrierRoute::Ssh,
+                &policy,
+                &mut seen,
+                now,
+            )
+        };
+        verify(&ssh_header, 4_970).expect("first use");
+        assert!(verify(&ssh_header, 5_030).is_err(), "replayed at the end of its validity");
+        // The signature covers the number, not its spelling.
+        assert!(verify(&ssh_header.replacen(".5000.", ".05000.", 1), 5_000).is_err(), "replayed in another spelling");
+        let next = sign_pop_header(&client, "box.acct.workers.dev", "/.flareway/ssh", 5_000).expect("ssh pop");
+        verify(&next, 5_000).expect("another proof of the same second");
+    }
+
+    #[test]
     fn pop_headers_verify_clock_host_path_scope_and_revocation() {
         let client = CarrierSigningKey::generate().expect("client");
         let mut policy = AccessPolicy::empty();
@@ -1281,6 +1334,7 @@ mod tests {
             "/.flareway/tcp/pg",
             &CarrierRoute::Tcp("pg".into()),
             &policy,
+            &mut SeenProofs::default(),
             5_030,
         )
         .expect("verified within skew");
@@ -1294,6 +1348,7 @@ mod tests {
                 "/.flareway/tcp/pg",
                 &CarrierRoute::Tcp("pg".into()),
                 &policy,
+                &mut SeenProofs::default(),
                 5_031,
             )
             .is_err()
@@ -1305,18 +1360,35 @@ mod tests {
                 "/.flareway/tcp/pg",
                 &CarrierRoute::Tcp("pg".into()),
                 &policy,
+                &mut SeenProofs::default(),
                 5_000,
             )
             .is_err()
         );
         assert!(
-            verify_pop_header(&header, "box.acct.workers.dev", "/.flareway/ssh", &CarrierRoute::Ssh, &policy, 5_000,)
-                .is_err()
+            verify_pop_header(
+                &header,
+                "box.acct.workers.dev",
+                "/.flareway/ssh",
+                &CarrierRoute::Ssh,
+                &policy,
+                &mut SeenProofs::default(),
+                5_000,
+            )
+            .is_err()
         );
 
         let ssh_header = sign_pop_header(&client, "box.acct.workers.dev", "/.flareway/ssh", 5_000).expect("ssh pop");
-        verify_pop_header(&ssh_header, "box.acct.workers.dev", "/.flareway/ssh", &CarrierRoute::Ssh, &policy, 5_000)
-            .expect("ssh allowed");
+        verify_pop_header(
+            &ssh_header,
+            "box.acct.workers.dev",
+            "/.flareway/ssh",
+            &CarrierRoute::Ssh,
+            &policy,
+            &mut SeenProofs::default(),
+            5_000,
+        )
+        .expect("ssh allowed");
 
         policy.revoke_sub("bob".parse().expect("sub")).expect("revoke");
         assert!(
@@ -1326,6 +1398,7 @@ mod tests {
                 "/.flareway/tcp/pg",
                 &CarrierRoute::Tcp("pg".into()),
                 &policy,
+                &mut SeenProofs::default(),
                 5_000,
             )
             .is_err()

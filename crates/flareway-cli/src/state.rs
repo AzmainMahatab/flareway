@@ -193,6 +193,7 @@ mod tests {
             }),
             relay_secret: None,
             deployed_fingerprint: None,
+            zone_hostname: None,
             e2e_key: None,
         }
     }

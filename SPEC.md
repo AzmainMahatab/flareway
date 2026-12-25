@@ -7,8 +7,7 @@ account, and only for the fixed URL. Quick tunnels need no account at all.
 
 **Not in scope:**
 - UDP and ICMP routing;
-- WARP private networks;
-- named tunnels on a user's own zone (possibly later, behind a common interface).
+- WARP private networks.
 
 ## Commands
 
@@ -24,22 +23,34 @@ Explicit `4` or `6` restricts discovery to one family.
 
 ### `flareway serve`
 
-`flareway serve [--config PATH | -c PATH] [--name NAME] [--backend auto|vpc|relay] [--http [PREFIX=]ADDR]... [--http-strip PREFIX=ADDR]... [--http-host-header HOST] [--http-no-tls-verify] [--http-ca-file PATH] [--http-origin-server-name NAME] [--ssh ADDR] [--tcp NAME=ADDR]... [--e2e | --e2e-key-file PATH] [--health-addr ADDR] [--health-file PATH]` needs `name`, `account_id`, a token source, and at least one of `--http`, `--http-strip`, `--ssh` or `--tcp` supplied via CLI/env or `--config`. `--http` maps `[PREFIX=]ADDR` (bare `ADDR` mounts `/` while preserving paths; `PREFIX=ADDR` mounts a normalized ASCII path prefix with no trailing `/`, empty/dot segments, `?`, `#`, `\`, `%` or control characters). `--http-strip PREFIX=ADDR` requires a non-root prefix, strips `PREFIX` on whole-segment boundaries before forwarding, sets `X-Forwarded-Prefix: PREFIX`, and rejects dot-segments (`.` / `..` / `%2e` variants) with `400 Bad Request`. Both reject `/.flareway`, `/.cloudflared`, and duplicate prefixes across `--http` and `--http-strip`. HTTP route targets accept bare `PORT`, `host:port`, `http://host[:port]`, `https://host[:port]`, `unix:/path` (or `unix:///path`), and `unix+tls:/path` (defaulting TCP ports to 80/443 for explicit schemes; rejecting paths/queries/userinfo on TCP URLs, `unix://host/...` authority forms, empty paths, control characters, or unknown schemes). Unix domain socket origins are supported on Linux and macOS (relative paths in TOML `[[http]]` resolve against the config file's parent directory) and fail fast with an explicit unsupported-platform error on Windows. `https://` and `unix+tls:` origins verify TLS against OS/platform trust roots by default (with `unix+tls:` defaulting SNI to `"localhost"` unless overridden); `--http-ca-file PATH` trusts a PEM CA bundle (max `1 MiB`), `--http-origin-server-name NAME` overrides TLS SNI, and `--http-no-tls-verify` opts out of certificate verification (mutually exclusive with `--http-ca-file`; TLS flags require at least one `https://` or `unix+tls:` route). `--http-host-header HOST` overrides the `Host` header forwarded to HTTP/HTTPS/Unix origins (otherwise the public `Host` is forwarded). Longest matching prefix wins; unmatched paths return `404` when no `/` route is configured. Each `--tcp` route names a 1–63 lowercase alphanumeric/inner-hyphen route with no duplicates. With `--tcp`, optional `--e2e` generates and persists an X25519 keypair in `ServeState` (reused across restarts), or `--e2e-key-file PATH` loads an RFC 8410 PKCS#8 X25519 PEM file without modifying saved state; neither affects `--ssh`.
+`flareway serve [--config PATH | -c PATH] [--name NAME] [--backend auto|vpc|relay|zone] [--hostname FQDN] [--http [PREFIX=]ADDR]... [--http-strip PREFIX=ADDR]... [--http-host-header HOST] [--http-no-tls-verify] [--http-ca-file PATH] [--http-origin-server-name NAME] [--ssh ADDR] [--tcp NAME=ADDR]... [--e2e | --e2e-key-file PATH] [--health-addr ADDR] [--health-file PATH]` needs `name`, `account_id`, a token source, and at least one of `--http`, `--http-strip`, `--ssh` or `--tcp` supplied via CLI/env or `--config`. `--http` maps `[PREFIX=]ADDR` (bare `ADDR` mounts `/` while preserving paths; `PREFIX=ADDR` mounts a normalized ASCII path prefix with no trailing `/`, empty/dot segments, `?`, `#`, `\`, `%` or control characters). `--http-strip PREFIX=ADDR` requires a non-root prefix, strips `PREFIX` on whole-segment boundaries before forwarding, sets `X-Forwarded-Prefix: PREFIX`, and rejects dot-segments (`.` / `..` / `%2e` variants) with `400 Bad Request`. Both reject `/.flareway`, `/.cloudflared`, and duplicate prefixes across `--http` and `--http-strip`. HTTP route targets accept bare `PORT`, `host:port`, `http://host[:port]`, `https://host[:port]`, `unix:/path` (or `unix:///path`), and `unix+tls:/path` (defaulting TCP ports to 80/443 for explicit schemes; rejecting paths/queries/userinfo on TCP URLs, `unix://host/...` authority forms, empty paths, control characters, or unknown schemes). Unix domain socket origins are supported on Linux and macOS (relative paths in TOML `[[http]]` resolve against the config file's parent directory) and fail fast with an explicit unsupported-platform error on Windows. `https://` and `unix+tls:` origins verify TLS against OS/platform trust roots by default (with `unix+tls:` defaulting SNI to `"localhost"` unless overridden); `--http-ca-file PATH` trusts a PEM CA bundle (max `1 MiB`), `--http-origin-server-name NAME` overrides TLS SNI, and `--http-no-tls-verify` opts out of certificate verification (mutually exclusive with `--http-ca-file`; TLS flags require at least one `https://` or `unix+tls:` route). `--http-host-header HOST` overrides the `Host` header forwarded to HTTP/HTTPS/Unix origins (otherwise the public `Host` is forwarded). Longest matching prefix wins; unmatched paths return `404` when no `/` route is configured. Each `--tcp` route names a 1–63 lowercase alphanumeric/inner-hyphen route with no duplicates. With `--tcp`, optional `--e2e` generates and persists an X25519 keypair in `ServeState` (reused across restarts), or `--e2e-key-file PATH` loads an RFC 8410 PKCS#8 X25519 PEM file without modifying saved state; neither affects `--ssh`.
 
-- **Configuration file (`--config PATH` / `-c PATH`):** never auto-discovered; loads a UTF-8 TOML file (max `128 KiB`) with `deny_unknown_fields` supporting `name`, `account_id` (32 hex digits), `api_token_file` (never inline secrets), repeated `[[http]]` (`origin`, optional `prefix` defaulting to `"/"`, optional `strip_prefix`, optional `host_header`, optional `no_tls_verify`, `ca_file`, `origin_server_name` on `https://` routes), `ssh`, `[tcp]` (`<name> = <port|"host:port">`), `e2e` / `e2e_key_file`, `[auth]` (`password_file`, `passkey_file`, `basic`, `login_lifetime`, `allow_email`, `allow_tcp_email`, `tcp_secret_file`, `ssh_secret_file`, `access_policy`), `[relay]` (`backend`), `[transport]` (`protocol`, `edge_ip_version`), `[logging]` (`log`, `file_log`, `log_dir`, `log_retain`), and `[health]` (`addr`, `file`). Relative paths in the config resolve against the config file's parent directory. Precedence is `CLI flag / env var > config file > default` for scalars, while supplied CLI collections (`--http`/`--http-strip`, `--tcp`, `--allow-email`, `--allow-tcp-email`) replace the corresponding config collection cleanly. Config resolution runs once before logging initialization so `[logging]` takes effect immediately.
+- **Configuration file (`--config PATH` / `-c PATH`):** never auto-discovered; loads a UTF-8 TOML file (max `128 KiB`) with `deny_unknown_fields` supporting `name`, `account_id` (32 hex digits), `api_token_file` (never inline secrets), repeated `[[http]]` (`origin`, optional `prefix` defaulting to `"/"`, optional `strip_prefix`, optional `host_header`, optional `no_tls_verify`, `ca_file`, `origin_server_name` on `https://` routes), `ssh`, `[tcp]` (`<name> = <port|"host:port">`), `e2e` / `e2e_key_file`, `[auth]` (`password_file`, `passkey_file`, `basic`, `login_lifetime`, `allow_email`, `allow_tcp_email`, `tcp_secret_file`, `ssh_secret_file`, `access_policy`), `[relay]` (`backend`, `hostname`), `[transport]` (`protocol`, `edge_ip_version`), `[logging]` (`log`, `file_log`, `log_dir`, `log_retain`), and `[health]` (`addr`, `file`). Relative paths in the config resolve against the config file's parent directory. Precedence is `CLI flag / env var > config file > default` for scalars, while supplied CLI collections (`--http`/`--http-strip`, `--tcp`, `--allow-email`, `--allow-tcp-email`) replace the corresponding config collection cleanly. Config resolution runs once before logging initialization so `[logging]` takes effect immediately.
 
 - **`NAME`** is 1–63 characters: lowercase letters, digits and inner hyphens.
 - **Credentials:** `--account-id` / `CLOUDFLARE_ACCOUNT_ID`, plus exactly one of `--api-token` /
   `CLOUDFLARE_API_TOKEN` or `--api-token-file PATH`. The file contains only a nonempty ASCII token without
   whitespace, optionally followed by CR/LF. The token needs Workers Scripts: Edit; the `vpc` backend also needs
-  Cloudflare Tunnel: Edit and Connectivity Directory: Admin.
-- **Backends** ([ADR 018](docs/adr/018-workers-vpc-backend.md)):
+  Cloudflare Tunnel: Edit and Connectivity Directory: Admin. The `zone` backend needs Cloudflare Tunnel: Edit, and
+  Zone: Read and DNS: Edit for the hostname's zone, but not Workers Scripts.
+- **Backends** ([ADR 018](docs/adr/018-workers-vpc-backend.md),
+  [ADR 021](docs/adr/021-own-domain-without-a-worker.md)):
   - `vpc`: a permanent tunnel of the account named `flareway-<NAME>`, bound to the Worker through Workers VPC. A missing
     permission is an error that names the permissions. Email login is refused.
   - `relay`: a quick tunnel, whose URL is the Worker's `TARGET`.
   - `auto` (default): `relay` when email login is configured. Otherwise `vpc`; if Cloudflare refuses access to Workers
     VPC, the tunnel or the Worker's first binding to it, a warning gives the reason, an unused tunnel is deleted, and
     `relay` is used, with a saved quick tunnel if there is one.
+  - `zone`: the permanent tunnel of `vpc` at `--hostname FQDN`, a name in an active zone of the account, without a Worker.
+    `--hostname` implies it unless `--backend` names another, which is an error. The command line's hostname replaces a
+    `backend` from the configuration file. Email login is refused.
+    - After the first registration, the hostname gets a proxied `CNAME` record to `<tunnel>.cfargotunnel.com` with the
+      comment `Managed by flareway (<NAME>)`. Any other `A`, `AAAA` or `CNAME` record there is an error, and nothing is
+      changed. An unchanged tunnel and hostname need no DNS request at the next start.
+    - A run with another hostname or backend first deletes the record of the earlier run.
+    - The connector checks carrier credentials as the Worker does on the other backends, and refuses a request with more
+      than one. A signed proof is accepted once.
+    - The fixed URL is `https://FQDN/`. The steps on subdomain, Worker and offline page below do not apply.
 - **Steps:**
   1. Read the account's `workers.dev` subdomain. This fails fast on a bad token.
   2. Load the saved tunnel for this account and `NAME`, or provision and save one when there is none or it does not
@@ -314,6 +325,10 @@ Administrators. Newly created Unix config directories use `0700`; existing paren
 
 ### Relay cleanup
 
+With a saved hostname, or `--hostname FQDN` when the saved state is lost, cleanup first deletes that hostname's DNS record
+if it carries this tunnel's comment, leaves any other record alone, and deletes the tunnel. A token that may not see
+Workers then only gets a warning about the Worker. The library's `cleanup_zone` does the part before the Worker.
+
 `flareway cleanup --name NAME` uses the same account/token options as `serve`. It acquires the same account/name
 state lock, looks up the Worker directly (`GET /workers/workers/{name}`), and checks its `flareway` tag. Missing Worker is a successful
 cleanup; missing/different tags are a refusal. Deletion omits `force`, preserving Cloudflare's dependency checks.
@@ -333,7 +348,7 @@ Worker is gone on retry counts as `Deleted`, and so does a deletion of only the 
 
 `flareway status [--account-id ID] [--json]` reads `<state-root>/tunnels/*/*.json` without network access and prints a
 tab-separated table to stdout (or a JSON array with `--json`): account, name, connector (`running` when another process holds the name's lock,
-otherwise `stopped`), live health (`phase (connected/expected [protocol])` when `.health.json` exists for a locked process, `unknown` when running without a snapshot, `-` when stopped), auth mode (`public` or `email-otp`), backend (`vpc` or `relay`), tunnel (the ID of a permanent tunnel or the hostname of a quick one), and relay target (`deployed` when the
+otherwise `stopped`), live health (`phase (connected/expected [protocol])` when `.health.json` exists for a locked process, `unknown` when running without a snapshot, `-` when stopped), auth mode (`public` or `email-otp`), backend (`vpc`, `relay` or `zone`), tunnel (the ID of a permanent tunnel or the hostname of a quick one), and relay target (`deployed` when the
 Worker was deployed for that tunnel, otherwise `pending`). Unreadable state files are listed with
 their errors instead of hiding the others; `.health.json` files without a held `.lock` are ignored so crash leftovers never spoof live status. Credentials and secrets are never printed or exposed. Probing takes each lock
 non-blockingly and releases it at once.

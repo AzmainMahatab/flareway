@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::api::{ApiError, CloudflareApi, Page};
+use crate::zone::ZoneDns;
 
 pub const RELAY_SCRIPT: &str = include_str!("relay.js");
 const MAIN_MODULE: &str = "relay.js";
@@ -255,6 +256,12 @@ impl Relay {
 
     pub(crate) const fn api(&self) -> &CloudflareApi {
         &self.api
+    }
+
+    /// The DNS records of the same account.
+    #[must_use]
+    pub fn dns(&self) -> ZoneDns {
+        ZoneDns::new(self.api.clone())
     }
 
     /// The account's `<subdomain>.workers.dev`; an account gets one when Workers is first opened in the dashboard.

@@ -55,6 +55,7 @@ struct ApiSwitches {
     /// Refuses Workers bound to a tunnel.
     refuse_tunnel_bindings: AtomicBool,
     account: StdMutex<AccountTunnels>,
+    dns: StdMutex<DnsZone>,
     // Why: one permit per upload that may be answered, so a test can act while an upload is in flight.
     answers: Semaphore,
 }
@@ -75,7 +76,61 @@ impl AccountTunnels {
     }
 }
 
+/// The records of `example.com`, the only zone of the account.
+#[derive(Default)]
+struct DnsZone {
+    records: Vec<Value>,
+    requests: usize,
+}
+
+impl DnsZone {
+    /// Answers a request below `/zones`; `None` for any other.
+    fn answer(&mut self, line: &str, body: &str) -> Option<Value> {
+        let (method, rest) = line.strip_suffix(" HTTP/1.1")?.split_once(" /zones")?;
+        self.requests += 1;
+        let body = || serde_json::from_str::<Value>(body).expect("JSON");
+        if let Some(query) = rest.strip_prefix("?name=") {
+            let name = query.strip_suffix("&account.id=acct&status=active").expect("an active zone of the account");
+            let zones: &[Value] =
+                if name == "example.com" { &[serde_json::json!({"id": "z1", "name": name})] } else { &[] };
+            return Some(zones.into());
+        }
+        let rest = rest.strip_prefix("/z1/dns_records").expect("a request about records");
+        if let Some(name) = rest.strip_prefix("?name=") {
+            return Some(self.records.iter().filter(|record| record["name"] == name).cloned().collect());
+        }
+        if method == "POST" {
+            let mut record = body();
+            record["id"] = self.requests.to_string().into();
+            self.records.push(record);
+            return Some(Value::Null);
+        }
+        let id = rest.strip_prefix('/').expect("a record ID");
+        let index = self.records.iter().position(|record| record["id"] == id).expect("a known record");
+        match method {
+            "DELETE" => drop(self.records.remove(index)),
+            "PATCH" => {
+                let changes = body();
+                self.records[index]["content"] = changes["content"].clone();
+            }
+            other => panic!("unexpected method {other}"),
+        }
+        Some(Value::Null)
+    }
+}
+
 impl Api {
+    /// Where each name of the zone leads.
+    fn records(&self) -> Vec<(String, String)> {
+        let text = |record: &Value, key: &str| record[key].as_str().expect("text").to_owned();
+        let dns = self.switches.dns.lock().expect("lock");
+        dns.records.iter().map(|record| (text(record, "name"), text(record, "content"))).collect()
+    }
+
+    fn dns_requests(&self) -> usize {
+        self.switches.dns.lock().expect("lock").requests
+    }
+
     async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let base = format!("http://{}", listener.local_addr().expect("address"));
@@ -86,6 +141,7 @@ impl Api {
             forbid_vpc: AtomicBool::new(false),
             refuse_tunnel_bindings: AtomicBool::new(false),
             account: StdMutex::default(),
+            dns: StdMutex::default(),
             answers: Semaphore::new(Semaphore::MAX_PERMITS),
         });
         let (seen, uploads) = mpsc::unbounded_channel();
@@ -136,7 +192,9 @@ async fn serve_api(listener: TcpListener, switches: Arc<ApiSwitches>, seen: mpsc
                 .strip_prefix("DELETE /accounts/acct/cfd_tunnel/")
                 .and_then(|rest| rest.strip_suffix("?cascade=true HTTP/1.1"))
                 .map(|id| id.parse::<Uuid>().expect("tunnel ID"));
+            let dns = switches.dns.lock().expect("lock").answer(&line, &body);
             let (status, reply) = match line.as_str() {
+                _ if dns.is_some() => ok(&dns.expect("checked").to_string()),
                 "GET /accounts/acct/workers/subdomain HTTP/1.1" => ok(r#"{"subdomain":"alice"}"#),
                 "GET /accounts/acct/workers/workers/box HTTP/1.1" => ok(r#"{"name":"box","tags":["flareway"]}"#),
                 "GET /accounts/acct/connectivity/directory/services?per_page=1 HTTP/1.1" => {
@@ -266,7 +324,10 @@ impl TunnelNetwork for ScriptedNetwork {
         Fut: Future<Output = Result<()>> + Send,
     {
         let (events, events_rx) = mpsc::unbounded_channel();
-        assert_eq!(&*config.hostname, "box.alice.workers.dev", "audit events name the relay, not the tunnel behind it");
+        let fixed = &*config.hostname == "box.alice.workers.dev"
+            || config.hostname.starts_with("app.example.")
+            || config.hostname.ends_with(".example.com");
+        assert!(fixed, "audit events name the fixed address, not the tunnel behind it: {}", config.hostname);
         let (end, ended) = oneshot::channel();
         self.sessions.send(EdgeSession { tunnel: config.credentials.account_tag, events, end }).expect("test runs");
         let stop = stop.child_token();
@@ -897,11 +958,102 @@ async fn a_deleted_permanent_tunnel_is_recreated_but_one_another_connector_repla
     assert_eq!(api.tunnels(), [taken_over]);
 }
 
+fn zone(hostname: &str) -> RelayBackend {
+    RelayBackend::Zone(hostname.parse().expect("hostname"))
+}
+
+fn leads_to(hostname: &str, tunnel: Uuid) -> (String, String) {
+    (hostname.to_owned(), format!("{tunnel}.cfargotunnel.com"))
+}
+
 #[tokio::test]
-async fn the_vpc_backend_refuses_email_login() {
-    let tunnel = builder().backend(RelayBackend::Vpc).allow_tcp_email("*@example.com").expect("rule");
-    let outcome = bounded(tunnel.start(CancellationToken::new())).await;
-    assert!(matches!(outcome.map(drop), Err(Error::InvalidConfig(_))));
+async fn the_zone_backend_serves_a_hostname_without_a_worker_and_restarts_without_dns_requests() {
+    let mut api = Api::start().await;
+    let store = SharedStore::default();
+    for restarted in [false, true] {
+        let before = api.dns_requests();
+        let (network, mut edge) = Edge::scripted(&[]);
+        let tunnel = vpc_builder(zone("app.example.com"), &store).tcp_secret(Secret::random().expect("secret"));
+        let running = start(tunnel, network, &mut edge, &api).await;
+        assert_eq!(running.tunnel.url().to_string(), "https://app.example.com/");
+        assert_eq!(api.records(), [leads_to("app.example.com", api.tunnels()[0])]);
+        assert_eq!(api.dns_requests() == before, restarted);
+        bounded(running.tunnel.shutdown()).await.expect("clean stop");
+    }
+    api.assert_no_upload();
+    assert!(store.saved().relay_secret.is_none(), "there is no Worker to prove itself");
+}
+
+#[tokio::test]
+async fn changing_the_hostname_or_the_backend_deletes_the_former_record() {
+    let mut api = Api::start().await;
+    let store = SharedStore::default();
+    for (backend, expected) in [
+        (zone("old.example.com"), Some("old.example.com")),
+        (zone("new.example.com"), Some("new.example.com")),
+        (RelayBackend::Vpc, None),
+    ] {
+        let (network, mut edge) = Edge::scripted(&[]);
+        let running = start(vpc_builder(backend, &store), network, &mut edge, &api).await;
+        let expected: Vec<_> = expected.map(|hostname| leads_to(hostname, api.tunnels()[0])).into_iter().collect();
+        assert_eq!(api.records(), expected);
+        bounded(running.tunnel.shutdown()).await.expect("clean stop");
+    }
+    assert!(api.upload().await.bound_tunnel().is_some());
+    assert!(store.saved().zone_hostname.is_none());
+}
+
+#[tokio::test]
+async fn a_recreated_tunnel_takes_over_its_own_record() {
+    let api = Api::start().await;
+    let (network, mut edge) = Edge::scripted(&[]);
+    let running = start(vpc_builder(zone("app.example.com"), &SharedStore::default()), network, &mut edge, &api).await;
+    let first = api.tunnels()[0];
+    api.switches.account.lock().expect("lock").present.clear();
+    let mut health = running.tunnel.subscribe_health();
+    running.session.refuse();
+    let recreated = edge.session().await;
+    recreated.connect();
+    bounded(health.wait_for(|health| health.phase == crate::health::HealthPhase::Ready)).await.expect("health");
+    let second = api.tunnels()[0];
+    assert_ne!(first, second);
+    assert_eq!(api.records(), [leads_to("app.example.com", second)]);
+}
+
+#[tokio::test]
+async fn a_record_of_someone_else_or_a_foreign_domain_stops_the_zone_backend() {
+    let api = Api::start().await;
+    let foreign = serde_json::json!({"id": "a1", "type": "A", "name": "app.example.com", "content": "192.0.2.1"});
+    api.switches.dns.lock().expect("lock").records.push(foreign);
+    for (hostname, expected) in [("app.example.com", "already has a DNS record"), ("app.example.org", "no active zone")]
+    {
+        let (network, mut edge) = Edge::scripted(&[]);
+        let starting = vpc_builder(zone(hostname), &SharedStore::default()).start_on(
+            network,
+            api.relay.clone(),
+            CancellationToken::new(),
+        );
+        let (outcome, _session) = bounded(async {
+            tokio::join!(starting, async {
+                let session = edge.session().await;
+                session.connect();
+                session
+            })
+        })
+        .await;
+        let refusal = outcome.map(drop).expect_err("refused").to_string();
+        assert!(refusal.contains(expected), "{refusal}");
+    }
+    assert_eq!(api.records(), [("app.example.com".to_owned(), "192.0.2.1".to_owned())]);
+}
+
+#[tokio::test]
+async fn permanent_tunnels_refuse_email_login() {
+    for backend in [RelayBackend::Vpc, zone("app.example.com")] {
+        let tunnel = builder().backend(backend).allow_tcp_email("*@example.com").expect("rule");
+        let outcome = bounded(tunnel.start(CancellationToken::new())).await;
+        assert!(matches!(outcome.map(drop), Err(Error::InvalidConfig(_))));
+    }
 }
 
 #[tokio::test]

@@ -231,6 +231,81 @@ async fn quick_api() -> url::Url {
     format!("http://{address}/tunnel").parse().expect("URL")
 }
 
+/// Answers the account API for a tunnel at `app.example.com`, which has neither a tunnel nor a record yet.
+#[cfg(feature = "relay")]
+async fn account_api() -> url::Url {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.expect("request head"));
+            }
+            let head = String::from_utf8(head).expect("ASCII").to_ascii_lowercase();
+            let length = head.lines().find_map(|line| line.strip_prefix("content-length: "));
+            let length = length.map_or(0, |length| length.parse().expect("length"));
+            stream.read_exact(&mut vec![0; length]).await.expect("body");
+            let result = if head.starts_with("post /accounts/acct/cfd_tunnel ") {
+                r#"{"id":"00000000-0000-0000-0000-000000000001","account_tag":"acct"}"#
+            } else if head.starts_with("get /zones?name=example.com&") {
+                r#"[{"id":"z1","name":"example.com"}]"#
+            } else {
+                "[]"
+            };
+            let body = format!(r#"{{"success":true,"errors":[],"result":{result}}}"#);
+            let reply = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(reply.as_bytes()).await.expect("reply");
+        }
+    });
+    format!("http://{address}").parse().expect("URL")
+}
+
+#[cfg(feature = "relay")]
+#[tokio::test]
+async fn a_tunnel_in_a_zone_checks_the_shared_secret_without_a_worker() {
+    let mut edge = Edge::start().await;
+    edge.admit.add_permits(Semaphore::MAX_PERMITS);
+    let endpoints = CloudflareEndpoints {
+        account_api: Some(account_api().await),
+        edge: Some(edge.endpoint.clone()),
+        ..CloudflareEndpoints::cloudflare()
+    };
+    let secret = flareway::auth::Secret::random().expect("secret");
+    let credentials = flareway::relay::api::Credentials { account_id: "acct".into(), api_token: "test-token".into() };
+    let tunnel = flareway::relay_tunnel(credentials, "box")
+        .expect("name")
+        .tcp("pg", &silent_origin().await.to_string())
+        .expect("origin")
+        .backend(flareway::RelayBackend::Zone("app.example.com".parse().expect("hostname")))
+        .tcp_secret(secret.clone())
+        .protocol(ProtocolMode::Http2)
+        .http_client(flareway::auth::http_client_builder().expect("TLS").no_proxy().build().expect("client"))
+        .skip_readiness_check()
+        .endpoints(endpoints)
+        .start(CancellationToken::new());
+    let tunnel = within(tunnel).await.expect("tunnel starts");
+    assert_eq!(tunnel.hostname(), "app.example.com");
+
+    let mut requests = within(edge.registered.recv()).await.expect("a registered connection");
+    for (presented, expected) in [
+        (Some(secret.expose()), StatusCode::OK),
+        (Some("another-secret-of-at-least-32-bytes"), StatusCode::FORBIDDEN),
+        (None, StatusCode::FORBIDDEN),
+    ] {
+        let mut session = Request::builder()
+            .uri("https://app.example.com/.flareway/tcp/pg")
+            .header(INTERNAL_UPGRADE, "websocket")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+        if let Some(presented) = presented {
+            session = session.header(flareway::auth::TCP_SECRET_HEADER, presented);
+        }
+        let (response, _session) = requests.send_request(session.body(()).expect("request"), false).expect("send");
+        assert_eq!(within(response).await.expect("response").status(), expected);
+    }
+    within(tunnel.shutdown()).await.expect("clean shutdown");
+}
+
 /// A TCP origin that accepts sessions and holds them open.
 async fn silent_origin() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

@@ -66,7 +66,9 @@ pub use tunnel::{
 };
 pub use tunnel::{QuickTunnelBuilder, TunnelHandle, default_http_client};
 #[cfg(feature = "relay")]
-pub use workers::{Cleanup, DeployedWorker, OwnershipCheck, WorkerName, cleanup_worker, list_workers};
+pub use workers::{
+    Cleanup, DeployedWorker, OwnershipCheck, WorkerName, ZoneHostname, cleanup_worker, cleanup_zone, list_workers,
+};
 
 /// Starts building an account-free quick tunnel (`https://<random>.trycloudflare.com`).
 #[must_use]

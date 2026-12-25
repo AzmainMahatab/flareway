@@ -7,6 +7,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `flareway serve --hostname app.example.com` (`--backend zone`, `[relay] hostname`) serves at a name in your own Cloudflare zone through a permanent tunnel and a DNS record, without a Worker. `flareway cleanup` deletes both. In the library: `RelayBackend::Zone`, `ZoneHostname` and `cleanup_zone`.
 - Passkey login on `flareway serve`: `--auth-passkey-file` (`[auth] passkey_file`) and `flareway auth passkey invite|list|revoke`. In the library: `RelayTunnelBuilder::passkeys`, `PasskeyStore`, `PasskeyBook` and `passkey_invitation_url`.
 - Password login on every backend and on `flareway quick`: `--auth-password-file`, `--auth-basic` for WebDAV clients, `[auth] password_file` and `basic`, and `flareway auth hash-password`. In the library: `password` on both tunnel builders, `PasswordOptions`, `PasswordAccounts` and `PasswordHash`.
 - `--login-lifetime` (`[auth] login_lifetime`, `login_lifetime` in the library) sets how long logins last.
@@ -28,6 +29,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `RelayBackend` is no longer `Copy`, `RelayCheckpoint` has the field `zone_hostname`, and `CarrierGuardConfig` holds the shared secrets themselves. `verify_pop_header` takes a `SeenProofs` log.
 - `RelayCheckpoint` holds a `BackendTunnel`, quick or permanent, in place of `quick` and `deployed_hostname`. Saved state from earlier versions still loads.
 - `flareway status` has the columns `BACKEND` and `TUNNEL` in place of `QUICK HOSTNAME`; the JSON fields are `backend` and `tunnel`.
 - `flareway cleanup` and `cleanup_worker` also delete the Worker's permanent tunnel.

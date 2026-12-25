@@ -67,6 +67,7 @@ impl From<&RelayCheckpoint> for Summary {
         let (backend, auth) = match &state.tunnel {
             BackendTunnel::Quick(quick) if quick.auth_mode == AuthMode::Otp => ("relay", "email-otp"),
             BackendTunnel::Quick(_) => ("relay", "public"),
+            BackendTunnel::Named(_) if state.zone_hostname.is_some() => ("zone", "public"),
             BackendTunnel::Named(_) => ("vpc", "public"),
         };
         let relay_target = if state.is_deployed() { "deployed" } else { "pending" };
@@ -195,6 +196,7 @@ mod tests {
                 tunnel,
                 relay_secret: None,
                 deployed_fingerprint: deployed.then(|| "fingerprint".into()),
+                zone_hostname: None,
                 e2e_key: None,
             }),
         }

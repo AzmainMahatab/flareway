@@ -116,6 +116,19 @@ during an open TCP stream. `--screenshots DIRECTORY` keeps pictures of the pages
 uv run tools/live_passkey.py --token-file PATH_TO_TOKEN_FILE --flareway target/debug/flareway
 ```
 
+### Your own domain
+
+The `zone` backend needs a domain on Cloudflare DNS and a token with Cloudflare Tunnel: Edit, Zone: Read and DNS: Edit.
+`tools/live_zone.py` checks the DNS record, server-sent events, the shared secret, a restart, a changed hostname, a record that
+it must not touch, and cleanup. It uses random `flareway-test-` names only, and fails if the zone's records are not the same
+afterwards. The two login checks above take `--domain` as well:
+
+```sh
+uv run tools/live_zone.py --token-file PATH_TO_TOKEN_FILE --flareway target/debug/flareway --domain example.com
+uv run tools/live_password.py --token-file PATH_TO_TOKEN_FILE --flareway target/debug/flareway --domain example.com
+uv run tools/live_passkey.py --token-file PATH_TO_TOKEN_FILE --flareway target/debug/flareway --domain example.com
+```
+
 ### Android
 
 `tools/probes/android` is an app without Java code, so nothing in it can give the library a `Context`. It serves a quick

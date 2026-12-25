@@ -4,14 +4,16 @@ use super::*;
 use crate::ingress::PathPrefix;
 use crate::service::{EmailOtp, Exchange, SSH_PATH, SignInOptions, TCP_PATH_PREFIX, TcpOrigin};
 use flareway_auth::broker::Broker;
-use flareway_auth::carrier::{AccessPolicy, CarrierScope, CarrierSigningKey, effective_policy, verify_token};
+use flareway_auth::carrier::{
+    AccessPolicy, CarrierScope, CarrierSigningKey, effective_policy, sign_pop_header, verify_token,
+};
 use flareway_auth::flow::{LoginKind, LoginMethod, SignedIn};
 use flareway_auth::pkce::{CliExchangeRequest, CliExchangeResponse, CodeVerifier};
 use flareway_auth::{
     CLIENT_AUTH_HEADER, CLIENT_IAT_HEADER, CLIENT_JTI_HEADER, CLIENT_KID_HEADER, CLIENT_SUB_HEADER, FINISH_PATH,
     SESSION_COOKIE, cookies,
 };
-use http::{HeaderValue, Request, header};
+use http::{HeaderValue, header};
 use tokio::task::JoinSet;
 
 fn guard(ssh: bool, email: bool) -> GuardedIngress {
@@ -216,7 +218,11 @@ async fn carrier_policy_enforces_identity_headers_and_hot_revocation() {
     let guard = guard_with_carrier(
         true,
         false,
-        CarrierGuardConfig { sessions: Some(registry.clone()), ssh_secret: true, tcp_secret: false },
+        CarrierGuardConfig {
+            sessions: Some(registry.clone()),
+            ssh_secret: Some(Secret::random().expect("secret")),
+            tcp_secret: None,
+        },
     );
 
     // Direct spoofing without relay proof is always forbidden even with client identity headers.
@@ -234,7 +240,7 @@ async fn carrier_policy_enforces_identity_headers_and_hot_revocation() {
     malformed.headers_mut().insert(CLIENT_AUTH_HEADER, HeaderValue::from_static("token"));
     assert_eq!(call(guard.clone(), malformed, Exchange::Http).await.status(), StatusCode::FORBIDDEN);
 
-    // Shared-secret works on SSH (ssh_secret=true) and is refused on /tcp/pg (tcp_secret=false).
+    // Shared-secret works on SSH (ssh_secret) and is refused on /tcp/pg (no tcp_secret).
     for (path, expected) in [(SSH_PATH, StatusCode::UPGRADE_REQUIRED), ("/.flareway/tcp/pg", StatusCode::FORBIDDEN)] {
         let mut req = request(path, Method::GET, true);
         req.headers_mut().insert(CLIENT_SUB_HEADER, HeaderValue::from_static("shared-secret"));
@@ -258,6 +264,77 @@ async fn carrier_policy_enforces_identity_headers_and_hot_revocation() {
     assert_eq!(call(guard, token_req, Exchange::Http).await.status(), StatusCode::FORBIDDEN);
 }
 
+/// Opens `path` as a carrier with `credentials`; an admitted request gets as far as the missing WebSocket upgrade.
+async fn open_directly(guard: &GuardedIngress, path: &str, credentials: &[(&'static str, &str)]) -> StatusCode {
+    let mut carrier = request(path, Method::GET, false);
+    for (name, value) in credentials {
+        carrier.headers_mut().append(*name, value.parse().expect("header"));
+    }
+    call(guard.clone(), carrier, Exchange::Http).await.status()
+}
+
+const PG_PATH: &str = "/.flareway/tcp/pg";
+
+#[tokio::test]
+async fn without_a_worker_the_connector_checks_the_shared_secret_of_each_route() {
+    let (ssh, tcp) = (Secret::random().expect("secret"), Secret::random().expect("secret"));
+    let guard = |ssh_secret: Option<&Secret>, tcp_secret: Option<&Secret>| {
+        let carrier =
+            CarrierGuardConfig { sessions: None, ssh_secret: ssh_secret.cloned(), tcp_secret: tcp_secret.cloned() };
+        guard_with_carrier(true, false, carrier).without_worker()
+    };
+    let (admitted, refused) = (StatusCode::UPGRADE_REQUIRED, StatusCode::FORBIDDEN);
+    for (guard, path, secret, expected) in [
+        (guard(Some(&ssh), Some(&tcp)), SSH_PATH, Some(&ssh), admitted),
+        (guard(Some(&ssh), Some(&tcp)), SSH_PATH, Some(&tcp), refused),
+        (guard(Some(&ssh), Some(&tcp)), PG_PATH, Some(&tcp), admitted),
+        (guard(Some(&ssh), Some(&tcp)), PG_PATH, Some(&ssh), refused),
+        (guard(Some(&ssh), Some(&tcp)), PG_PATH, None, refused),
+        (guard(None, Some(&tcp)), SSH_PATH, Some(&tcp), admitted),
+        (guard(Some(&ssh), None), PG_PATH, None, admitted),
+        (guard(Some(&ssh), None), PG_PATH, Some(&ssh), admitted),
+    ] {
+        let credentials: Vec<_> = secret.iter().map(|secret| (TCP_SECRET_HEADER, secret.expose())).collect();
+        assert_eq!(open_directly(&guard, path, &credentials).await, expected, "{path}");
+    }
+    let twice = [(TCP_SECRET_HEADER, tcp.expose()), (TCP_SECRET_HEADER, tcp.expose())];
+    assert_eq!(open_directly(&guard(None, Some(&tcp)), PG_PATH, &twice).await, refused);
+}
+
+#[tokio::test]
+async fn without_a_worker_a_client_key_opens_its_routes_once_per_proof_until_it_is_revoked() {
+    let key = CarrierSigningKey::generate().expect("key");
+    let mut policy = AccessPolicy::empty();
+    policy
+        .upsert_key("bob".parse().expect("subject"), key.public_key(), vec![CarrierScope::Tcp("pg".into())])
+        .expect("key");
+    let registry = SessionRegistry::new(Some(policy.clone()), true);
+    let carrier = CarrierGuardConfig { sessions: Some(registry.clone()), ..CarrierGuardConfig::default() };
+    let guard = guard_with_carrier(true, false, carrier).without_worker();
+    let proof = |host, path| sign_pop_header(&key, host, path, unix_seconds().expect("now")).expect("proof");
+    let (admitted, refused) = (StatusCode::UPGRADE_REQUIRED, StatusCode::FORBIDDEN);
+
+    let first = proof("relay.example", PG_PATH);
+    for expected in [admitted, refused] {
+        assert_eq!(open_directly(&guard, PG_PATH, &[(CARRIER_POP_HEADER, &first)]).await, expected);
+    }
+    for (path, header) in [
+        (SSH_PATH, proof("relay.example", SSH_PATH)),
+        (PG_PATH, proof("other.example", PG_PATH)),
+        (PG_PATH, proof("relay.example", SSH_PATH)),
+    ] {
+        assert_eq!(open_directly(&guard, path, &[(CARRIER_POP_HEADER, &header)]).await, refused, "{path}");
+    }
+    let (next, token) = (proof("relay.example", PG_PATH), (CARRIER_TOKEN_HEADER, "not.a.token"));
+    assert_eq!(open_directly(&guard, PG_PATH, &[(CARRIER_POP_HEADER, &next), token]).await, refused);
+    assert_eq!(open_directly(&guard, PG_PATH, &[(CARRIER_POP_HEADER, &next)]).await, admitted);
+
+    policy.revoke_sub("bob".parse().expect("subject")).expect("revoke");
+    assert_eq!(registry.update_policy(policy), 0);
+    let late = proof("relay.example", PG_PATH);
+    assert_eq!(open_directly(&guard, PG_PATH, &[(CARRIER_POP_HEADER, &late)]).await, refused);
+}
+
 fn build_cli_guard(
     http_rules: &[&str],
     tcp_rules: &[&str],
@@ -268,7 +345,7 @@ fn build_cli_guard(
     let guard = guard_with_sign_in(
         true,
         Some(email_sign_in(http_rules, tcp_rules, Some(issuer))),
-        CarrierGuardConfig { sessions: Some(registry.clone()), ssh_secret: false, tcp_secret: false },
+        CarrierGuardConfig { sessions: Some(registry.clone()), ..CarrierGuardConfig::default() },
     );
     (guard, registry)
 }

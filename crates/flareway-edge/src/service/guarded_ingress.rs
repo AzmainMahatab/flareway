@@ -6,10 +6,10 @@ use std::sync::Arc;
 use bytes::Bytes;
 use flareway_auth::carrier::{CarrierAuthKind, CarrierIdentity, CarrierRoute};
 use flareway_auth::{
-    AuthError, CALLBACK_PATH, CARRIER_TOKEN_HEADER, CLI_EXCHANGE_PATH, CLI_START_PATH, CLIENT_IP_HEADER,
-    RELAY_HOST_HEADER, RELAY_SECRET_HEADER, Secret,
+    AuthError, CALLBACK_PATH, CARRIER_POP_HEADER, CARRIER_TOKEN_HEADER, CLI_EXCHANGE_PATH, CLI_START_PATH,
+    CLIENT_IP_HEADER, RELAY_HOST_HEADER, RELAY_SECRET_HEADER, Secret, TCP_SECRET_HEADER,
 };
-use http::{HeaderMap, HeaderName, Method, Response, StatusCode, Uri};
+use http::{HeaderMap, HeaderName, Method, Request, Response, StatusCode, Uri};
 use tracing::debug;
 use url::Url;
 
@@ -63,16 +63,65 @@ impl PublicOrigin {
 pub enum Front {
     /// A relay Worker, which checks carrier credentials and proves itself with this secret.
     Relay(Secret),
-    /// Nothing but Cloudflare's edge, so this connector checks carrier tokens itself.
+    /// Nothing but Cloudflare's edge, so this connector checks carrier credentials itself.
     Edge,
 }
 
-/// Carrier-specific connector authorization settings complementing the relay Worker.
+/// Who may open SSH and TCP streams.
 #[derive(Debug, Clone, Default)]
 pub struct CarrierGuardConfig {
     pub sessions: Option<SessionRegistry>,
-    pub ssh_secret: bool,
-    pub tcp_secret: bool,
+    /// Opens the SSH route instead of `tcp_secret`.
+    pub ssh_secret: Option<Secret>,
+    /// Opens TCP routes, and the SSH route unless `ssh_secret` is set.
+    pub tcp_secret: Option<Secret>,
+}
+
+impl CarrierGuardConfig {
+    fn secret_for(&self, route: &CarrierRoute) -> Option<&Secret> {
+        match route {
+            CarrierRoute::Ssh => self.ssh_secret.as_ref().or(self.tcp_secret.as_ref()),
+            CarrierRoute::Tcp(_) => self.tcp_secret.as_ref(),
+        }
+    }
+
+    fn protects(&self, route: &CarrierRoute) -> bool {
+        self.sessions.as_ref().is_some_and(SessionRegistry::is_policy_required) || self.secret_for(route).is_some()
+    }
+
+    /// Whom the one credential in `headers` stands for, or `None` if there is no credential or `route` needs none.
+    fn verify_credential(
+        &self,
+        headers: &HeaderMap,
+        host: &str,
+        path: &str,
+        route: &CarrierRoute,
+    ) -> Result<Option<CarrierIdentity>, AuthError> {
+        if !self.protects(route) {
+            return Ok(None);
+        }
+        let mut presented = [TCP_SECRET_HEADER, CARRIER_TOKEN_HEADER, CARRIER_POP_HEADER]
+            .into_iter()
+            .flat_map(|name| headers.get_all(name).iter().map(move |value| (name, value)));
+        let Some((name, value)) = presented.next() else { return Ok(None) };
+        if presented.next().is_some() {
+            return Err(AuthError::Invalid("more than one carrier credential"));
+        }
+        let value = value.to_str().map_err(|_| AuthError::Invalid("malformed carrier credential"))?;
+        if name == TCP_SECRET_HEADER {
+            let accepted = self.secret_for(route).is_some_and(|secret| secret.matches(value));
+            return accepted
+                .then(|| Some(CarrierIdentity::shared_secret()))
+                .ok_or(AuthError::Invalid("wrong shared secret for this route"));
+        }
+        let sessions = self.sessions.as_ref().ok_or(AuthError::Invalid("no access policy is in force"))?;
+        let now = unix_seconds()?;
+        if name == CARRIER_TOKEN_HEADER {
+            sessions.verify_token(value, host, route, now).map(Some)
+        } else {
+            sessions.verify_proof(value, host, path, route, now).map(Some)
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -190,28 +239,21 @@ impl GuardedIngress {
             let client_ip = client_ip.as_deref();
             CarrierAudit { tunnel: &tunnel, route, origin: origin_addr, identity, client_ip }.denied(reason);
         };
-        let maybe_identity = match self.carrier_identity(req.request.headers(), route) {
+        let maybe_identity = match self.carrier_identity(&req.request, route) {
             Ok(identity) => identity,
             Err(err) => {
                 debug!(%err, "carrier credentials refused");
                 let reason = match self.front {
                     Front::Relay(_) => "malformed_identity_headers",
-                    Front::Edge => "invalid_token",
+                    Front::Edge => "invalid_credential",
                 };
                 denied(&CarrierIdentity::public(), reason);
                 return Some(text(StatusCode::FORBIDDEN, "carrier authentication required\n"));
             }
         };
 
-        let policy_required = self.carrier.sessions.as_ref().is_some_and(SessionRegistry::is_policy_required);
-        let shared_secret_for_route = match route {
-            CarrierRoute::Ssh => self.carrier.ssh_secret,
-            CarrierRoute::Tcp(_) => self.carrier.tcp_secret,
-        };
-        let auth_required = policy_required || shared_secret_for_route;
-
         let Some(identity) = maybe_identity else {
-            if auth_required {
+            if self.carrier.protects(route) {
                 denied(&CarrierIdentity::public(), "missing_carrier_identity");
                 return Some(text(StatusCode::FORBIDDEN, "carrier authentication required\n"));
             }
@@ -220,7 +262,7 @@ impl GuardedIngress {
         };
 
         let allowed = match identity.auth {
-            CarrierAuthKind::SharedSecret => shared_secret_for_route,
+            CarrierAuthKind::SharedSecret => self.carrier.secret_for(route).is_some(),
             CarrierAuthKind::Token | CarrierAuthKind::Pubkey => self
                 .carrier
                 .sessions
@@ -240,19 +282,16 @@ impl GuardedIngress {
         None
     }
 
-    /// Who opens a carrier stream: the Worker's word for it, or else the token the client presents.
-    fn carrier_identity(
+    /// Who opens a carrier stream: the Worker's word for it, or else the credential the client presents.
+    fn carrier_identity<B>(
         &self,
-        headers: &HeaderMap,
+        request: &Request<B>,
         route: &CarrierRoute,
     ) -> Result<Option<CarrierIdentity>, AuthError> {
-        match (&self.front, &self.carrier.sessions, headers.get(CARRIER_TOKEN_HEADER)) {
-            (Front::Relay(_), _, _) => CarrierIdentity::from_relay_headers(headers),
-            (Front::Edge, Some(sessions), Some(token)) => {
-                let token = token.to_str().map_err(|_| AuthError::Invalid("malformed carrier token"))?;
-                sessions.verify_token(token, self.origin.host(), route, unix_seconds()?).map(Some)
-            }
-            (Front::Edge, _, _) => Ok(None),
+        let headers = request.headers();
+        match self.front {
+            Front::Relay(_) => CarrierIdentity::from_relay_headers(headers),
+            Front::Edge => self.carrier.verify_credential(headers, self.origin.host(), request.uri().path(), route),
         }
     }
 }

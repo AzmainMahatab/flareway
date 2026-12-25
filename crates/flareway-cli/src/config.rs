@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
-use flareway::LoginLifetime;
+use flareway::{LoginLifetime, ZoneHostname};
 use flareway_auth::MailRule;
 use flareway_edge::ingress::PathPrefix;
 use flareway_relay::worker::WorkerName;
@@ -52,6 +52,7 @@ pub struct HealthConfigSection {
 #[serde(deny_unknown_fields)]
 pub struct RelayConfigSection {
     pub backend: Option<BackendArg>,
+    pub hostname: Option<ZoneHostname>,
 }
 
 #[derive(Default)]
@@ -177,6 +178,10 @@ pub fn parse_serve_config(text: &str, base_dir: &Path) -> anyhow::Result<ServeCo
     let tcp = parse_tcp_routes(raw.tcp)?;
     let e2e_key_file = resolve_opt_path(raw.e2e_key_file, base_dir, "e2e_key_file")?;
     ensure!(!(raw.e2e && e2e_key_file.is_some()), "e2e and e2e_key_file cannot both be set in config");
+    ensure!(
+        raw.relay.hostname.is_none() || raw.relay.backend.is_none_or(|backend| backend == BackendArg::Zone),
+        "relay.hostname needs relay.backend = \"zone\""
+    );
 
     let auth = AuthConfigSection {
         password_file: resolve_opt_path(raw.auth.password_file, base_dir, "auth.password_file")?,
@@ -467,6 +472,8 @@ no_tls_verify = true
             "[[http]]\nprefix = \"/.cloudflared/callback\"\norigin = 8080",
             "[[http]]\nprefix = \"/\"\norigin = 8080\nstrip_prefix = true",
             "[[http]]\norigin = 3000\n[[http]]\nprefix = \"/\"\norigin = 4000",
+            "[relay]\nbackend = \"vpc\"\nhostname = \"app.example.com\"",
+            "[relay]\nhostname = \"box.alice.workers.dev\"",
             "[logging]\nlog_retain = 0",
             "[logging]\nlog = \"   \"",
             "[logging]\nfile_log = \"\"",

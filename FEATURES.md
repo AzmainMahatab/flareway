@@ -18,6 +18,8 @@
   restarts reconnect in seconds without touching the Worker, and server-sent events arrive as they are sent. `--backend
   relay` uses a quick tunnel and needs only Workers Scripts: Edit. `auto`, the default, takes `vpc` when the token allows
   it and no email login is configured.
+- **Your own domain:** `--hostname app.example.com` serves at a name in your Cloudflare zone without a Worker, so its daily
+  request limit does not apply. flareway manages the DNS record and never changes one it did not create.
 - **Quick tunnels:** `flareway quick --http <addr> --ssh <addr>` gives a random `*.trycloudflare.com` URL. Its
   readiness probes resolve through Cloudflare DNS, so Windows' negative DNS cache can't poison the new name.
 - **One hostname for SSH, TCP and multiple HTTP origins.** `/.flareway/ssh` carries SSH, `/.flareway/tcp/NAME` carries named TCP

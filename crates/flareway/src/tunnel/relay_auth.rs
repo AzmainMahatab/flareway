@@ -16,6 +16,7 @@ use flareway_relay::worker::RelaySettings;
 use http::Uri;
 use tracing::warn;
 
+use super::backend::RelayBackend;
 use super::relay::RelayCheckpoint;
 use crate::error::{Error, Result};
 use crate::origin::RouteSet;
@@ -145,15 +146,20 @@ impl ResolvedAuth {
         if self.email.is_some() { AuthMode::Otp } else { AuthMode::Public }
     }
 
-    /// Gives a protected tunnel its relay secret and removes it from an unprotected one; returns whether it changed.
-    pub(super) fn prepare(&self, checkpoint: &mut RelayCheckpoint) -> Result<bool> {
-        let protected = self.email.is_some()
+    const fn is_protected(&self) -> bool {
+        self.email.is_some()
             || self.password.is_some()
             || self.passkeys.is_some()
             || self.tcp_secret.is_some()
             || self.ssh_secret.is_some()
-            || self.policy.is_some();
-        match (protected, checkpoint.relay_secret.is_some()) {
+            || self.policy.is_some()
+    }
+
+    /// Gives a protected tunnel behind a Worker its relay secret and removes it from any other; returns whether it
+    /// changed.
+    pub(super) fn prepare(&self, checkpoint: &mut RelayCheckpoint, backend: &RelayBackend) -> Result<bool> {
+        let needs_proof = self.is_protected() && !matches!(backend, RelayBackend::Zone(_));
+        match (needs_proof, checkpoint.relay_secret.is_some()) {
             (true, false) => checkpoint.relay_secret = Some(Secret::random()?),
             (false, true) => checkpoint.relay_secret = None,
             (true, true) | (false, false) => return Ok(false),
@@ -175,15 +181,24 @@ impl ResolvedAuth {
         })
     }
 
-    /// Puts `inner` behind the relay proof, sign-in and carrier checks when the tunnel is protected.
+    /// Puts `inner` behind sign-in and carrier checks, and the relay proof if there is a Worker, when the tunnel is
+    /// protected.
     pub(super) fn guard(
         &self,
         inner: Ingress,
         checkpoint: &RelayCheckpoint,
-        relay: &Uri,
+        backend: &RelayBackend,
+        public: &Uri,
         sessions: &SessionRegistry,
     ) -> Result<Ingress> {
-        let Some(proof) = &checkpoint.relay_secret else { return Ok(inner) };
+        if !self.is_protected() {
+            return Ok(inner);
+        }
+        let front = match (backend, &checkpoint.relay_secret) {
+            (RelayBackend::Zone(_), _) => Front::Edge,
+            (_, Some(proof)) => Front::Relay(proof.clone()),
+            (_, None) => return Err(Error::InvalidConfig("a protected relay needs a relay secret".into())),
+        };
         let email = self
             .email
             .as_ref()
@@ -201,10 +216,10 @@ impl ResolvedAuth {
             .transpose()?;
         let carrier = CarrierGuardConfig {
             sessions: Some(sessions.clone()),
-            ssh_secret: self.ssh_secret.is_some() || self.tcp_secret.is_some(),
-            tcp_secret: self.tcp_secret.is_some(),
+            ssh_secret: self.ssh_secret.clone(),
+            tcp_secret: self.tcp_secret.clone(),
         };
-        let origin = PublicOrigin::new(relay)?;
+        let origin = PublicOrigin::new(public)?;
         let sign_in = if email.is_none() && self.password.is_none() && self.passkeys.is_none() {
             None
         } else {
@@ -217,7 +232,7 @@ impl ResolvedAuth {
             };
             Some(SignIn::new(origin.clone(), options)?)
         };
-        let guard = GuardedIngress::new(inner, Front::Relay(proof.clone()), origin, sign_in, carrier);
+        let guard = GuardedIngress::new(inner, front, origin, sign_in, carrier);
         Ok(Ingress::default().fallback(Service::Guarded(guard)))
     }
 }
@@ -323,7 +338,7 @@ mod tests {
             assert_eq!(resolved.mode(), AuthMode::Public, "only the email broker needs a quick tunnel");
             assert_eq!(resolved.policy.as_ref().map_or(0, |policy| policy.issuers.len()), issuers);
             let mut checkpoint = checkpoint();
-            assert!(resolved.prepare(&mut checkpoint).expect("prepare"));
+            assert!(resolved.prepare(&mut checkpoint, &RelayBackend::Relay).expect("prepare"));
             assert!(checkpoint.relay_secret.is_some(), "the relay must not be bypassed");
         }
 
@@ -342,8 +357,8 @@ mod tests {
         };
         let resolved = auth.resolve(&routes(false, true, true)).expect("resolve");
         let mut checkpoint = checkpoint();
-        assert!(resolved.prepare(&mut checkpoint).expect("prepare"));
-        assert!(!resolved.prepare(&mut checkpoint).expect("already prepared"));
+        assert!(resolved.prepare(&mut checkpoint, &RelayBackend::Relay).expect("prepare"));
+        assert!(!resolved.prepare(&mut checkpoint, &RelayBackend::Relay).expect("already prepared"));
         let settings = resolved.relay_settings(&checkpoint, resolved.policy.as_ref()).expect("settings");
         assert!(settings.relay_secret.is_some());
         assert!(settings.tcp_secret.is_some_and(|s| s.matches("tcp-secret-value-at-least-32-bytes")));
@@ -351,7 +366,7 @@ mod tests {
         assert!(settings.access_policy.is_some());
 
         let open = RelayAuth::default().resolve(&routes(true, false, false)).expect("resolve");
-        assert!(open.prepare(&mut checkpoint).expect("prepare"));
+        assert!(open.prepare(&mut checkpoint, &RelayBackend::Relay).expect("prepare"));
         assert!(checkpoint.relay_secret.is_none(), "an unprotected tunnel must not keep requiring the relay proof");
     }
 }

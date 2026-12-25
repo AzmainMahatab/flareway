@@ -1,4 +1,4 @@
-//! The two kinds of tunnel a relay Worker can forward to, and how one is obtained.
+//! The kinds of tunnel behind a fixed address, and how one is obtained.
 
 use flareway_auth::Secret;
 use flareway_edge::ProtocolError;
@@ -7,6 +7,7 @@ use flareway_edge::quick::{AuthMode, QuickTunnel};
 use flareway_relay::api::ApiError;
 use flareway_relay::named_tunnel::tunnel_name;
 use flareway_relay::worker::{Relay, RelayTarget, WorkerName};
+use flareway_relay::zone::ZoneHostname;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -15,8 +16,8 @@ use super::relay::{CredentialStore, RelayCheckpoint, TunnelNetwork};
 use crate::error::{Error, Result};
 use crate::{retry, session};
 
-/// How the relay Worker reaches the connector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// How the fixed address reaches the connector.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum RelayBackend {
     /// [`Self::Vpc`] where the account token allows it and no email login is configured, otherwise [`Self::Relay`].
     #[default]
@@ -26,6 +27,9 @@ pub enum RelayBackend {
     Vpc,
     /// A quick tunnel at `trycloudflare.com`, replaced whenever it expires. `Workers Scripts: Edit` is enough.
     Relay,
+    /// A permanent tunnel of the account at this hostname in one of its zones, without a Worker. The account token
+    /// needs `Cloudflare Tunnel: Edit`, and `Zone: Read` and `DNS: Edit` for that zone.
+    Zone(ZoneHostname),
 }
 
 /// The tunnel behind a relay Worker, with what it takes to serve it.
@@ -33,7 +37,7 @@ pub enum RelayBackend {
 #[serde(rename_all = "snake_case")]
 pub enum BackendTunnel {
     Quick(QuickTunnel),
-    /// A permanent tunnel of the account, reached through Workers VPC.
+    /// A permanent tunnel of the account, reached through Workers VPC or a DNS record.
     Named(TunnelCredentials),
 }
 
@@ -94,7 +98,7 @@ pub(super) struct TunnelSource<N> {
     pub(super) relay: Relay,
     pub(super) name: WorkerName,
     pub(super) mode: AuthMode,
-    backend: RelayBackend,
+    pub(super) backend: RelayBackend,
 }
 
 impl<N: TunnelNetwork> TunnelSource<N> {
@@ -107,9 +111,11 @@ impl<N: TunnelNetwork> TunnelSource<N> {
     ) -> Result<Self> {
         // Why: the login broker only sends browsers back to a trycloudflare.com host, which a permanent tunnel lacks.
         let backend = match (requested, mode) {
-            (RelayBackend::Vpc, AuthMode::Otp) => {
+            (RelayBackend::Vpc | RelayBackend::Zone(_), AuthMode::Otp) => {
                 return Err(Error::InvalidConfig(
-                    "email login needs a quick tunnel: use the relay or auto backend instead of vpc".into(),
+                    "email login needs a quick tunnel: use the relay or auto backend, or sign in with a password or \
+                     passkey"
+                        .into(),
                 ));
             }
             (RelayBackend::Auto, AuthMode::Otp) => RelayBackend::Relay,
@@ -191,6 +197,15 @@ impl<N: TunnelNetwork> TunnelSource<N> {
                 if matches!(err, ApiError::Refused { .. }) && !err.is_transient())
     }
 
+    /// Names the permissions that the chosen backend needs, if `err` is about them.
+    fn access_error(&self, err: ApiError) -> Error {
+        match self.backend {
+            RelayBackend::Zone(_) => zone_error(err),
+            _ if !err.is_permission_denied() => Error::Relay(err),
+            RelayBackend::Auto | RelayBackend::Vpc | RelayBackend::Relay => Error::VpcAccess(err),
+        }
+    }
+
     async fn quick(&self, stop: &CancellationToken) -> Result<Option<BackendTunnel>> {
         let quick = session::unless_cancelled(stop, self.network.provision(self.mode)).await?;
         if let Some(quick) = &quick {
@@ -200,9 +215,12 @@ impl<N: TunnelNetwork> TunnelSource<N> {
     }
 
     async fn first_named(&self) -> Result<BackendTunnel> {
+        if matches!(self.backend, RelayBackend::Zone(_)) {
+            return self.named().await;
+        }
         retry::transient("checking access to Workers VPC", ApiError::is_transient, || self.relay.check_vpc_access())
             .await
-            .map_err(vpc_error)?;
+            .map_err(|err| self.access_error(err))?;
         self.named().await
     }
 
@@ -218,7 +236,7 @@ impl<N: TunnelNetwork> TunnelSource<N> {
             self.relay.create_tunnel(&self.name, secret).await
         })
         .await
-        .map_err(vpc_error)?;
+        .map_err(|err| self.access_error(err))?;
         info!(tunnel = tunnel_name(&self.name), id = %created.id, "tunnel created");
         Ok(BackendTunnel::Named(TunnelCredentials {
             account_tag: created.account_tag,
@@ -230,8 +248,8 @@ impl<N: TunnelNetwork> TunnelSource<N> {
 
 const FALLING_BACK: &str = "the vpc backend is not available; using the relay backend with a quick tunnel instead";
 
-fn vpc_error(err: ApiError) -> Error {
-    if err.is_permission_denied() { Error::VpcAccess(err) } else { Error::Relay(err) }
+pub(super) fn zone_error(err: ApiError) -> Error {
+    if err.is_permission_denied() { Error::ZoneAccess(err) } else { Error::Relay(err) }
 }
 
 impl Acquired {

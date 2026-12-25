@@ -51,6 +51,15 @@ pub enum Error {
     VpcAccess(#[source] flareway_relay::api::ApiError),
     #[cfg(feature = "relay")]
     #[error(
+        "the zone backend needs an account token with Cloudflare Tunnel: Edit, and Zone: Read and DNS: Edit for the \
+         hostname's zone: {0}"
+    )]
+    ZoneAccess(#[source] flareway_relay::api::ApiError),
+    #[cfg(feature = "relay")]
+    #[error(transparent)]
+    ZoneHostname(#[from] flareway_relay::zone::InvalidHostname),
+    #[cfg(feature = "relay")]
+    #[error(
         "another connector created a new tunnel for {name}; stop that one, or clean {name} up before starting again"
     )]
     TunnelTakenOver { name: String },

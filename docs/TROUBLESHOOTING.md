@@ -15,6 +15,15 @@ flareway logs to stderr and to daily files under `<state-root>/logs` (see README
 **Workers Scripts: Edit** on the account. The `vpc` backend also needs **Cloudflare Tunnel: Edit** and **Connectivity
 Directory: Admin**; without them `--backend auto` warns and uses a quick tunnel.
 
+**`no active zone of this account holds HOSTNAME, or the token lacks Zone: Read for it`**: the domain must be on
+Cloudflare DNS in the account of `--account-id`, with its name servers already switched, and the token must include it.
+
+**`HOSTNAME already has a DNS record that flareway did not create for this tunnel; refusing to change it`**: delete that
+record in the dashboard, or choose another `--hostname`. A record of another `--name` counts too.
+
+**A browser reports a certificate or TLS error at your own hostname**: Cloudflare's free certificate covers one level below
+the domain. Use `app.example.com` instead of `a.b.example.com`. A new domain can also wait some time for its certificate.
+
 **`Worker NAME is not tagged as owned by flareway; refusing to modify it`**: a Worker with that name already exists
 and was not created by flareway. Choose another `--name`; flareway never overwrites or deletes unowned Workers.
 
