@@ -35,6 +35,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const HOSTNAME: &str = "loopback-test.trycloudflare.com";
+const ZONE_HOSTNAME: &str = "app.example.com";
 
 /// Awaits `step`, or fails naming the line that waited.
 #[track_caller]
@@ -277,7 +278,7 @@ async fn a_tunnel_in_a_zone_checks_the_shared_secret_without_a_worker() {
         .expect("name")
         .tcp("pg", &silent_origin().await.to_string())
         .expect("origin")
-        .backend(flareway::RelayBackend::Zone("app.example.com".parse().expect("hostname")))
+        .backend(flareway::RelayBackend::Zone(ZONE_HOSTNAME.parse().expect("hostname")))
         .tcp_secret(secret.clone())
         .protocol(ProtocolMode::Http2)
         .http_client(flareway::auth::http_client_builder().expect("TLS").no_proxy().build().expect("client"))
@@ -285,7 +286,7 @@ async fn a_tunnel_in_a_zone_checks_the_shared_secret_without_a_worker() {
         .endpoints(endpoints)
         .start(CancellationToken::new());
     let tunnel = within(tunnel).await.expect("tunnel starts");
-    assert_eq!(tunnel.hostname(), "app.example.com");
+    assert_eq!(tunnel.hostname(), ZONE_HOSTNAME);
 
     let mut requests = within(edge.registered.recv()).await.expect("a registered connection");
     for (presented, expected) in [
@@ -344,13 +345,14 @@ impl Captured {
     }
 }
 
-// Why one thread: the log subscriber is set for this thread only and must also see the tunnel's tasks.
 #[tokio::test]
 async fn a_quick_tunnel_serves_on_loopback_and_names_itself_in_health_and_audit_events() {
     let log = Captured::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt().json().with_writer(move || writer.clone()).finish();
-    let _logging = tracing::subscriber::set_default(subscriber);
+    // Why for the whole process: `tracing` asks only the current thread's subscriber when a log statement first runs, so the
+    // other test here would switch the audit events off for a subscriber of this thread.
+    tracing::subscriber::set_global_default(subscriber).expect("the only subscriber");
 
     let mut edge = Edge::start().await;
     let endpoints = CloudflareEndpoints {
@@ -400,9 +402,12 @@ async fn a_quick_tunnel_serves_on_loopback_and_names_itself_in_health_and_audit_
     drop(session);
     within(tunnel.shutdown()).await.expect("clean shutdown");
 
-    let audited: Vec<_> = log.events().into_iter().filter(|event| event["target"] == flareway::AUDIT_TARGET).collect();
-    assert!(!audited.is_empty(), "the carrier session was audited");
-    for event in audited {
+    let events = log.events();
+    // The other test here serves a tunnel of its own.
+    let audited = events.iter().filter(|event| event["target"] == flareway::AUDIT_TARGET);
+    let ours: Vec<_> = audited.filter(|event| event["fields"]["tunnel"] != ZONE_HOSTNAME).collect();
+    assert!(!ours.is_empty(), "the carrier session was audited");
+    for event in ours {
         assert_eq!(event["fields"]["tunnel"], HOSTNAME, "{event}");
     }
 }
