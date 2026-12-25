@@ -20,6 +20,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::layer::{Layer, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
 
 // Why: the controller checks a tunnel within seconds; the limit only ends a run whose controller has gone.
 const CONTROLLER_DEADLINE: Duration = Duration::from_mins(5);
@@ -50,7 +53,10 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(activity: *mut ANativeActivity
 fn run(files: &Path) {
     let events = Events(Mutex::new(append(&files.join("events.jsonl"))));
     let trace = files.join("trace.log");
-    tracing_subscriber::fmt().with_ansi(false).with_writer(move || append(&trace)).init();
+    // Why debug: the connector logs why it refused a sign-in only there.
+    let levels = Targets::new().with_default(LevelFilter::INFO).with_target("flareway", LevelFilter::DEBUG);
+    let log = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(move || append(&trace));
+    tracing_subscriber::registry().with(log.with_filter(levels)).init();
     let panics = files.join("events.jsonl");
     std::panic::set_hook(Box::new(move |panic| {
         let _ = writeln!(append(&panics), "{}", json!({"event": "panic", "message": panic.to_string()}));

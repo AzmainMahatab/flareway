@@ -275,8 +275,11 @@ def verify_relay(device: Device, email: str | None) -> None:
     address = device.wait_for("login_url")["url"]
     if email:
         sign_in_by_hand(device, address)
-        device.wait_for("login_used", deadline=LOGIN_DEADLINE)
-        check(True, "the emailed code signs in and its token opens a TCP route")
+        used = device.wait_for("login_used", "login_refused", deadline=LOGIN_DEADLINE)
+        check(
+            used["event"] == "login_used",
+            "the emailed code signs in and its token opens a TCP route",
+        )
     else:
         answer_login(device, address)
         refused = device.wait_for("login_refused", "login_used")

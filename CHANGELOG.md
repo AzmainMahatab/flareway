@@ -24,6 +24,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - Access policies refuse an Ed25519 public key that encodes no curve point; such a key was accepted before and never verified anything.
 - `flareway serve` runs on the library's relay supervisor. Its validation messages name settings (`allow_tcp_email requires ...`) instead of flags, and its warnings about gaps in the protection appear when the tunnel starts, not at `service install`.
+- A login refused because of its lifetime names the bound it broke and the times relative to the connector's clock, in the debug log.
 - `TunnelConfig::new` takes the tunnel's public hostname, `session::run` a `TunnelConfig`, and `quick::provision` the API's address.
 - Library builds with `default-features = false` must now name a crypto backend, `aws-lc-rs` or `ring`.
 - `flareway_edge::EdgeError` carries protocol failures as `EdgeError::Protocol(ProtocolError)`.

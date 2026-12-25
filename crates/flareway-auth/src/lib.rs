@@ -68,6 +68,11 @@ pub enum AuthError {
     Recipient,
     #[error("broker assertion verification failed: {0}")]
     Assertion(#[from] jsonwebtoken::errors::Error),
+    /// The times are seconds from this machine's clock, which tells a wrong clock from a stale login.
+    #[error(
+        "broker assertion refused: {reason} (seconds from now: issued {issued}, expires {expires}, identity expires {identity_expires})"
+    )]
+    Lifetime { reason: &'static str, issued: i64, expires: i64, identity_expires: i64 },
     #[error("broker verification key is unavailable")]
     Key,
     #[error("broker request failed: {0}")]

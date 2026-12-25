@@ -46,7 +46,7 @@ Pre-itemized build history (phases 0–8) lives in [completed phases](docs/roadm
 - [x] R40 Facade-level Worker cleanup and listing — `flareway` exposes ownership-checked Worker deletion and listing of `flareway`-tagged Workers directly on the library API [details](docs/roadmap/R40.md#r40-facade-level-worker-cleanup-and-listing)
 - [x] R41 Injectable TLS client config for carrier and edge verification — `CarrierDialer` and `TcpForwarderBuilder` accept a caller-supplied `Arc<rustls::ClientConfig>` for Android and custom-CA hosts [details](docs/roadmap/R41.md#r41-injectable-tls-client-config-for-carrier-and-edge-verification)
 - [ ] R42 Leave Cloudflare's deprecated script listing — deployment, listing and cleanup find Workers and their tags without a deprecated API operation [details](docs/roadmap/R42.md#r42-leave-cloudflares-deprecated-script-listing)
-- [~] R43 Servers and Email OTP login inside Android apps — edge discovery and certificate checks work without an Android `Context`, so an embedding app can serve tunnels and sign in by mail [details](docs/roadmap/R43.md#r43-servers-and-email-otp-login-inside-android-apps) ⏸ since 2026-12-25: a sign-in on the emulator with a code mailed to the user
+- [~] R43 Servers and Email OTP login inside Android apps — edge discovery and certificate checks work without an Android `Context`, so an embedding app can serve tunnels and sign in by mail [details](docs/roadmap/R43.md#r43-servers-and-email-otp-login-inside-android-apps) ⏸ since 2026-12-25: a sign-in on the emulator with a correct clock (S6)
 
 ## Reliability
 
@@ -72,6 +72,7 @@ Pre-itemized build history (phases 0–8) lives in [completed phases](docs/roadm
 - [x] S3 Long lines inside `tokio::select!` — rustfmt skips macro bodies; `connection.rs:136-138` and `quic_connection.rs:152,167` exceed 120 columns [details](docs/roadmap/S3.md#s3-long-lines-inside-tokioselect)
 - [x] S4 Token maps keyed by raw secrets — `flow.rs` keys pending, ticket and session maps by a SHA-256 digest with constant-time `Secret` equality instead of `BTreeMap<Secret, _>` [details](docs/roadmap/S4.md#s4-token-maps-keyed-by-raw-secrets)
 - [x] S5 Readiness probe rebuilds its HTTP client — `ready.rs` builds a new `reqwest::Client` (TLS roots included) every 2 s probe [details](docs/roadmap/S5.md#s5-readiness-probe-rebuilds-its-http-client)
+- [~] S6 Cloudflare's login identity expires within seconds — a clock a few seconds fast is enough to refuse a sign-in with a mailed code, with Cloudflare's own client too [details](docs/roadmap/S6.md#s6-cloudflares-login-identity-expires-within-seconds)
 
 ## Library candidates
 

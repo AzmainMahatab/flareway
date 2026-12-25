@@ -58,6 +58,31 @@ struct Claims {
     state: String,
 }
 
+impl Claims {
+    fn lifetime_error(&self, now: u64) -> Option<&'static str> {
+        let latest_start = now.saturating_add(CLOCK_SKEW);
+        if self.exp <= now {
+            Some("it has expired")
+        } else if self.iat > latest_start || self.nbf.is_some_and(|time| time > latest_start) {
+            Some("it is not valid yet")
+        } else if self.iat > self.exp || self.exp - self.iat > ASSERTION_TTL {
+            Some("its lifetime is out of bounds")
+        } else if self.identity_exp <= now {
+            Some("the Access identity has expired")
+        } else if self.exp > self.identity_exp {
+            Some("it outlives the Access identity")
+        } else {
+            None
+        }
+    }
+}
+
+/// `time` in seconds from `now`, negative when it has passed.
+fn offset(time: u64, now: u64) -> i64 {
+    // Only a claim billions of years ahead does not fit.
+    time.checked_signed_diff(now).unwrap_or(i64::MAX)
+}
+
 #[derive(Deserialize)]
 struct KeySet {
     keys: Vec<BrokerKey>,
@@ -213,15 +238,13 @@ fn validate_claims(
     rules: &[MailRule],
     now: u64,
 ) -> Result<Identity, AuthError> {
-    if claims.exp <= now
-        || claims.iat > now.saturating_add(CLOCK_SKEW)
-        || claims.iat > claims.exp
-        || claims.exp - claims.iat > ASSERTION_TTL
-        || claims.nbf.is_some_and(|time| time > now.saturating_add(CLOCK_SKEW))
-        || claims.identity_exp <= now
-        || claims.exp > claims.identity_exp
-    {
-        return Err(AuthError::Invalid("invalid broker assertion or identity lifetime"));
+    if let Some(reason) = claims.lifetime_error(now) {
+        return Err(AuthError::Lifetime {
+            reason,
+            issued: offset(claims.iat, now),
+            expires: offset(claims.exp, now),
+            identity_expires: offset(claims.identity_exp, now),
+        });
     }
     if claims.assertion_type != "quick_tunnel_auth"
         || claims.callback_host != hostname
@@ -316,18 +339,18 @@ mod tests {
     #[test]
     fn rejects_expired_future_overlong_and_missing_lifetimes() {
         let state = Secret::random().expect("state");
-        for (field, value) in [
-            ("exp", 1_000),
-            ("exp", 1_121),
-            ("iat", 1_031),
-            ("iat", 1_101),
-            ("nbf", 1_031),
-            ("identity_exp", 999),
-            ("identity_exp", 1_099),
+        for (field, value, reason) in [
+            ("exp", 1_000, "it has expired"),
+            ("exp", 1_121, "its lifetime is out of bounds"),
+            ("iat", 1_031, "it is not valid yet"),
+            ("nbf", 1_031, "it is not valid yet"),
+            ("identity_exp", 999, "the Access identity has expired"),
+            ("identity_exp", 1_099, "it outlives the Access identity"),
         ] {
             let mut claims = claims(&state);
             claims[field] = value.into();
-            assert!(verify(&claims, &header(), &state, 1_000).is_err(), "{field}={value}");
+            let refusal = verify(&claims, &header(), &state, 1_000).expect_err("outside its lifetime").to_string();
+            assert!(refusal.contains(reason), "{field}={value}: {refusal}");
         }
         for field in ["exp", "iat", "identity_exp"] {
             let mut claims = claims(&state);

@@ -569,7 +569,8 @@ fn error_response(error: &AuthError) -> Response<Bytes> {
         | AuthError::Ticket
         | AuthError::Browser
         | AuthError::Recipient
-        | AuthError::Assertion(_) => StatusCode::FORBIDDEN,
+        | AuthError::Assertion(_)
+        | AuthError::Lifetime { .. } => StatusCode::FORBIDDEN,
     };
     text_response(status, "sign-in failed; start a new login\n")
 }
