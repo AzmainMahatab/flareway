@@ -14,7 +14,7 @@ pub enum StreamKind {
     ConfigurationUpdate,
     /// An eyeball WebSocket, also the carrier for TCP-over-WebSocket services such as SSH.
     WebSocket,
-    /// A raw TCP flow from WARP private-network routing.
+    /// A raw TCP flow from the account's private network: a Workers VPC binding or a WARP client.
     Tcp,
     /// An ordinary HTTP request.
     Http,

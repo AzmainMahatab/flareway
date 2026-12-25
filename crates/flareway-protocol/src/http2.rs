@@ -6,7 +6,7 @@
 use bytes::Bytes;
 use h2::RecvStream;
 use h2::server::{Connection, SendResponse};
-use http::{HeaderValue, Request, Response, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Limited};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -14,7 +14,7 @@ use tracing::{debug, warn};
 
 use crate::ProtocolError;
 use crate::h2io::{EdgeBody, H2Duplex, duplex};
-use crate::headers::connector_response;
+use crate::headers::{connector_response, origin_response};
 use crate::request::{Exchange, StreamKind, classify};
 
 // Why: Go's HTTP/2 server windows, which cloudflared inherits (1 MiB per stream and per connection upload buffer).
@@ -29,6 +29,8 @@ pub enum EdgeStream {
     Control(H2Duplex),
     Configuration(ConfigurationPush),
     Request(EyeballRequest),
+    /// A TCP flow from the account's private network, such as a Workers VPC binding.
+    Tcp(H2Duplex),
 }
 
 /// One eyeball request. Answer it with [`crate::headers::origin_response`] as the head.
@@ -86,11 +88,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Http2Connection<T> {
                 StreamKind::ConfigurationUpdate => {
                     return Some(Ok(EdgeStream::Configuration(ConfigurationPush { request, respond })));
                 }
-                // Why: WARP private-network routing is not offered by this connector.
-                StreamKind::Tcp => {
-                    refuse(respond, StatusCode::BAD_GATEWAY);
-                    continue;
-                }
+                StreamKind::Tcp => return Some(accept_tcp(request, respond)),
                 StreamKind::WebSocket => Exchange::WebSocket,
                 StreamKind::Http => Exchange::Http,
             };
@@ -102,6 +100,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Http2Connection<T> {
 fn open_control(request: Request<RecvStream>, mut respond: SendResponse<Bytes>) -> Result<EdgeStream, ProtocolError> {
     let send = respond.send_response(Response::new(()), false)?;
     Ok(EdgeStream::Control(duplex(request.into_body(), send)))
+}
+
+fn accept_tcp(request: Request<RecvStream>, mut respond: SendResponse<Bytes>) -> Result<EdgeStream, ProtocolError> {
+    // Why: cloudflared acknowledges a TCP flow as an upgrade (`connection/connection.go` `AckConnection`).
+    let head = origin_response(StatusCode::SWITCHING_PROTOCOLS, &HeaderMap::new());
+    let send = respond.send_response(head, false)?;
+    Ok(EdgeStream::Tcp(duplex(request.into_body(), send)))
 }
 
 fn refuse(mut respond: SendResponse<Bytes>, status: StatusCode) {

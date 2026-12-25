@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::EdgeError;
 use crate::ingress::Ingress;
+use crate::private_http;
 use crate::service::EdgeRequest;
 use crate::tls::http2_server_name;
 use crate::transport::{EdgeBody, EdgeResponder};
@@ -213,6 +214,11 @@ impl Connector {
             }
             EdgeStream::Configuration(push) => {
                 streams.spawn(push.acknowledge());
+            }
+            EdgeStream::Tcp(stream) => {
+                let ingress = Arc::clone(&self.ingress);
+                let tunnel = Arc::clone(&self.hostname);
+                streams.spawn(private_http::serve(stream, ingress, tunnel, shutdown.clone()));
             }
             EdgeStream::Request(asked) => {
                 let ingress = Arc::clone(&self.ingress);

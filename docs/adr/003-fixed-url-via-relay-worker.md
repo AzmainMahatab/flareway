@@ -1,6 +1,7 @@
 # ADR 003: A fixed URL from a workers.dev relay in front of a quick tunnel
 
-**Status:** accepted (2026-09-30)
+**Status:** accepted (2026-09-30). Amended by [ADR 018](018-workers-vpc-backend.md), which adds Workers VPC as a second
+backend; this one remains.
 
 ## Context
 

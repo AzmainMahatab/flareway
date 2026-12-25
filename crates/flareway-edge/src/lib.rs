@@ -10,6 +10,7 @@ mod connection;
 pub mod discovery;
 mod error;
 pub mod ingress;
+mod private_http;
 mod quic_connection;
 pub mod quick;
 pub mod service;

@@ -24,7 +24,11 @@ pub enum StreamKind {
 }
 
 pub enum Connect {
-    Http { exchange: Exchange, request: Box<Request<()>> },
+    Http {
+        exchange: Exchange,
+        request: Box<Request<()>>,
+    },
+    /// A TCP flow from the account's private network, such as a Workers VPC binding.
     Tcp,
 }
 
@@ -177,10 +181,11 @@ pub fn response(status: StatusCode, headers: &HeaderMap) -> Result<Vec<u8>, Prot
     encode_response(&message)
 }
 
-pub fn failure(cause: &str) -> Result<Vec<u8>, ProtocolError> {
+/// Accepts a [`Connect::Tcp`] stream; its raw bytes follow in both directions.
+pub fn accept_tcp() -> Result<Vec<u8>, ProtocolError> {
     let mut message = Builder::new_default();
     let mut root = message.init_root::<connect_response::Builder<'_>>();
-    root.set_error(cause);
+    root.set_error("");
     root.init_metadata(0);
     encode_response(&message)
 }

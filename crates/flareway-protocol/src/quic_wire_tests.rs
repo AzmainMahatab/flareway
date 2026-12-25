@@ -140,13 +140,10 @@ async fn preserves_non_utf8_http_header_values_in_both_directions() {
 }
 
 #[test]
-fn unsupported_tcp_flow_is_an_explicit_connect_failure() {
-    let bytes = failure("private-network TCP routing is not supported").expect("failure response");
+fn an_accepted_tcp_flow_carries_no_error_and_no_http_metadata() {
+    let bytes = accept_tcp().expect("acceptance");
     let message = capnp::serialize::read_message(&bytes[8..], ReaderOptions::new()).expect("frame");
     let response: connect_response::Reader<'_> = message.get_root().expect("response");
-    assert_eq!(
-        response.get_error().expect("error").to_str().expect("text"),
-        "private-network TCP routing is not supported"
-    );
+    assert_eq!(response.get_error().expect("error").to_str().expect("text"), "");
     assert!(response.get_metadata().expect("metadata").is_empty());
 }

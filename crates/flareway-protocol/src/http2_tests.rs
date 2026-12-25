@@ -1,7 +1,7 @@
 use h2::SendStream;
 use h2::client::{ResponseFuture, SendRequest};
 use http::HeaderName;
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 use super::*;
 use crate::request::{INTERNAL_TCP_PROXY_SRC, INTERNAL_UPGRADE};
@@ -51,16 +51,17 @@ async fn connect() -> (Http2Connection<DuplexStream>, Edge) {
 }
 
 #[tokio::test]
-async fn refuses_what_the_connector_does_not_offer_and_returns_the_rest() {
+async fn hands_out_each_kind_of_stream_and_refuses_a_second_control_stream() {
     let (mut connector, mut edge) = connect().await;
     let control = edge.open(INTERNAL_UPGRADE, "control-stream", b"");
     let second_control = edge.open(INTERNAL_UPGRADE, "control-stream", b"");
-    let private_network = edge.open(INTERNAL_TCP_PROXY_SRC, "warp", b"");
+    let private_network = edge.open(INTERNAL_TCP_PROXY_SRC, "warp", b"ping");
     let _socket = edge.open(INTERNAL_UPGRADE, "websocket", b"");
 
     assert!(!connector.control_opened());
     assert!(matches!(connector.accept().await, Some(Ok(EdgeStream::Control(_)))));
     assert!(connector.control_opened());
+    let Some(Ok(EdgeStream::Tcp(mut flow))) = connector.accept().await else { panic!("a TCP flow") };
     let Some(Ok(EdgeStream::Request(asked))) = connector.accept().await else { panic!("an eyeball request") };
     assert_eq!(asked.exchange, Exchange::WebSocket);
     assert_eq!(asked.request.uri().path(), "/page");
@@ -68,7 +69,15 @@ async fn refuses_what_the_connector_does_not_offer_and_returns_the_rest() {
     tokio::spawn(async move { while connector.accept().await.is_some() {} });
     assert_eq!(control.await.expect("answer").status(), StatusCode::OK);
     assert_eq!(second_control.await.expect("answer").status(), StatusCode::BAD_REQUEST);
-    assert_eq!(private_network.await.expect("answer").status(), StatusCode::BAD_GATEWAY);
+    let accepted = private_network.await.expect("answer");
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let mut received = String::new();
+    flow.read_to_string(&mut received).await.expect("the flow's bytes");
+    assert_eq!(received, "ping");
+    flow.write_all(b"pong").await.expect("reply");
+    flow.shutdown().await.expect("end of the flow");
+    let reply = EdgeBody::new(accepted.into_body()).collect().await.expect("body").to_bytes();
+    assert_eq!(&reply[..], b"pong");
 }
 
 #[tokio::test]
@@ -82,9 +91,9 @@ async fn an_abandoned_request_leaves_the_connection_working() {
     assert!(abandoned.await.is_err(), "the abandoned request is reset");
     // Why the result does not matter: the reset may have closed the stream here already.
     let _ = late.send_data(Bytes::from_static(b"late"), true);
-    assert_eq!(next.await.expect("answer").status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(next.await.expect("answer").status(), StatusCode::OK);
     let after = edge.open(INTERNAL_TCP_PROXY_SRC, "warp", b"");
-    assert_eq!(after.await.expect("answer").status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(after.await.expect("answer").status(), StatusCode::OK);
 }
 
 #[tokio::test]

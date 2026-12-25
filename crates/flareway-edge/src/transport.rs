@@ -5,27 +5,62 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::{Bytes, BytesMut};
+use futures_util::TryStreamExt;
+use futures_util::stream::MapErr;
 use http::{HeaderMap, StatusCode};
 use http_body::{Body, Frame, SizeHint};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio_util::io::poll_read_buf;
+use http_body_util::BodyDataStream;
+use hyper::body::Incoming;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, ReadHalf, WriteHalf};
+use tokio_util::io::{StreamReader, poll_read_buf};
 
 use flareway_protocol::h2io::{self, H2Reader, H2Writer};
 use flareway_protocol::{headers, quic_wire};
 
-// Why: matches 64 KiB socket/proxy streaming chunks so Quinn can coalesce ready frames directly into
+use crate::private_http::{PrivateResponder, PrivateWriter};
+
+// Why: matches 64 KiB socket/proxy streaming chunks so the stream can coalesce ready frames directly into
 // BytesMut spare capacity without zero-initializing stack buffers or copying slices on every poll.
-const QUIC_BODY_READ_CHUNK: usize = 64 * 1024;
+const BODY_READ_CHUNK: usize = 64 * 1024;
 
 pub enum EdgeBody {
     Http2(h2io::EdgeBody),
-    Quic(QuicBody),
+    Quic(RawBody<quinn::RecvStream>),
+    /// A request inside a private-network stream.
+    Private(Incoming),
+    /// What follows the WebSocket upgrade of such a request.
+    Upgraded(RawBody<ReadHalf<DuplexStream>>),
 }
 
-pub struct QuicBody {
-    recv: quinn::RecvStream,
+/// A body without framing of its own: every byte until the stream ends.
+pub struct RawBody<R> {
+    recv: R,
     buf: BytesMut,
     finished: bool,
+}
+
+impl<R: AsyncRead + Unpin> RawBody<R> {
+    fn new(recv: R) -> Self {
+        Self { recv, buf: BytesMut::new(), finished: false }
+    }
+
+    fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if self.finished {
+            return Poll::Ready(None);
+        }
+        self.buf.reserve(BODY_READ_CHUNK);
+        match std::task::ready!(poll_read_buf(Pin::new(&mut self.recv), cx, &mut self.buf)) {
+            Err(err) => {
+                self.finished = true;
+                Poll::Ready(Some(Err(err)))
+            }
+            Ok(0) => {
+                self.finished = true;
+                Poll::Ready(None)
+            }
+            Ok(_) => Poll::Ready(Some(Ok(Frame::data(self.buf.split().freeze())))),
+        }
+    }
 }
 
 impl EdgeBody {
@@ -36,7 +71,11 @@ impl EdgeBody {
 
     #[must_use]
     pub fn quic(recv: quinn::RecvStream) -> Self {
-        Self::Quic(QuicBody { recv, buf: BytesMut::new(), finished: false })
+        Self::Quic(RawBody::new(recv))
+    }
+
+    pub(crate) fn upgraded(recv: ReadHalf<DuplexStream>) -> Self {
+        Self::Upgraded(RawBody::new(recv))
     }
 
     #[must_use]
@@ -44,6 +83,11 @@ impl EdgeBody {
         match self {
             Self::Http2(body) => EdgeReader::Http2(H2Reader::new(body.into_inner())),
             Self::Quic(body) => EdgeReader::Quic(body.recv),
+            Self::Private(body) => {
+                let data = BodyDataStream::new(body).map_err(io::Error::other as fn(hyper::Error) -> io::Error);
+                EdgeReader::Private(StreamReader::new(data))
+            }
+            Self::Upgraded(body) => EdgeReader::Upgraded(body.recv),
         }
     }
 }
@@ -57,23 +101,11 @@ impl Body for EdgeBody {
             Self::Http2(body) => {
                 Pin::new(body).poll_frame(cx).map(|frame| frame.map(|result| result.map_err(io::Error::other)))
             }
-            Self::Quic(body) => {
-                if body.finished {
-                    return Poll::Ready(None);
-                }
-                body.buf.reserve(QUIC_BODY_READ_CHUNK);
-                match std::task::ready!(poll_read_buf(Pin::new(&mut body.recv), cx, &mut body.buf)) {
-                    Err(err) => {
-                        body.finished = true;
-                        Poll::Ready(Some(Err(err)))
-                    }
-                    Ok(0) => {
-                        body.finished = true;
-                        Poll::Ready(None)
-                    }
-                    Ok(_) => Poll::Ready(Some(Ok(Frame::data(body.buf.split().freeze())))),
-                }
+            Self::Quic(body) => body.poll_frame(cx),
+            Self::Private(body) => {
+                Pin::new(body).poll_frame(cx).map(|frame| frame.map(|result| result.map_err(io::Error::other)))
             }
+            Self::Upgraded(body) => body.poll_frame(cx),
         }
     }
 
@@ -81,6 +113,8 @@ impl Body for EdgeBody {
         match self {
             Self::Http2(body) => body.is_end_stream(),
             Self::Quic(body) => body.finished,
+            Self::Private(body) => body.is_end_stream(),
+            Self::Upgraded(body) => body.finished,
         }
     }
 
@@ -89,9 +123,14 @@ impl Body for EdgeBody {
     }
 }
 
+/// The data of a request inside a private-network stream, with hyper's errors as IO errors.
+type PrivateData = MapErr<BodyDataStream<Incoming>, fn(hyper::Error) -> io::Error>;
+
 pub enum EdgeReader {
     Http2(H2Reader),
     Quic(quinn::RecvStream),
+    Private(StreamReader<PrivateData, Bytes>),
+    Upgraded(ReadHalf<DuplexStream>),
 }
 
 impl AsyncRead for EdgeReader {
@@ -99,6 +138,8 @@ impl AsyncRead for EdgeReader {
         match self.get_mut() {
             Self::Http2(reader) => Pin::new(reader).poll_read(cx, buf),
             Self::Quic(reader) => Pin::new(reader).poll_read(cx, buf),
+            Self::Private(reader) => Pin::new(reader).poll_read(cx, buf),
+            Self::Upgraded(reader) => Pin::new(reader).poll_read(cx, buf),
         }
     }
 }
@@ -106,6 +147,8 @@ impl AsyncRead for EdgeReader {
 pub enum EdgeWriter {
     Http2(H2Writer),
     Quic(QuicWriter),
+    Private(PrivateWriter),
+    Upgraded(WriteHalf<DuplexStream>),
 }
 
 pub struct QuicWriter {
@@ -159,6 +202,8 @@ impl EdgeWriter {
         match self {
             Self::Http2(writer) => writer.send_bytes(data).await,
             Self::Quic(writer) => writer.send_bytes(data).await,
+            Self::Private(writer) => writer.send_bytes(data).await,
+            Self::Upgraded(writer) => writer.write_all(&data).await,
         }
     }
 
@@ -167,6 +212,9 @@ impl EdgeWriter {
             Self::Http2(writer) => writer.send_trailers(trailers),
             // Why: Cloudflare's QUIC metadata protocol has no trailer frame (quic_connection.go AddTrailer).
             Self::Quic(writer) => AsyncWriteExt::shutdown(writer).await,
+            Self::Private(writer) => writer.send_trailers(trailers).await,
+            // Why: an upgraded stream carries no HTTP message that trailers could end.
+            Self::Upgraded(writer) => writer.shutdown().await,
         }
     }
 }
@@ -176,6 +224,8 @@ impl AsyncWrite for EdgeWriter {
         match self.get_mut() {
             Self::Http2(writer) => Pin::new(writer).poll_write(cx, buf),
             Self::Quic(writer) => AsyncWrite::poll_write(Pin::new(writer), cx, buf),
+            Self::Private(writer) => Pin::new(writer).poll_write(cx, buf),
+            Self::Upgraded(writer) => Pin::new(writer).poll_write(cx, buf),
         }
     }
 
@@ -183,6 +233,8 @@ impl AsyncWrite for EdgeWriter {
         match self.get_mut() {
             Self::Http2(writer) => Pin::new(writer).poll_flush(cx),
             Self::Quic(writer) => Pin::new(writer).poll_flush(cx),
+            Self::Private(writer) => Pin::new(writer).poll_flush(cx),
+            Self::Upgraded(writer) => Pin::new(writer).poll_flush(cx),
         }
     }
 
@@ -190,6 +242,8 @@ impl AsyncWrite for EdgeWriter {
         match self.get_mut() {
             Self::Http2(writer) => Pin::new(writer).poll_shutdown(cx),
             Self::Quic(writer) => Pin::new(writer).poll_shutdown(cx),
+            Self::Private(writer) => Pin::new(writer).poll_shutdown(cx),
+            Self::Upgraded(writer) => Pin::new(writer).poll_shutdown(cx),
         }
     }
 }
@@ -197,6 +251,7 @@ impl AsyncWrite for EdgeWriter {
 pub enum EdgeResponder {
     Http2(h2::server::SendResponse<Bytes>),
     Quic(QuicWriter),
+    Private(PrivateResponder),
 }
 
 impl EdgeResponder {
@@ -230,6 +285,7 @@ impl EdgeResponder {
                 AsyncWriteExt::write_all(&mut send, &head).await?;
                 EdgeWriter::Quic(send)
             }
+            Self::Private(respond) => return respond.send(status, headers, end),
         };
         if end {
             writer.shutdown().await?;

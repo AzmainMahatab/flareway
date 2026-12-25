@@ -24,6 +24,7 @@ use crate::connection::{
     Connector, ControlParams, ControlTask, DIAL_TIMEOUT, Dial, GRACE_PERIOD, REGISTRATION_TIMEOUT,
 };
 use crate::ingress::Ingress;
+use crate::private_http;
 use crate::service::EdgeRequest;
 use crate::transport::{EdgeBody, EdgeResponder, QuicWriter};
 use crate::tunnel::Protocol;
@@ -251,7 +252,7 @@ pub(crate) async fn serve(
             next = transport.connection.accept_bi(), if !edge_closed => match next {
                 Ok((send, recv)) => {
                     let ingress = Arc::clone(&connector.ingress);
-                    streams.spawn(serve_stream(send, recv, ingress, Arc::clone(&connector.hostname)));
+                    streams.spawn(serve_stream(send, recv, ingress, Arc::clone(&connector.hostname), shutdown.clone()));
                 }
                 Err(err) if draining => { debug!(%err, "QUIC edge closed while draining"); edge_closed = true; }
                 Err(err) => return Err(err.into()),
@@ -265,6 +266,7 @@ async fn serve_stream(
     mut recv: quinn::RecvStream,
     ingress: Arc<Ingress>,
     tunnel: Arc<str>,
+    shutdown: CancellationToken,
 ) -> Result<(), EdgeError> {
     let mut send = QuicWriter::new(send);
     let head = timeout(REGISTRATION_TIMEOUT, async {
@@ -282,8 +284,8 @@ async fn serve_stream(
     };
     match head {
         Connect::Tcp => {
-            send.write_all(&quic_wire::failure("private-network TCP routing is not supported")?).await?;
-            send.shutdown().await?;
+            send.write_all(&quic_wire::accept_tcp()?).await?;
+            private_http::serve(tokio::io::join(recv, send), ingress, tunnel, shutdown).await;
         }
         Connect::Http { exchange, request } => {
             let respond = EdgeResponder::Quic(send);
