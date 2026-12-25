@@ -29,7 +29,9 @@ class Reply:
     @property
     def result(self) -> Any:
         if not self.ok:
-            raise RuntimeError(f"Cloudflare refused the call: HTTP {self.status} {self.errors}")
+            raise RuntimeError(
+                f"Cloudflare refused the call: HTTP {self.status} {self.errors}"
+            )
         return self.body.get("result")
 
     @property
@@ -47,7 +49,11 @@ class Account:
 
     @classmethod
     def from_token_file(cls, path: Path) -> Account:
-        lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        lines = [
+            line.strip()
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
 
         def value_after(label: str) -> str:
             return lines[lines.index(label) + 1]
@@ -57,10 +63,17 @@ class Account:
     def call(self, method: str, path: str, **kwargs: Any) -> Reply:
         started = time.monotonic()
         response = self._session.request(
-            method, f"{API}/accounts/{self.id}/{path}", timeout=CALL_TIMEOUT_SECONDS, **kwargs
+            method,
+            f"{API}/accounts/{self.id}/{path}",
+            timeout=CALL_TIMEOUT_SECONDS,
+            **kwargs,
         )
         reply = Reply(response.status_code, response.json())
         LOGGER.debug(
-            "%s %s -> %s in %.2fs", method, path.split("?")[0], reply.status, time.monotonic() - started
+            "%s %s -> %s in %.2fs",
+            method,
+            path.split("?")[0],
+            reply.status,
+            time.monotonic() - started,
         )
         return reply

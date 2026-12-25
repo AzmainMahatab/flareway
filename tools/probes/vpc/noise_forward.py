@@ -38,8 +38,14 @@ STOP_DEADLINE = 45
 
 
 def read_credentials(path: Path) -> tuple[str, str]:
-    lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    return lines[lines.index("Account ID") + 1], lines[lines.index("Your API Token") + 1]
+    lines = [
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    return lines[lines.index("Account ID") + 1], lines[
+        lines.index("Your API Token") + 1
+    ]
 
 
 async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -50,9 +56,13 @@ async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> No
 
 
 @contextlib.asynccontextmanager
-async def running(command: list[str], env: dict[str, str], ready: re.Pattern[str]) -> AsyncIterator[re.Match[str]]:
+async def running(
+    command: list[str], env: dict[str, str], ready: re.Pattern[str]
+) -> AsyncIterator[re.Match[str]]:
     """Runs `command` until the block ends, once it printed a line that matches `ready`."""
-    flags = 0x200 if sys.platform == "win32" else 0  # CREATE_NEW_PROCESS_GROUP, which CTRL_BREAK needs
+    flags = (
+        0x200 if sys.platform == "win32" else 0
+    )  # CREATE_NEW_PROCESS_GROUP, which CTRL_BREAK needs
     process = await asyncio.create_subprocess_exec(
         *command, env=env, stdout=asyncio.subprocess.PIPE, creationflags=flags
     )
@@ -67,7 +77,9 @@ async def running(command: list[str], env: dict[str, str], ready: re.Pattern[str
         yield found
     finally:
         if process.returncode is None:
-            process.send_signal(signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGTERM)
+            process.send_signal(
+                signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGTERM
+            )
         async with asyncio.timeout(STOP_DEADLINE):
             await process.wait()
 
@@ -100,7 +112,9 @@ async def transfer(port: int) -> float:
     seconds = time.monotonic() - started
     writer.close()
     if receiving.result() != BULK_BYTES or sent.digest() != received.digest():
-        raise RuntimeError(f"the echo differs: {receiving.result()} of {BULK_BYTES} bytes came back")
+        raise RuntimeError(
+            f"the echo differs: {receiving.result()} of {BULK_BYTES} bytes came back"
+        )
     return BULK_BYTES / seconds / 2**20
 
 
@@ -116,7 +130,17 @@ async def run(args: argparse.Namespace, state: Path) -> None:
     binary = [str(args.flareway), "--log-dir", str(state / "logs")]
     origin = await asyncio.start_server(echo, "127.0.0.1", 0)
     port = origin.sockets[0].getsockname()[1]
-    serve = [*binary, "serve", "--name", name, "--backend", "vpc", "--tcp", f"echo={port}", "--e2e"]
+    serve = [
+        *binary,
+        "serve",
+        "--name",
+        name,
+        "--backend",
+        "vpc",
+        "--tcp",
+        f"echo={port}",
+        "--e2e",
+    ]
     announced = re.compile(r"TCP \(echo\): flareway forward (\S+) .*--e2e-pubkey (\S+)")
     try:
         for start in ("first start", "restart"):
@@ -124,23 +148,48 @@ async def run(args: argparse.Namespace, state: Path) -> None:
             async with running(serve, env, announced) as tunnel:
                 LOGGER.info("%s: live after %.1f s", start, time.monotonic() - started)
                 target, pubkey = tunnel.groups()
-                forward = [*binary, "forward", target, "--listen", "0", "--e2e-pubkey", pubkey]
-                async with running(forward, env, re.compile(r"Listening on 127\.0\.0\.1:(\d+)")) as listening:
+                forward = [
+                    *binary,
+                    "forward",
+                    target,
+                    "--listen",
+                    "0",
+                    "--e2e-pubkey",
+                    pubkey,
+                ]
+                async with running(
+                    forward, env, re.compile(r"Listening on 127\.0\.0\.1:(\d+)")
+                ) as listening:
                     rate = await transfer(int(listening[1]))
-                LOGGER.info("%s: %d MiB identical each way at %.2f MiB/s", start, BULK_BYTES // 2**20, rate)
+                LOGGER.info(
+                    "%s: %d MiB identical each way at %.2f MiB/s",
+                    start,
+                    BULK_BYTES // 2**20,
+                    rate,
+                )
     finally:
-        cleanup = await asyncio.create_subprocess_exec(*binary, "cleanup", "--name", name, env=env)
+        cleanup = await asyncio.create_subprocess_exec(
+            *binary, "cleanup", "--name", name, env=env
+        )
         if await cleanup.wait() != 0:
-            LOGGER.error("cleanup failed; delete the Worker %s and the tunnel flareway-%s", name, name)
+            LOGGER.error(
+                "cleanup failed; delete the Worker %s and the tunnel flareway-%s",
+                name,
+                name,
+            )
         origin.close()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--flareway", type=Path, required=True)
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
     with tempfile.TemporaryDirectory(prefix="flareway-noise-") as state:
         asyncio.run(run(args, Path(state)))
 

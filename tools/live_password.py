@@ -40,8 +40,14 @@ FRONT_PAGE = "/files?sort=name"
 
 
 def read_credentials(path: Path) -> tuple[str, str]:
-    lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    return lines[lines.index("Account ID") + 1], lines[lines.index("Your API Token") + 1]
+    lines = [
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    return lines[lines.index("Account ID") + 1], lines[
+        lines.index("Your API Token") + 1
+    ]
 
 
 def check(holds: bool, claim: str) -> None:
@@ -51,9 +57,13 @@ def check(holds: bool, claim: str) -> None:
 
 
 @contextlib.asynccontextmanager
-async def running(command: list[str], env: dict[str, str], ready: re.Pattern[str]) -> AsyncIterator[re.Match[str]]:
+async def running(
+    command: list[str], env: dict[str, str], ready: re.Pattern[str]
+) -> AsyncIterator[re.Match[str]]:
     """Runs `command` until the block ends, once it printed a line that matches `ready`."""
-    flags = 0x200 if sys.platform == "win32" else 0  # CREATE_NEW_PROCESS_GROUP, which CTRL_BREAK needs
+    flags = (
+        0x200 if sys.platform == "win32" else 0
+    )  # CREATE_NEW_PROCESS_GROUP, which CTRL_BREAK needs
     process = await asyncio.create_subprocess_exec(
         *command, env=env, stdout=asyncio.subprocess.PIPE, creationflags=flags
     )
@@ -68,15 +78,23 @@ async def running(command: list[str], env: dict[str, str], ready: re.Pattern[str
         yield found
     finally:
         if process.returncode is None:
-            process.send_signal(signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGTERM)
+            process.send_signal(
+                signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGTERM
+            )
         async with asyncio.timeout(STOP_DEADLINE):
             await process.wait()
 
 
-async def answer_with_head(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+async def answer_with_head(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+) -> None:
     """An HTTP origin that shows which request it received."""
     head = await reader.readuntil(b"\r\n\r\n")
-    writer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(head) + head)
+    writer.write(
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n"
+        % len(head)
+        + head
+    )
     await writer.drain()
     writer.close()
 
@@ -100,7 +118,9 @@ def until_resolved(request: Callable[[], httpx.Response]) -> httpx.Response:
             time.sleep(3)
 
 
-def submit(browser: httpx.Client, page: httpx.Response, name: str, password: str) -> httpx.Response:
+def submit(
+    browser: httpx.Client, page: httpx.Response, name: str, password: str
+) -> httpx.Response:
     """Fills in the login form of `page` as a browser would, without following the answer's redirect."""
     state = re.search(r'name=state value="([^"]+)"', page.text)
     if state is None:
@@ -110,36 +130,68 @@ def submit(browser: httpx.Client, page: httpx.Response, name: str, password: str
 
 
 def sign_in_by_browser(base: str, name: str, password: str) -> None:
-    with httpx.Client(base_url=base, headers={"accept": "text/html"}, timeout=30) as browser:
+    with httpx.Client(
+        base_url=base, headers={"accept": "text/html"}, timeout=30
+    ) as browser:
         page = until_resolved(lambda: browser.get(FRONT_PAGE, follow_redirects=True))
-        check(page.status_code == 200 and "current-password" in page.text, "a visitor gets the login page")
-        check(submit(browser, page, name, "wrong").status_code == 401, "a wrong password is refused")
+        check(
+            page.status_code == 200 and "current-password" in page.text,
+            "a visitor gets the login page",
+        )
+        check(
+            submit(browser, page, name, "wrong").status_code == 401,
+            "a wrong password is refused",
+        )
         signed_in = submit(browser, page, name, password)
         location = httpx.URL(signed_in.headers["location"])
-        check(location.raw_path.decode() == FRONT_PAGE, "signing in returns to the requested page")
+        check(
+            location.raw_path.decode() == FRONT_PAGE,
+            "signing in returns to the requested page",
+        )
         check(location.host in ("", httpx.URL(base).host), "and stays on this host")
         seen = browser.get(FRONT_PAGE).text.lower()
         check(seen.startswith(f"get {FRONT_PAGE}"), "the session reaches the app")
-        check("cookie:" not in seen and "x-flareway-relay-secret" not in seen, "which sees no credentials of the tunnel")
-        check(browser.post("/.flareway/auth/logout").status_code == 200, "signing out works")
-        check("current-password" in browser.get(FRONT_PAGE, follow_redirects=True).text, "and ends the session")
+        check(
+            "cookie:" not in seen and "x-flareway-relay-secret" not in seen,
+            "which sees no credentials of the tunnel",
+        )
+        check(
+            browser.post("/.flareway/auth/logout").status_code == 200,
+            "signing out works",
+        )
+        check(
+            "current-password" in browser.get(FRONT_PAGE, follow_redirects=True).text,
+            "and ends the session",
+        )
 
 
 def sign_in_by_basic(base: str, name: str, password: str) -> None:
     with httpx.Client(base_url=base, timeout=30) as client:
         challenge = client.request("PROPFIND", "/dav")
         check(
-            challenge.status_code == 401 and challenge.headers["www-authenticate"].startswith("Basic "),
+            challenge.status_code == 401
+            and challenge.headers["www-authenticate"].startswith("Basic "),
             "a WebDAV client is asked for Basic credentials",
         )
         answer = client.get("/dav", auth=(name, password))
-        check(answer.status_code == 200 and "authorization" not in answer.text.lower(), "which stop at the connector")
+        check(
+            answer.status_code == 200 and "authorization" not in answer.text.lower(),
+            "which stop at the connector",
+        )
 
 
-async def sign_in_by_command(binary: list[str], env: dict[str, str], base: str, name: str, password: str) -> None:
+async def sign_in_by_command(
+    binary: list[str], env: dict[str, str], base: str, name: str, password: str
+) -> None:
     host = httpx.URL(base).host
     login = await asyncio.create_subprocess_exec(
-        *binary, "login", host, "--no-browser", env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        *binary,
+        "login",
+        host,
+        "--no-browser",
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
     assert login.stderr is not None
     url = None
@@ -151,15 +203,32 @@ async def sign_in_by_command(binary: list[str], env: dict[str, str], base: str, 
     with httpx.Client(headers={"accept": "text/html"}, timeout=30) as browser:
         page = browser.get(url[0], follow_redirects=True)
         callback = submit(browser, page, name, password).headers["location"]
-        check(callback.startswith("http://127.0.0.1:"), "a command's login leads back to the command")
+        check(
+            callback.startswith("http://127.0.0.1:"),
+            "a command's login leads back to the command",
+        )
         await asyncio.to_thread(browser.get, callback)
     output, _ = await login.communicate()
-    check(login.returncode == 0 and f"as {name}".encode() in output, "which then holds a token")
+    check(
+        login.returncode == 0 and f"as {name}".encode() in output,
+        "which then holds a token",
+    )
 
 
-async def reaches_echo(binary: list[str], env: dict[str, str], base: str, *options: str) -> bool:
-    forward = [*binary, "forward", f"{httpx.URL(base).host}/echo", "--listen", "0", *options]
-    async with running(forward, env, re.compile(r"Listening on 127\.0\.0\.1:(\d+)")) as listening:
+async def reaches_echo(
+    binary: list[str], env: dict[str, str], base: str, *options: str
+) -> bool:
+    forward = [
+        *binary,
+        "forward",
+        f"{httpx.URL(base).host}/echo",
+        "--listen",
+        "0",
+        *options,
+    ]
+    async with running(
+        forward, env, re.compile(r"Listening on 127\.0\.0\.1:(\d+)")
+    ) as listening:
         reader, writer = await asyncio.open_connection("127.0.0.1", int(listening[1]))
         try:
             writer.write(b"ping")
@@ -176,15 +245,29 @@ async def run(backend: str, args: argparse.Namespace, state: Path) -> None:
     env = {**os.environ, "FLAREWAY_STATE_DIR": str(state)}
     binary = [str(args.flareway), "--log-dir", str(state / "logs")]
     name, password = "alice", secrets.token_urlsafe(24)
-    account = subprocess.run(
-        [*binary, "auth", "hash-password", name], input=password, env=env, capture_output=True, text=True, check=True
+    account = await asyncio.to_thread(
+        subprocess.run,
+        [*binary, "auth", "hash-password", name],
+        input=password,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     accounts = state / "accounts"
     accounts.write_text(account.stdout, encoding="utf-8")
     web = await asyncio.start_server(answer_with_head, "127.0.0.1", 0)
     tcp = await asyncio.start_server(echo, "127.0.0.1", 0)
     ports = [server.sockets[0].getsockname()[1] for server in (web, tcp)]
-    options = ["--http", str(ports[0]), "--tcp", f"echo={ports[1]}", "--auth-password-file", str(accounts), "--auth-basic"]
+    options = [
+        "--http",
+        str(ports[0]),
+        "--tcp",
+        f"echo={ports[1]}",
+        "--auth-password-file",
+        str(accounts),
+        "--auth-basic",
+    ]
     worker = f"flareway-test-{secrets.token_hex(8)}"
     if backend == "quick":
         command = [*binary, "quick", *options]
@@ -193,30 +276,47 @@ async def run(backend: str, args: argparse.Namespace, state: Path) -> None:
         env |= {"CLOUDFLARE_ACCOUNT_ID": account_id, "CLOUDFLARE_API_TOKEN": token}
         command = [*binary, "serve", "--name", worker, "--backend", backend, *options]
     try:
-        async with running(command, env, re.compile(r"HTTP: (https://\S+)")) as announced:
+        async with running(
+            command, env, re.compile(r"HTTP: (https://\S+)")
+        ) as announced:
             base = announced[1]
             # Why in threads: this loop also serves the origins that the requests end at.
             await asyncio.to_thread(sign_in_by_browser, base, name, password)
             await asyncio.to_thread(sign_in_by_basic, base, name, password)
-            check(not await reaches_echo(binary, env, base, "--no-auth"), "a TCP route refuses strangers")
+            check(
+                not await reaches_echo(binary, env, base, "--no-auth"),
+                "a TCP route refuses strangers",
+            )
             await sign_in_by_command(binary, env, base, name, password)
-            check(await reaches_echo(binary, env, base), "and admits the signed-in user")
+            check(
+                await reaches_echo(binary, env, base), "and admits the signed-in user"
+            )
     finally:
         if backend != "quick":
-            cleanup = await asyncio.create_subprocess_exec(*binary, "cleanup", "--name", worker, env=env)
+            cleanup = await asyncio.create_subprocess_exec(
+                *binary, "cleanup", "--name", worker, env=env
+            )
             if await cleanup.wait() != 0:
-                LOGGER.error("cleanup failed; delete the Worker %s and the tunnel flareway-%s", worker, worker)
+                LOGGER.error(
+                    "cleanup failed; delete the Worker %s and the tunnel flareway-%s",
+                    worker,
+                    worker,
+                )
         web.close()
         tcp.close()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--flareway", type=Path, required=True)
     parser.add_argument("--backend", choices=BACKENDS, action="append")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     for backend in args.backend or BACKENDS:
         LOGGER.info("backend %s", backend)

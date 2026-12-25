@@ -4,3 +4,4 @@
 # Local spikes, live tests, logs and credentials
 /scratch/
 node_modules/
+__pycache__/

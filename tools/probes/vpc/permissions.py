@@ -26,11 +26,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--token-file", type=Path, required=True)
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
     account = Account.from_token_file(args.token_file)
     for permission, path in READS.items():
         reply = account.call("GET", path)
-        LOGGER.info("%s: %s", permission, "readable" if reply.ok else f"HTTP {reply.status} {reply.errors}")
+        LOGGER.info(
+            "%s: %s",
+            permission,
+            "readable" if reply.ok else f"HTTP {reply.status} {reply.errors}",
+        )
 
 
 if __name__ == "__main__":

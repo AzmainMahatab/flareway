@@ -30,7 +30,6 @@ from typing import Any
 
 import aiohttp
 from aiohttp import web
-
 from cf import LOGGER, Account
 
 # Why: the edge accepts a fresh tunnel and a fresh workers.dev route within seconds; two minutes bounds a broken run.
@@ -136,10 +135,16 @@ def connector_command(args: argparse.Namespace, port: int) -> list[str]:
     return [str(args.cloudflared), "tunnel", *options, "run"]
 
 
-def deploy(account: Account, resources: Resources, name: str, origin: tuple[str, int]) -> dict[str, str]:
+def deploy(
+    account: Account, resources: Resources, name: str, origin: tuple[str, int]
+) -> dict[str, str]:
     ip, port = origin
     secret = base64.b64encode(secrets.token_bytes(32)).decode()
-    tunnel = account.call("POST", "cfd_tunnel", json={"name": name, "tunnel_secret": secret, "config_src": "local"}).result
+    tunnel = account.call(
+        "POST",
+        "cfd_tunnel",
+        json={"name": name, "tunnel_secret": secret, "config_src": "local"},
+    ).result
     resources.created(f"cfd_tunnel/{tunnel['id']}?cascade=true")
     LOGGER.info("tunnel fields: %s", sorted(tunnel))
     service = account.call(
@@ -160,12 +165,16 @@ def deploy(account: Account, resources: Resources, name: str, origin: tuple[str,
         "tags": ["flareway-test"],
         "bindings": [
             {"type": "plain_text", "name": "ORIGIN", "text": f"http://{ip}:{port}"},
-            {"type": "vpc_service", "name": "SERVICE", "service_id": service["service_id"]},
+            {
+                "type": "vpc_service",
+                "name": "SERVICE",
+                "service_id": service["service_id"],
+            },
             {"type": "vpc_network", "name": "NETWORK", "tunnel_id": tunnel["id"]},
         ],
     }
     script = Path(__file__).with_name("worker.js").read_bytes()
-    account.call(
+    _ = account.call(
         "PUT",
         f"workers/scripts/{name}",
         files={
@@ -174,9 +183,15 @@ def deploy(account: Account, resources: Resources, name: str, origin: tuple[str,
         },
     ).result
     resources.created(f"workers/scripts/{name}")
-    account.call("POST", f"workers/scripts/{name}/subdomain", json={"enabled": True, "previews_enabled": False}).result
+    _ = account.call(
+        "POST",
+        f"workers/scripts/{name}/subdomain",
+        json={"enabled": True, "previews_enabled": False},
+    ).result
     subdomain = account.call("GET", "workers/subdomain").result["subdomain"]
-    token = base64.b64encode(json.dumps({"a": account.id, "t": tunnel["id"], "s": secret}).encode()).decode()
+    token = base64.b64encode(
+        json.dumps({"a": account.id, "t": tunnel["id"], "s": secret}).encode()
+    ).decode()
     return {"url": f"https://{name}.{subdomain}.workers.dev", "token": token}
 
 
@@ -192,15 +207,23 @@ async def wait_until(session: aiohttp.ClientSession, url: str, want_ok: bool) ->
         except aiohttp.ClientError as err:
             last = repr(err)
         await asyncio.sleep(1)
-    raise TimeoutError(f"{url} did not become {'ready' if want_ok else 'offline'}: {last}")
+    raise TimeoutError(
+        f"{url} did not become {'ready' if want_ok else 'offline'}: {last}"
+    )
 
 
 async def probe_http(session: aiohttp.ClientSession, base: str) -> dict[str, Any]:
-    async with session.get(f"{base}/a%20b/c?x=1&y=%2F", headers={"x-probe": "1"}) as response:
+    async with session.get(
+        f"{base}/a%20b/c?x=1&y=%2F", headers={"x-probe": "1"}
+    ) as response:
         if response.status != 200:
             return {"status": response.status, "body": (await response.text())[:300]}
         seen = await response.json()
-        return {"status": response.status, "origin_saw": seen, "response_headers": sorted(response.headers)}
+        return {
+            "status": response.status,
+            "origin_saw": seen,
+            "response_headers": sorted(response.headers),
+        }
 
 
 async def probe_body(session: aiohttp.ClientSession, base: str) -> dict[str, Any]:
@@ -253,7 +276,10 @@ async def probe_ws_duplex(session: aiohttp.ClientSession, base: str) -> dict[str
         finally:
             sending.cancel()
         seconds = time.monotonic() - started
-    return {"complete": received == BULK_BYTES, "each_way_mib_per_s": round(received / seconds / 2**20, 2)}
+    return {
+        "complete": received == BULK_BYTES,
+        "each_way_mib_per_s": round(received / seconds / 2**20, 2),
+    }
 
 
 async def probe_offline(session: aiohttp.ClientSession, base: str) -> dict[str, Any]:
@@ -282,7 +308,9 @@ async def measured(probe: Awaitable[dict[str, Any]], label: str) -> dict[str, An
         outcome = await asyncio.wait_for(probe, REQUEST_TIMEOUT)
     except (aiohttp.ClientError, TimeoutError, ValueError) as err:
         outcome = {"failed": repr(err)[:300]}
-    LOGGER.info("%s ended in %.1fs: %s", label, time.monotonic() - started, json.dumps(outcome))
+    LOGGER.info(
+        "%s ended in %.1fs: %s", label, time.monotonic() - started, json.dumps(outcome)
+    )
     return outcome
 
 
@@ -293,25 +321,43 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     log = Path(tempfile.gettempdir()) / f"{name}.log"
     LOGGER.info("connector log: %s", log)
     program = args.serve_token or args.cloudflared
-    results: dict[str, Any] = {"connector": program.stem, "protocol": args.protocol, "origin_ip": args.origin_ip}
+    results: dict[str, Any] = {
+        "connector": program.stem,
+        "protocol": args.protocol,
+        "origin_ip": args.origin_ip,
+    }
     origin, port = await start_origin(args.origin_ip)
     try:
-        deployed = await asyncio.to_thread(deploy, account, resources, name, (args.origin_ip, port))
+        deployed = await asyncio.to_thread(
+            deploy, account, resources, name, (args.origin_ip, port)
+        )
         command = connector_command(args, port)
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)) as session:
-            bases = {kind: f"{deployed['url']}/{kind}" for kind in ("service", "network")}
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
+        ) as session:
+            bases = {
+                kind: f"{deployed['url']}/{kind}" for kind in ("service", "network")
+            }
             for kind, base in bases.items():
                 results[kind] = {}
             async with connector(command, deployed["token"], log):
                 for kind, base in bases.items():
-                    results[kind]["ready_after_s"] = await wait_until(session, f"{base}/ready", want_ok=True)
+                    results[kind]["ready_after_s"] = await wait_until(
+                        session, f"{base}/ready", want_ok=True
+                    )
                     for label, probe in PROBES.items():
-                        results[kind][label] = await measured(probe(session, base), f"{kind} {label}")
+                        results[kind][label] = await measured(
+                            probe(session, base), f"{kind} {label}"
+                        )
             for kind, base in bases.items():
-                results[kind]["offline"] = await measured(probe_offline(session, base), f"{kind} offline")
+                results[kind]["offline"] = await measured(
+                    probe_offline(session, base), f"{kind} offline"
+                )
             async with connector(command, deployed["token"], log):
                 for kind, base in bases.items():
-                    results[kind]["back_after_s"] = await wait_until(session, f"{base}/ready", want_ok=True)
+                    results[kind]["back_after_s"] = await wait_until(
+                        session, f"{base}/ready", want_ok=True
+                    )
     finally:
         results["not_deleted"] = await resources.delete_all()
         await origin.cleanup()
@@ -319,7 +365,9 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--token-file", type=Path, required=True)
     program = parser.add_mutually_exclusive_group(required=True)
     program.add_argument("--cloudflared", type=Path)
@@ -328,7 +376,9 @@ def main() -> None:
     parser.add_argument("--protocol", choices=["quic", "http2"], default="quic")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
     LOGGER.setLevel(logging.DEBUG)
     results = asyncio.run(run(args))
     text = json.dumps(results, indent=2)
