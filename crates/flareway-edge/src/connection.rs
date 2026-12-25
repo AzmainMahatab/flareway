@@ -84,6 +84,25 @@ pub(crate) struct ConnectionEnd {
     pub result: Result<(), EdgeError>,
 }
 
+/// Connects to `edge` and returns the connection with this machine's address on it.
+pub(crate) async fn connect_http2(
+    tls: &Arc<ClientConfig>,
+    edge: SocketAddr,
+) -> Result<(Http2Connection<TlsStream<TcpStream>>, IpAddr), EdgeError> {
+    let tcp = timeout(DIAL_TIMEOUT, TcpStream::connect(edge))
+        .await
+        .map_err(|_| EdgeError::Timeout("the edge TCP connection"))??;
+    tcp.set_nodelay(true)?;
+    let local_ip = tcp.local_addr()?.ip();
+    let tls = timeout(DIAL_TIMEOUT, TlsConnector::from(Arc::clone(tls)).connect(http2_server_name(), tcp))
+        .await
+        .map_err(|_| EdgeError::Timeout("the edge TLS handshake"))??;
+    let h2 = timeout(DIAL_TIMEOUT, Http2Connection::handshake(tls))
+        .await
+        .map_err(|_| EdgeError::Timeout("the edge HTTP/2 preface"))??;
+    Ok((h2, local_ip))
+}
+
 pub(crate) type RegistrationOutcome = Result<ConnectionDetails, EdgeError>;
 
 impl Connector {
@@ -114,7 +133,7 @@ impl Connector {
         let transport = tokio::select! {
             biased;
             () = shutdown.cancelled() => return Ok(()),
-            result = self.connect(dial) => result?,
+            result = connect_http2(&self.tls, dial.edge) => result?,
         };
         let (mut h2, local_ip) = transport;
         debug!(conn_index = dial.conn_index, edge = %dial.edge, "edge HTTP/2 connection established");
@@ -175,22 +194,6 @@ impl Connector {
                 }
             }
         }
-    }
-
-    async fn connect(&self, dial: &Dial) -> Result<(Http2Connection<TlsStream<TcpStream>>, IpAddr), EdgeError> {
-        let tcp = timeout(DIAL_TIMEOUT, TcpStream::connect(dial.edge))
-            .await
-            .map_err(|_| EdgeError::Timeout("the edge TCP connection"))??;
-        tcp.set_nodelay(true)?;
-        let local_ip = tcp.local_addr()?.ip();
-        let tls = TlsConnector::from(Arc::clone(&self.tls));
-        let tls = timeout(DIAL_TIMEOUT, tls.connect(http2_server_name(), tcp))
-            .await
-            .map_err(|_| EdgeError::Timeout("the edge TLS handshake"))??;
-        let h2 = timeout(DIAL_TIMEOUT, Http2Connection::handshake(tls))
-            .await
-            .map_err(|_| EdgeError::Timeout("the edge HTTP/2 preface"))??;
-        Ok((h2, local_ip))
     }
 
     fn dispatch(

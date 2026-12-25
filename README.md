@@ -149,8 +149,8 @@ stopped, visitors see Cloudflare's error page. Details are in [ADR 021](docs/adr
 
 ### Behind a firewall that allows only HTTPS
 
-The other backends connect to Cloudflare on port 7844. If your network blocks it, `--backend do-relay` carries everything over
-port 443:
+The other backends connect to Cloudflare on port 7844. If your network blocks it, `serve` notices at the start, says so and
+carries everything over port 443 at the same address. `--backend do-relay` always does that:
 
 ```sh
 flareway serve --name mybox --backend do-relay --http 3000 --ssh 22 --tcp pg=5432 --tcp-secret-file ./secret

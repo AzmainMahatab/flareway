@@ -57,6 +57,7 @@ WebSocket, and the connector replays them into the same code
 | `tls` | Cloudflare Origin CA plus Mozilla roots; HTTP/2 SNI `h2.cftunnel.com`; QUIC TLS 1.3, SNI `quic.cftunnel.com`, ALPN `argotunnel` | `tlsconfig/`, `connection/protocol.go` |
 | `connection` | One edge connection: dial, TLS, dispatch of the session's streams to tasks, registration deadline and graceful drain | `connection/http2.go`, `connection/control.go` |
 | `quic_connection` | UDP endpoint ownership (with per-keeper ephemeral port reuse and `1232`/`1252` initial MTU), registration on the first outbound stream, edge stream admission, RAII active-QUIC tracking and graceful drain | `connection/quic_connection.go` |
+| `reach` | One round of handshakes that tells whether the network lets a connector through to the edge; decides `--backend auto` | none |
 | `transport` | Typed body/reader/writer/responder variants shared by origin services; QUIC abort resets and independent half-close | `httpResponseAdapter`, `quic/safe_stream.go` |
 | `private_http` | Answers a private-network TCP stream as an HTTP/1.1 server from the same ingress, including WebSocket upgrades; the address the stream names is never dialed | `proxy/` (which dials it) |
 | `object_relay` | The connector of the `do-relay` backend: a control WebSocket that announces sessions, and one link per session, served by `private_http` | none |

@@ -140,6 +140,13 @@ cleanup. `--mib` sets the size of a copy, which counts against the account's dai
 uv run tools/live_do_relay.py --token-file PATH_TO_TOKEN_FILE --flareway target/debug/flareway
 ```
 
+`tools/live_blocked_port.py` checks what `--backend auto` does on a network that drops everything sent to Cloudflare's tunnel edge. It
+runs on Linux as root and changes routes for the whole machine meanwhile, so use a virtual machine or WSL:
+
+```sh
+sudo python3 tools/live_blocked_port.py --token-file PATH_TO_TOKEN_FILE --flareway target/debug/flareway
+```
+
 ### Android
 
 `tools/probes/android` is an app without Java code, so nothing in it can give the library a `Context`. It serves a quick

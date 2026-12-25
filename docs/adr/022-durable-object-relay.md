@@ -142,6 +142,12 @@ Cloudflare creates a Durable Object class only in an unversioned upload with a m
 a missing class (code `10061`). A deployment therefore uploads a version first and creates the class only on that refusal.
 Every backend's script exports the class, because Cloudflare refuses a script without it once a Worker has the class.
 
+### Automatic choice
+
+`auto` uses `do-relay` where the account API answers over port 443 but no edge address completes a handshake on port 7844 within
+5 s. It decides once at each start: a change while serving would cut every open session, and its clients would need another
+protocol. The address stays the same, because every backend with a Worker uses the same Worker.
+
 ## Alternatives
 
 - **HTTP/2 or yamux over one WebSocket.** All sessions would share one connection and break with it, and neither resumes.

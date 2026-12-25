@@ -43,7 +43,8 @@ Brief Cloudflare API outages (no answer, HTTP 429 or 5xx) are retried automatica
 - Run `flareway status` (or configure `--health-addr` / `--health-file`) to inspect live phase, connected HA count, active protocol (`quic` vs `http2`), and per-connection retry errors.
 
 **`tunnel connection unavailable`** repeating with a growing `retry_in`: the edge cannot be reached. Outbound
-TCP and UDP port 7844 must be open; if your network blocks them, `--backend do-relay` uses port 443 instead. A startup DNS failure is retried the same way, so `serve` can be started
+TCP and UDP port 7844 must be open; if your network blocks them, `--backend do-relay` uses port 443 instead.
+`--backend auto` checks this once at each start, so restart `serve` after a change of network. A startup DNS failure is retried the same way, so `serve` can be started
 before the network is up.
 
 **`QUIC unavailable; switching this connection to HTTP/2`**: UDP 7844 is blocked or QUIC failed. This is

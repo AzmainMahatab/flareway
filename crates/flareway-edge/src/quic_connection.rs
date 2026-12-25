@@ -94,7 +94,7 @@ impl EndpointSlot {
     }
 }
 
-struct Transport {
+pub(crate) struct Transport {
     _endpoint: Endpoint,
     connection: Connection,
     local_ip: IpAddr,
@@ -125,14 +125,18 @@ impl Drop for Transport {
     }
 }
 
-async fn connect(connector: &Connector, dial: &Dial, quic_endpoint: &mut EndpointSlot) -> Result<Transport, EdgeError> {
-    let local_ip = route_address(dial.edge)?;
+pub(crate) async fn connect_quic(
+    tls: &rustls::ClientConfig,
+    edge: SocketAddr,
+    quic_endpoint: &mut EndpointSlot,
+) -> Result<Transport, EdgeError> {
+    let local_ip = route_address(edge)?;
     let endpoint = quic_endpoint.get_or_bind(local_ip)?;
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from((*connector.tls).clone())?;
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls.clone())?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     let mut transport = TransportConfig::default();
     transport
-        .initial_mtu(initial_mtu_for(dial.edge))
+        .initial_mtu(initial_mtu_for(edge))
         .max_idle_timeout(Some(VarInt::from_u32(IDLE_TIMEOUT_MS).into()))
         .keep_alive_interval(Some(KEEPALIVE))
         .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS))
@@ -141,7 +145,7 @@ async fn connect(connector: &Connector, dial: &Dial, quic_endpoint: &mut Endpoin
         .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
         .receive_window(VarInt::from_u32(CONNECTION_WINDOW));
     config.transport_config(Arc::new(transport));
-    let connection = timeout(DIAL_TIMEOUT, endpoint.connect_with(config, dial.edge, QUIC_SERVER_NAME)?)
+    let connection = timeout(DIAL_TIMEOUT, endpoint.connect_with(config, edge, QUIC_SERVER_NAME)?)
         .await
         .map_err(|_| EdgeError::Timeout("the edge QUIC handshake"))??;
     Ok(Transport { _endpoint: endpoint, connection, local_ip })
@@ -167,7 +171,7 @@ pub(crate) async fn serve(
     shutdown: &CancellationToken,
 ) -> Result<(), EdgeError> {
     let setup = async {
-        let transport = connect(connector, dial, quic_endpoint).await?;
+        let transport = connect_quic(&connector.tls, dial.edge, quic_endpoint).await?;
         let (send, recv) = timeout(REGISTRATION_TIMEOUT, transport.connection.open_bi())
             .await
             .map_err(|_| EdgeError::Timeout("the QUIC control stream"))??;

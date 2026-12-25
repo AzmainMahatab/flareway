@@ -41,6 +41,9 @@ Explicit `4` or `6` restricts discovery to one family.
   - `auto` (default): `relay` when email login is configured. Otherwise `vpc`; if Cloudflare refuses access to Workers
     VPC, the tunnel or the Worker's first binding to it, a warning gives the reason, an unused tunnel is deleted, and
     `relay` is used, with a saved quick tunnel if there is one.
+    At each start, after the account API answered, `auto` first tries a handshake with Cloudflare's edge over every protocol and
+    address family that `--protocol` and `--edge-ip-version` allow. If none succeeds within 5 s, it warns and uses `do-relay` until
+    the next start; with email login it exits with an error instead. It never changes while it serves.
   - `zone`: the permanent tunnel of `vpc` at `--hostname FQDN`, a name in an active zone of the account, without a Worker.
     `--hostname` implies it unless `--backend` names another, which is an error. The command line's hostname replaces a
     `backend` from the configuration file. Email login is refused.
@@ -52,7 +55,7 @@ Explicit `4` or `6` restricts discovery to one family.
       than one. A signed proof is accepted once.
     - The fixed URL is `https://FQDN/`. The steps on subdomain, Worker and offline page below do not apply.
   - `do-relay`: no tunnel. The Worker has a Durable Object that joins clients and the connector, which both dial out over port
-    443. `auto` never picks it. The token needs only Workers Scripts: Edit.
+    443. The token needs only Workers Scripts: Edit.
     - It carries everything except email login, which is refused before anything is deployed.
     - The Worker is deployed before the connector connects. The connector proves itself with the relay secret, which this
       backend always has.

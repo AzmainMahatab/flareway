@@ -55,6 +55,15 @@ pub enum ProtocolMode {
 }
 
 impl ProtocolMode {
+    /// Every protocol that a connection may end up with.
+    pub(crate) const fn allowed(self) -> &'static [Protocol] {
+        match self {
+            Self::Auto => &[Protocol::Quic, Protocol::Http2],
+            Self::Http2 => &[Protocol::Http2],
+            Self::Quic => &[Protocol::Quic],
+        }
+    }
+
     fn initial(self) -> Protocol {
         match self {
             Self::Http2 => Protocol::Http2,

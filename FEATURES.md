@@ -21,7 +21,8 @@
 - **Your own domain:** `--hostname app.example.com` serves at a name in your Cloudflare zone without a Worker, so its daily
   request limit does not apply. flareway manages the DNS record and never changes one it did not create.
 - **Where only HTTPS gets out:** `--backend do-relay` carries web pages, SSH and TCP over port 443 through a Durable Object,
-  without a tunnel. SSH and TCP sessions outlive dropped connections, and their transfers have no size limit.
+  without a tunnel. SSH and TCP sessions outlive dropped connections, and their transfers have no size limit. `auto` picks it
+  by itself where the network blocks port 7844.
 - **Quick tunnels:** `flareway quick --http <addr> --ssh <addr>` gives a random `*.trycloudflare.com` URL. Its
   readiness probes resolve through Cloudflare DNS, so Windows' negative DNS cache can't poison the new name.
 - **One hostname for SSH, TCP and multiple HTTP origins.** `/.flareway/ssh` carries SSH, `/.flareway/tcp/NAME` carries named TCP

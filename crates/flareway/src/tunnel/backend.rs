@@ -14,12 +14,14 @@ use tracing::{info, warn};
 
 use super::relay::{CredentialStore, RelayCheckpoint, TunnelNetwork};
 use crate::error::{Error, Result};
+use crate::transport::EdgeTransport;
 use crate::{retry, session};
 
 /// How the fixed address reaches the connector.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum RelayBackend {
-    /// [`Self::Vpc`] where the account token allows it and no email login is configured, otherwise [`Self::Relay`].
+    /// [`Self::Vpc`] where the account token allows it and no email login is configured, otherwise [`Self::Relay`]. Where
+    /// the network blocks port 7844, [`Self::DurableObject`] until the next start.
     #[default]
     Auto,
     /// A permanent tunnel of the account, bound to the Worker through Workers VPC. Besides `Workers Scripts: Edit`,
@@ -31,7 +33,8 @@ pub enum RelayBackend {
     /// needs `Cloudflare Tunnel: Edit`, and `Zone: Read` and `DNS: Edit` for that zone.
     Zone(ZoneHostname),
     /// No tunnel: a Durable Object of the Worker joins clients and connector over port 443, for networks that block port
-    /// 7844. Carries SSH and TCP only. `Workers Scripts: Edit` is enough.
+    /// 7844. Everything but email login works, and SSH and TCP clients must be flareway. `Workers Scripts: Edit` is
+    /// enough.
     DurableObject,
 }
 
@@ -123,6 +126,28 @@ impl<N: TunnelNetwork> TunnelSource<N> {
             (requested, _) => requested,
         };
         Ok(Self { network, relay, name, mode, backend })
+    }
+
+    /// Changes to the Durable Object if this network blocks the port that every tunnel needs.
+    ///
+    /// Intention: called only after the account API answered, which shows that the network is up and lets HTTPS out.
+    pub(super) async fn leave_blocked_port(&mut self, transport: EdgeTransport) -> Result<()> {
+        if self.network.edge_answers(transport).await? {
+            return Ok(());
+        }
+        if self.mode == AuthMode::Otp {
+            return Err(Error::InvalidConfig(
+                "this network blocks Cloudflare's tunnel port 7844, and email login does not work without it: sign in with \
+                 a password or passkey, or open the port"
+                    .into(),
+            ));
+        }
+        warn!(
+            "this network blocks Cloudflare's tunnel port 7844; using the do-relay backend over port 443 until the next \
+             start. SSH and TCP clients must be flareway"
+        );
+        self.backend = RelayBackend::DurableObject;
+        Ok(())
     }
 
     /// Loads the saved tunnel, or provisions one if none is saved or the saved one does not fit this run.

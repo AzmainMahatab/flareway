@@ -306,9 +306,14 @@ struct ScriptedNetwork {
     sessions: mpsc::UnboundedSender<EdgeSession>,
     provisioned: Arc<StdMutex<Vec<AuthMode>>>,
     fresh: StdMutex<VecDeque<&'static str>>,
+    blocks_edge: bool,
 }
 
 impl TunnelNetwork for ScriptedNetwork {
+    fn edge_answers(&self, _transport: EdgeTransport) -> impl Future<Output = Result<bool>> + Send {
+        std::future::ready(Ok(!self.blocks_edge))
+    }
+
     fn provision(&self, mode: AuthMode) -> impl Future<Output = Result<QuickTunnel>> + Send {
         self.provisioned.lock().expect("lock").push(mode);
         let name = self.fresh.lock().expect("lock").pop_front().expect("no further tunnel expected");
@@ -361,6 +366,7 @@ impl Edge {
             sessions: tx,
             provisioned: Arc::clone(&provisioned),
             fresh: StdMutex::new(fresh.iter().copied().collect()),
+            blocks_edge: false,
         };
         (network, Self { sessions, provisioned })
     }
@@ -874,6 +880,33 @@ async fn auto_binds_the_worker_to_a_permanent_tunnel_that_a_restart_reuses_witho
         api.assert_no_upload();
         bounded(running.tunnel.shutdown()).await.expect("clean stop");
     }
+}
+
+#[tokio::test]
+async fn auto_serves_over_https_only_while_the_network_blocks_the_edge() {
+    let mut api = Api::start().await;
+    let store = SharedStore::default();
+    for blocks_edge in [false, true, false] {
+        let (network, mut edge) = Edge::scripted(&[]);
+        let network = ScriptedNetwork { blocks_edge, ..network };
+        let running = start(vpc_builder(RelayBackend::Auto, &store), network, &mut edge, &api).await;
+        assert_eq!(running.session.tunnel == OBJECT_RELAY, blocks_edge);
+        assert_eq!(api.upload().await.bound_tunnel().is_none(), blocks_edge);
+        assert_eq!(running.tunnel.url().host(), Some("box.alice.workers.dev"));
+        bounded(running.tunnel.shutdown()).await.expect("clean stop");
+    }
+
+    // A chosen backend stays, and email login cannot move.
+    let (network, mut edge) = Edge::scripted(&[]);
+    let network = ScriptedNetwork { blocks_edge: true, ..network };
+    let running = start(vpc_builder(RelayBackend::Vpc, &store), network, &mut edge, &api).await;
+    assert_ne!(running.session.tunnel, OBJECT_RELAY);
+    let (network, _edge) = Edge::scripted(&[]);
+    let network = ScriptedNetwork { blocks_edge: true, ..network };
+    let email = vpc_builder(RelayBackend::Auto, &store).allow_tcp_email("*@example.com").expect("rule");
+    let refused = bounded(email.start_on(network, api.relay.clone(), CancellationToken::new())).await;
+    let refused = refused.map(drop).expect_err("refused").to_string();
+    assert!(refused.contains("7844") && refused.contains("password"), "{refused}");
 }
 
 #[tokio::test]

@@ -15,6 +15,7 @@ mod object_web;
 mod private_http;
 mod quic_connection;
 pub mod quick;
+pub mod reach;
 pub mod service;
 pub mod tls;
 pub mod transport;

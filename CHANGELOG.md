@@ -7,7 +7,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- `flareway serve --backend do-relay` carries web pages, SSH and TCP over port 443 through a Durable Object, for networks that block port 7844. SSH and TCP sessions survive dropped connections. In the library: `RelayBackend::DurableObject`. SSH and TCP clients need this version of flareway.
+- `flareway serve --backend do-relay` carries web pages, SSH and TCP over port 443 through a Durable Object, for networks that block port 7844. `--backend auto` picks it at the start on such a network. SSH and TCP sessions survive dropped connections. In the library: `RelayBackend::DurableObject`. SSH and TCP clients need this version of flareway.
 - `flareway serve --hostname app.example.com` (`--backend zone`, `[relay] hostname`) serves at a name in your own Cloudflare zone through a permanent tunnel and a DNS record, without a Worker. `flareway cleanup` deletes both. In the library: `RelayBackend::Zone`, `ZoneHostname` and `cleanup_zone`.
 - Passkey login on `flareway serve`: `--auth-passkey-file` (`[auth] passkey_file`) and `flareway auth passkey invite|list|revoke`. In the library: `RelayTunnelBuilder::passkeys`, `PasskeyStore`, `PasskeyBook` and `passkey_invitation_url`.
 - Password login on every backend and on `flareway quick`: `--auth-password-file`, `--auth-basic` for WebDAV clients, `[auth] password_file` and `basic`, and `flareway auth hash-password`. In the library: `password` on both tunnel builders, `PasswordOptions`, `PasswordAccounts` and `PasswordHash`.

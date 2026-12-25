@@ -30,7 +30,8 @@ use crate::{http_client, platform, session};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BackendArg {
-    /// `vpc` if the account token allows it and no email login is configured, otherwise `relay`.
+    /// `vpc` if the account token allows it and no email login is configured, otherwise `relay`. Where the network blocks
+    /// port 7844, `do-relay` until the next start.
     #[default]
     Auto,
     /// A permanent tunnel of the account, reached through Workers VPC. The token also needs Cloudflare Tunnel: Edit and
@@ -41,8 +42,8 @@ pub enum BackendArg {
     /// A permanent tunnel at `--hostname`, a name in a domain of your own, without a Worker. The token needs Cloudflare
     /// Tunnel: Edit, and Zone: Read and DNS: Edit for that domain.
     Zone,
-    /// No tunnel: a Durable Object of the Worker passes SSH and TCP on over port 443, for networks that block port 7844.
-    /// Clients need flareway. Workers Scripts: Edit is enough.
+    /// No tunnel: a Durable Object of the Worker passes everything on over port 443, for networks that block port 7844.
+    /// Email login does not work, and SSH and TCP clients need flareway. Workers Scripts: Edit is enough.
     DoRelay,
 }
 

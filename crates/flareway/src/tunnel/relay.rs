@@ -14,6 +14,7 @@ use flareway_edge::discovery::{EdgeEndpoint, IpVersion};
 use flareway_edge::ingress::Ingress;
 use flareway_edge::object_relay::ObjectRelayConfig;
 use flareway_edge::quick::{self, AuthMode, QuickTunnel};
+use flareway_edge::reach;
 use flareway_edge::service::{PasskeyStore, PasswordOptions};
 use flareway_edge::tunnel::{ProtocolMode, TunnelConfig};
 use flareway_relay::api::{ApiError, CloudflareApi, Credentials};
@@ -342,7 +343,8 @@ impl RelayTunnelBuilder {
         }
         self.auth.warn_about_gaps(&self.routes);
         let auth = self.auth.resolve(&self.routes)?;
-        let source = TunnelSource::new(network, relay, self.name, auth.mode(), self.backend)?;
+        let may_change = self.backend == RelayBackend::Auto;
+        let mut source = TunnelSource::new(network, relay, self.name, auth.mode(), self.backend)?;
         // Why boxed, as `acquire` below: nested, retried requests whose state would otherwise sit in every caller.
         let RelayUrl { url, hostname } = match &source.backend {
             RelayBackend::Zone(hostname) => RelayUrl::new(&format!("https://{hostname}"))?,
@@ -350,6 +352,10 @@ impl RelayTunnelBuilder {
                 Box::pin(resolve_relay_url(&source.relay, &source.name, &shutdown)).await?
             }
         };
+        if may_change {
+            let checking = Box::pin(source.leave_blocked_port(self.transport));
+            session::unless_cancelled(&shutdown, checking).await?.ok_or(Error::Cancelled)?;
+        }
 
         let health = self
             .health
@@ -406,6 +412,9 @@ pub(super) enum Connector {
 
 /// The quick-tunnel service and the edge, so that supervision can be tested without either.
 pub(super) trait TunnelNetwork: Send + Sync + 'static {
+    /// Whether the edge can be reached with these preferences.
+    fn edge_answers(&self, transport: EdgeTransport) -> impl Future<Output = Result<bool>> + Send;
+
     fn provision(&self, mode: AuthMode) -> impl Future<Output = Result<QuickTunnel>> + Send;
 
     /// Serves one tunnel lifetime like [`session::run`].
@@ -428,6 +437,10 @@ struct CloudflareNetwork {
 }
 
 impl TunnelNetwork for CloudflareNetwork {
+    async fn edge_answers(&self, transport: EdgeTransport) -> Result<bool> {
+        Ok(reach::edge_answers(transport.protocol, transport.ip_version, self.edge.as_ref()).await?)
+    }
+
     async fn provision(&self, mode: AuthMode) -> Result<QuickTunnel> {
         Ok(retry::transient("provisioning a quick tunnel", EdgeError::is_transient_api_failure, || {
             quick::provision(&self.http, &self.quick_api, mode)
