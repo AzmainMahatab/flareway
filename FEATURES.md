@@ -61,9 +61,9 @@
   Cloudflare's quick-tunnel broker; optional `--allow-tcp-email RULE` overrides SSH/`--tcp` rules or leaves HTTP
   public. Exact addresses and exact-domain wildcards are supported. Web login tickets are browser-bound and single-use;
   CLI `flareway login`, `flareway logout`, `forward --login`, `proxy --login` and `ssh add --login` run an RFC 7636 `S256`
-  PKCE loopback exchange to mint and privately cache short-lived Ed25519 capability tokens (`<= 4h`), reused cleanly
-  by no-flag runs and bypassable with `--no-auth` or `--no-browser`. Sessions/tokens are capped at four hours and the
-  Access identity expiry; connector restart rotates the ephemeral OTP issuer key and invalidates issued OTP tokens.
+  PKCE loopback exchange to mint and privately cache short-lived Ed25519 capability tokens (`4h`), reused cleanly
+  by no-flag runs and bypassable with `--no-auth` or `--no-browser`. Sessions and OTP tokens last four hours;
+  connector restart rotates the ephemeral OTP issuer key and invalidates issued OTP tokens.
   Authentication headers and cookies are removed before forwarding to HTTP.
 - **TCP and SSH shared secrets and scoped access policies:** `--tcp-secret-file` (`TCP_SECRET`) gates both
   `/.flareway/ssh` and `/.flareway/tcp/*` at the relay before requests reach the tunnel, with optional

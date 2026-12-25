@@ -1,6 +1,6 @@
 # ADR 013: CLI Email OTP login for TCP and SSH
 
-**Status:** accepted (2026-11-23, R30).
+**Status:** accepted (2026-11-23, R30). Amended 2026-12-25 (S6): ephemeral OTP carrier tokens use the full `4 h` `SESSION_TTL` rather than clamping to the broker's `identity_exp` (see [ADR 009](009-optional-authentication.md) and `cloudflare/cloudflared#1752`).
 
 ## Context
 
@@ -44,7 +44,7 @@ Client CLI logins bind an ephemeral `127.0.0.1:<port>` HTTP listener (`port >= 1
 5. Client posts `(code, code_verifier)` to `POST /.flareway/auth/cli/exchange`. `GuardedIngress` consumes the
    code atomically on first lookup, verifies `S256(code_verifier) == challenge` in constant time, checks
    `SessionRegistry::is_sub_revoked(&sub)`, mints a short-lived Ed25519 capability token (`sub = <email>`,
-   `exp = min(now + 4h, identity_exp)`), and emits a structured `carrier_token_issued` JSONL audit event.
+   `exp = now + 4h`), and emits a structured `carrier_token_issued` JSONL audit event.
 
 `Subject` and Worker `SUBJECT_RE` caps increase from `128` to `320` ASCII bytes to match `MailRule`.
 

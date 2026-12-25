@@ -72,7 +72,7 @@ Pre-itemized build history (phases 0–8) lives in [completed phases](docs/roadm
 - [x] S3 Long lines inside `tokio::select!` — rustfmt skips macro bodies; `connection.rs:136-138` and `quic_connection.rs:152,167` exceed 120 columns [details](docs/roadmap/S3.md#s3-long-lines-inside-tokioselect)
 - [x] S4 Token maps keyed by raw secrets — `flow.rs` keys pending, ticket and session maps by a SHA-256 digest with constant-time `Secret` equality instead of `BTreeMap<Secret, _>` [details](docs/roadmap/S4.md#s4-token-maps-keyed-by-raw-secrets)
 - [x] S5 Readiness probe rebuilds its HTTP client — `ready.rs` builds a new `reqwest::Client` (TLS roots included) every 2 s probe [details](docs/roadmap/S5.md#s5-readiness-probe-rebuilds-its-http-client)
-- [~] S6 Cloudflare's login identity expires within seconds — a mailed-code login lasts about 5 s, and a clock a few seconds fast refuses it, with Cloudflare's own client too [details](docs/roadmap/S6.md#s6-cloudflares-login-identity-expires-within-seconds) ⏸ since 2026-12-25: approval to report it to `cloudflare/cloudflared`
+- [x] S6 Cloudflare's login identity expires within seconds — symmetric 30 s broker clock skew and full 4 h local sessions/tokens decouple Email OTP from Cloudflare's ~5 s `identity_exp` (`cloudflare/cloudflared#1752`) [details](docs/roadmap/S6.md#s6-cloudflares-login-identity-expires-within-seconds)
 
 ## Library candidates
 

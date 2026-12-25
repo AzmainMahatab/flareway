@@ -135,13 +135,15 @@ until the browser signs in. Only configured carrier TCP/SSH routes and `/.flarew
 The callback is exactly `POST /.cloudflared/qt-auth/callback` on the quick host, without a query, with a form body
 at most 4 KiB containing exactly `state` and `assertion`. Its ES256 JWT must have the broker issuer and audience,
 the matching state/host/type, an allowed email, a valid Access identity expiry, and an assertion lifetime at most
-120 seconds. Expiry is strict; `iat`/`nbf` allow 30 seconds of future clock skew. The fixed broker JWKS endpoint
-has a five-second timeout, 1 MiB body bound, 24-hour cache and one-minute unknown-key refresh cooldown.
+120 seconds. Assertion and Access identity times allow symmetric 30-second clock skew (`iat`/`nbf <= now + 30s`,
+`exp`/`identity_exp > now - 30s`). The fixed broker JWKS endpoint has a five-second timeout, 1 MiB body bound,
+24-hour cache and one-minute unknown-key refresh cooldown.
 
 A valid callback returns a `200` HTML landing page navigating to the fixed host's `/.flareway/auth/finish`.
 The ticket lasts 60 seconds, requires its corresponding browser cookie, and is consumed once. Finish sets a
 Secure, HttpOnly, SameSite=Lax, host-only session cookie and redirects to the original local path/query.
-Sessions last at most four hours or the remaining Access identity lifetime, whichever is shorter. Pending
+Sessions and ephemeral OTP carrier tokens last four hours (decoupled from the broker's `identity_exp`, which
+Cloudflare's Access broker currently issues for ~5 seconds; see `cloudflare/cloudflared#1752`). Pending
 states, tickets and sessions live in bounded process-local stores shared by all HA connections; restart ends
 them. Authentication responses use `no-store` and `no-referrer`.
 

@@ -32,6 +32,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Email OTP logins (HTTP sessions and CLI/embedded carrier tokens) now last the full four hours instead of expiring after ~5 seconds when Cloudflare's broker returns a near-immediate `identity_exp` (`cloudflare/cloudflared#1752`), and broker callback verification now allows symmetric 30-second clock skew on `exp` and `identity_exp` (matching `iat`/`nbf` and the relay Worker).
 - A revoked carrier session ends within two seconds even when the local origin or the remote client has stopped reading; it stayed open before.
 - Browser login errors no longer quote an invalid token response, which could contain the token.
 

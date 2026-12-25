@@ -41,7 +41,7 @@ fn wrong_browser_cannot_consume_a_ticket_and_success_is_single_use() {
         panic!("expected Finished::Http");
     };
     assert_eq!(return_path.as_str(), "/project?q=%2F");
-    assert_eq!(lifetime, 9_900);
+    assert_eq!(lifetime, SESSION_TTL.as_secs());
     assert!(flow.authenticated(session.expose(), now));
     assert!(flow.finish(&login.ticket, login.browser.expose(), &secret(), now, 100).is_err());
     assert!(flow.accept_callback(&login.state, &secret(), identity(10_000), now).is_err());
@@ -62,9 +62,11 @@ fn parallel_logins_have_independent_browser_bindings() {
 }
 
 #[test]
-fn session_lifetime_is_capped_by_both_identity_and_four_hours() {
+fn session_lifetime_uses_full_four_hours_even_with_short_broker_identity() {
     let now = Instant::now();
-    for (identity_exp, expected) in [(130, 30), (100_000, SESSION_TTL.as_secs())] {
+    // Why: Cloudflare's broker currently issues ~5 s identity_exp values (cloudflare/cloudflared#1752);
+    // once verified at callback, local sessions last SESSION_TTL regardless of identity_exp.
+    for identity_exp in [105, 130, 100_000] {
         let mut flow = Flow::default();
         let login = login(&mut flow, now, identity_exp);
         let session = secret();
@@ -73,16 +75,16 @@ fn session_lifetime_is_capped_by_both_identity_and_four_hours() {
         else {
             panic!("expected Finished::Http");
         };
-        assert_eq!(lifetime, expected);
-        assert!(flow.authenticated(session.expose(), now + Duration::from_secs(expected - 1)));
-        assert!(!flow.authenticated(session.expose(), now + Duration::from_secs(expected)));
-        flow.expire(now + Duration::from_secs(expected));
+        assert_eq!(lifetime, SESSION_TTL.as_secs());
+        assert!(flow.authenticated(session.expose(), now + Duration::from_secs(lifetime - 1)));
+        assert!(!flow.authenticated(session.expose(), now + Duration::from_secs(lifetime)));
+        flow.expire(now + Duration::from_secs(lifetime));
         assert!(!flow.authenticated(session.expose(), now));
     }
 }
 
 #[test]
-fn pending_ticket_and_identity_expiry_are_strict_boundaries() {
+fn pending_and_ticket_expiry_are_strict_boundaries() {
     let now = Instant::now();
     let mut flow = Flow::default();
     let state = secret();
@@ -91,9 +93,9 @@ fn pending_ticket_and_identity_expiry_are_strict_boundaries() {
         (now + PENDING_TTL).checked_sub(Duration::from_secs(1)).expect("pending lifetime exceeds one second");
     assert!(flow.awaiting_callback(&state, just_before_expiry).is_ok());
     assert!(flow.awaiting_callback(&state, now + PENDING_TTL).is_err());
-    let login = login(&mut flow, now, 100);
+    let login = login(&mut flow, now, 105);
     assert!(flow.finish_state(&login.ticket, now + TICKET_TTL).is_err());
-    assert!(flow.finish(&login.ticket, login.browser.expose(), &secret(), now, 100).is_err());
+    assert!(flow.finish(&login.ticket, login.browser.expose(), &secret(), now + TICKET_TTL, 160).is_err());
     flow.expire(now + PENDING_TTL);
     assert!(flow.awaiting_callback(&state, now).is_err());
 }
@@ -218,12 +220,16 @@ fn cli_pkce_flow_issues_single_use_code_rejects_wrong_verifier_and_creates_no_ht
         t0,
     )
     .expect("begin_cli 2");
-    flow.accept_callback(&state2, &ticket2, identity(unix_now + 600), t0).expect("callback 2");
+    flow.accept_callback(&state2, &ticket2, identity(unix_now + 5), t0).expect("callback 2");
     flow.finish(&ticket2, browser2.expose(), &code2, t0, unix_now).expect("finish 2");
     let grant = flow.exchange_cli_code(&code2, &verifier, t0, unix_now).expect("exchange");
     assert_eq!(
         grant,
-        CliGrant { email: "dev@example.com".into(), scope: CarrierScope::All, expires_at: unix_now + 600 }
+        CliGrant {
+            email: "dev@example.com".into(),
+            scope: CarrierScope::All,
+            expires_at: unix_now + SESSION_TTL.as_secs(),
+        }
     );
     assert!(flow.exchange_cli_code(&code2, &verifier, t0, unix_now).is_err());
 

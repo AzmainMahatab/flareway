@@ -13,7 +13,9 @@ use crate::{AuthError, Secret};
 pub const PENDING_TTL: Duration = Duration::from_mins(10);
 // Why: a ticket only needs to survive the immediate navigation from callback to finish.
 pub const TICKET_TTL: Duration = Duration::from_mins(1);
-// Why: matches cloudflared's session cap; the Access identity expiry may shorten it.
+// Why: local HTTP sessions and ephemeral OTP carrier tokens last 4 hours (matching cloudflared's
+// intended session cap) rather than clamping to the broker's identity_exp, which Cloudflare's
+// Access app currently issues for ~5 s (cloudflare/cloudflared#1752).
 pub const SESSION_TTL: Duration = Duration::from_hours(4);
 // Why: bound process-local login/session memory; revise if measured concurrent use needs larger budgets.
 const MAX_PENDING: usize = 1024;
@@ -186,14 +188,11 @@ impl Flow {
             PendingTarget::Http(_) | PendingTarget::Cli(_) => {}
         }
         let ticket_key = ticket_id.key();
-        let ticket = self.tickets.get(&ticket_key).expect("invariant: finish_state validated this ticket");
-        let remaining = ticket
-            .identity
-            .expires_at
-            .checked_sub(unix_seconds)
-            .filter(|seconds| *seconds > 0)
-            .ok_or(AuthError::Invalid("Access identity has expired"))?;
-        let lifetime = remaining.min(SESSION_TTL.as_secs());
+        // Why: once the fresh broker assertion is verified at callback, the connector owns its local
+        // session/token lifetime (SESSION_TTL) and revocation (process restart or AccessPolicy).
+        // Clamping to identity_exp breaks logins while Cloudflare's broker issues ~5 s identities
+        // (cloudflare/cloudflared#1752).
+        let lifetime = SESSION_TTL.as_secs();
         let ticket = self.tickets.remove(&ticket_key).expect("invariant: ticket was validated under exclusive access");
         let pending = self
             .pending
@@ -201,7 +200,7 @@ impl Flow {
             .expect("invariant: pending login was validated under exclusive access");
         match pending.target {
             PendingTarget::Http(return_path) => {
-                let previous = self.sessions.insert(issued.key(), now + Duration::from_secs(lifetime));
+                let previous = self.sessions.insert(issued.key(), now + SESSION_TTL);
                 assert!(previous.is_none(), "invariant: generated sessions are unique");
                 Ok(Finished::Http { state: ticket.state, return_path, lifetime })
             }
@@ -242,7 +241,7 @@ impl Flow {
             return Err(AuthError::Ticket);
         }
         if entry.expires_at <= unix_seconds {
-            return Err(AuthError::Invalid("Access identity has expired"));
+            return Err(AuthError::Invalid("CLI login grant has expired"));
         }
         if !entry.code_challenge.matches_verifier(verifier) {
             return Err(AuthError::Invalid("PKCE code verifier does not match login challenge"));

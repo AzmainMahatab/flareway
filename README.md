@@ -212,7 +212,7 @@ flareway serve --name split --http 8080 --ssh 22 --allow-tcp-email ops@example.c
 
 Cloudflare sends the code; no mail domain or sending service is needed. Rules match exact addresses or an exact
 domain (a domain rule excludes its subdomains). HTTP login returns to the original path on the fixed URL and lasts
-at most four hours, ending earlier when the Cloudflare identity expires or when the connector restarts. Sign in with
+four hours, ending earlier when the connector restarts. Sign in with
 an ordinary HTTP GET before making API requests or opening an application WebSocket.
 
 For SSH and `--tcp` routes protected by `--allow-email` or `--allow-tcp-email`, sign in via browser Email OTP PKCE

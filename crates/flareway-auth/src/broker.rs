@@ -60,14 +60,17 @@ struct Claims {
 
 impl Claims {
     fn lifetime_error(&self, now: u64) -> Option<&'static str> {
+        // Why: symmetric CLOCK_SKEW protects single-use callbacks against small fast-clock drift when
+        // Cloudflare's broker issues ~5-6 s assertions (cloudflare/cloudflared#1752).
+        let earliest_end = now.saturating_sub(CLOCK_SKEW);
         let latest_start = now.saturating_add(CLOCK_SKEW);
-        if self.exp <= now {
+        if self.exp <= earliest_end {
             Some("it has expired")
         } else if self.iat > latest_start || self.nbf.is_some_and(|time| time > latest_start) {
             Some("it is not valid yet")
         } else if self.iat > self.exp || self.exp - self.iat > ASSERTION_TTL {
             Some("its lifetime is out of bounds")
-        } else if self.identity_exp <= now {
+        } else if self.identity_exp <= earliest_end {
             Some("the Access identity has expired")
         } else if self.exp > self.identity_exp {
             Some("it outlives the Access identity")
@@ -340,11 +343,11 @@ mod tests {
     fn rejects_expired_future_overlong_and_missing_lifetimes() {
         let state = Secret::random().expect("state");
         for (field, value, reason) in [
-            ("exp", 1_000, "it has expired"),
+            ("exp", 970, "it has expired"),
             ("exp", 1_121, "its lifetime is out of bounds"),
             ("iat", 1_031, "it is not valid yet"),
             ("nbf", 1_031, "it is not valid yet"),
-            ("identity_exp", 999, "the Access identity has expired"),
+            ("identity_exp", 970, "the Access identity has expired"),
             ("identity_exp", 1_099, "it outlives the Access identity"),
         ] {
             let mut claims = claims(&state);
@@ -352,12 +355,23 @@ mod tests {
             let refusal = verify(&claims, &header(), &state, 1_000).expect_err("outside its lifetime").to_string();
             assert!(refusal.contains(reason), "{field}={value}: {refusal}");
         }
+        // A ~6 s broker assertion (cloudflare/cloudflared#1752) survives a clock up to 29 s fast,
+        // while an assertion at or beyond the 30 s skew boundary is still refused.
+        let mut short_lived = claims(&state);
+        short_lived["iat"] = 993.into();
+        short_lived["exp"] = 999.into();
+        short_lived["identity_exp"] = 999.into();
+        assert!(verify(&short_lived, &header(), &state, 1_000).is_ok());
+        assert!(verify(&short_lived, &header(), &state, 1_028).is_ok());
+        assert!(verify(&short_lived, &header(), &state, 1_029).is_err());
+
         for field in ["exp", "iat", "identity_exp"] {
             let mut claims = claims(&state);
             claims.as_object_mut().expect("object").remove(field);
             assert!(verify(&claims, &header(), &state, 1_000).is_err());
         }
-        assert!(verify(&claims(&state), &header(), &state, 1_100).is_err());
+        assert!(verify(&claims(&state), &header(), &state, 1_129).is_ok());
+        assert!(verify(&claims(&state), &header(), &state, 1_130).is_err());
     }
 
     #[test]

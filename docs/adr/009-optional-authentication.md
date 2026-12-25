@@ -4,6 +4,8 @@ Status: accepted (2026-10-05)
 
 Amended 2026-11-23 (R17): the shared carrier secret standardized on client flag `--tcp-secret-file` and header `x-flareway-tcp-secret`, deployed via `TCP_SECRET` to gate both `/.flareway/ssh` and `/.flareway/tcp/*`, with optional `--ssh-secret-file` (`SSH_SECRET`) overriding `/.flareway/ssh` only.
 
+Amended 2026-12-25 (S6): broker assertion lifetime checks apply `30 s` clock skew symmetrically to `exp` and `identity_exp` (matching `iat`/`nbf` and the Worker's `CLOCK_SKEW_SECS`), and once the single-use assertion is verified at callback, local HTTP sessions and ephemeral OTP carrier tokens last the full four hours (`SESSION_TTL`) rather than clamping to `identity_exp`. Cloudflare's quick-tunnel Access broker has been returning ~5–6 s `identity_exp` values since October 2026 (`cloudflare/cloudflared#1752`), making clamped sessions unusable; replay remains impossible because login `state` is single-use and browser-bound, and local sessions remain revocable via connector restart or `AccessPolicy`.
+
 ## Context
 
 The fixed workers.dev URL should optionally protect development HTTP without requiring an owned domain or
