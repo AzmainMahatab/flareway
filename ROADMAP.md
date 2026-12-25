@@ -45,7 +45,7 @@ Pre-itemized build history (phases 0–8) lives in [completed phases](docs/roadm
 - [x] R39 Live `AccessPolicy` reload and Email OTP on the `flareway` facade — `TunnelHandle::update_access_policy` revokes active streams and redeploys the Worker, and `RelayTunnelBuilder` exposes Email OTP and PKCE login outside `flareway-cli` [details](docs/roadmap/R39.md#r39-live-accesspolicy-reload-and-email-otp-on-the-flareway-facade)
 - [x] R40 Facade-level Worker cleanup and listing — `flareway` exposes ownership-checked Worker deletion and listing of `flareway`-tagged Workers directly on the library API [details](docs/roadmap/R40.md#r40-facade-level-worker-cleanup-and-listing)
 - [x] R41 Injectable TLS client config for carrier and edge verification — `CarrierDialer` and `TcpForwarderBuilder` accept a caller-supplied `Arc<rustls::ClientConfig>` for Android and custom-CA hosts [details](docs/roadmap/R41.md#r41-injectable-tls-client-config-for-carrier-and-edge-verification)
-- [ ] R42 Leave Cloudflare's deprecated script listing — deployment, listing and cleanup find Workers and their tags without a deprecated API operation [details](docs/roadmap/R42.md#r42-leave-cloudflares-deprecated-script-listing)
+- [x] R42 Leave Cloudflare's deprecated script listing — deployment, listing and cleanup find Workers and their tags without a deprecated API operation [details](docs/roadmap/R42.md#r42-leave-cloudflares-deprecated-script-listing)
 - [x] R43 Servers and Email OTP login inside Android apps — edge discovery and certificate checks work without an Android `Context`, so an embedding app can serve tunnels and sign in by mail [details](docs/roadmap/R43.md#r43-servers-and-email-otp-login-inside-android-apps)
 
 ## Reliability

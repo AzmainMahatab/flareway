@@ -46,11 +46,6 @@ struct ApiMessage {
 }
 
 #[derive(Deserialize)]
-struct Script {
-    id: String,
-}
-
-#[derive(Deserialize)]
 struct Deployments {
     deployments: Vec<Deployment>,
 }
@@ -124,8 +119,24 @@ impl Inspector {
     }
 
     async fn exists(&self, name: &WorkerName) -> anyhow::Result<bool> {
-        let scripts: Vec<Script> = self.get("workers/scripts").await?;
-        Ok(scripts.iter().any(|script| script.id == name.as_str()))
+        let response = self
+            .http
+            .get(format!("{API_BASE}/accounts/{}/workers/workers/{name}", self.credentials.account_id))
+            .bearer_auth(&self.credentials.api_token)
+            .send()
+            .await?;
+        let status = response.status();
+        let envelope: Envelope<serde::de::IgnoredAny> = response.json().await.context("Cloudflare Worker lookup")?;
+        if status == reqwest::StatusCode::NOT_FOUND
+            && !envelope.success
+            && envelope.errors.iter().any(|e| e.code == 10007)
+        {
+            return Ok(false);
+        }
+        let errors =
+            envelope.errors.iter().map(|error| format!("{} ({})", error.message, error.code)).collect::<Vec<_>>();
+        ensure!(status.is_success() && envelope.success, "Cloudflare inspection failed: {status}, {errors:?}");
+        Ok(true)
     }
 
     async fn deployments(&self, name: &WorkerName) -> anyhow::Result<Deployments> {
@@ -238,7 +249,14 @@ async fn verify_cleanup(root: &Path, account: Uuid, name: &WorkerName, inspector
     crate::platform::PrivateFiles::resolve()?.protect(token_file.path())?;
     token_file.write_all(inspector.credentials.api_token.as_bytes())?;
     token_file.as_file().sync_all()?;
+    let listed = flareway::list_workers(inspector.http.clone(), inspector.credentials.clone()).await?;
+    ensure!(
+        listed.iter().any(|w| &w.name == name && w.created_on.is_some() && w.modified_on.is_some()),
+        "list_workers did not return the tagged test Worker with timestamps"
+    );
     inspector.set_tags(name, &[]).await?;
+    let listed_untagged = flareway::list_workers(inspector.http.clone(), inspector.credentials.clone()).await?;
+    ensure!(!listed_untagged.iter().any(|w| &w.name == name), "list_workers returned an untagged test Worker");
     let refused = cleanup_process(root, name, Some(token_file.path())).await?;
     ensure!(
         !refused.status.success() && String::from_utf8(refused.stderr)?.contains("not tagged as owned by flareway"),
@@ -255,9 +273,11 @@ async fn verify_cleanup(root: &Path, account: Uuid, name: &WorkerName, inspector
         ensure!(output.status.success(), "cleanup failed: {}", String::from_utf8(output.stderr)?);
     }
     ensure!(!inspector.exists(name).await?, "cleanup left the Worker deployed");
+    let listed_after = flareway::list_workers(inspector.http.clone(), inspector.credentials.clone()).await?;
+    ensure!(!listed_after.iter().any(|w| &w.name == name), "list_workers still returned the deleted test Worker");
     let store = StateStore::open(root, account, name)?;
     ensure!(store.load()?.is_none(), "cleanup left saved credentials");
-    info!(worker = %name, "cleanup CLI verified ownership refusal, token-file authentication, deletion and repeated deletion");
+    info!(worker = %name, "cleanup CLI verified listing, ownership refusal, token-file authentication, deletion and repeated deletion");
     Ok(())
 }
 

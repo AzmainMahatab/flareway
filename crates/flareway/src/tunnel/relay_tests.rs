@@ -93,7 +93,7 @@ async fn serve_api(listener: TcpListener, switches: Arc<ApiSwitches>, seen: mpsc
             let ok = |result: &str| (200, format!(r#"{{"success":true,"errors":[],"result":{result}}}"#));
             let (status, reply) = match line.as_str() {
                 "GET /accounts/acct/workers/subdomain HTTP/1.1" => ok(r#"{"subdomain":"alice"}"#),
-                "GET /accounts/acct/workers/scripts HTTP/1.1" => ok(r#"[{"id":"box","tags":["flareway"]}]"#),
+                "GET /accounts/acct/workers/workers/box HTTP/1.1" => ok(r#"{"name":"box","tags":["flareway"]}"#),
                 "POST /accounts/acct/workers/scripts/box/versions HTTP/1.1" => {
                     let start = body.find(r#"{"main_module""#).expect("metadata part");
                     let metadata = serde_json::Deserializer::from_str(&body[start..]).into_iter().next();

@@ -49,7 +49,7 @@ async fn list(relay: &Relay) -> Result<Vec<DeployedWorker>> {
 }
 
 async fn cleanup(relay: &Relay, name: &WorkerName, check: OwnershipCheck) -> Result<Cleanup> {
-    // Why: each attempt lists the Workers first, so a retry after an unanswered delete sees the absence and succeeds;
+    // Why: each attempt checks the Worker first, so a retry after an unanswered delete sees the absence and succeeds;
     // remembering that the Worker was there keeps that retry from reporting that nothing was deleted.
     let found = AtomicBool::new(false);
     retry::transient("deleting the relay Worker", ApiError::is_transient, || async {
@@ -70,13 +70,14 @@ mod tests {
     use super::*;
     use crate::Error;
 
-    const LIST: &str = "GET /client/v4/accounts/acct/workers/scripts HTTP/1.1";
+    const LIST_P1: &str = "GET /client/v4/accounts/acct/workers/workers?page=1&per_page=100 HTTP/1.1";
+    const LIST_P2: &str = "GET /client/v4/accounts/acct/workers/workers?page=2&per_page=100 HTTP/1.1";
+    const GET_BOX: &str = "GET /client/v4/accounts/acct/workers/workers/box HTTP/1.1";
     const DELETE_BOX: &str = "DELETE /client/v4/accounts/acct/workers/scripts/box HTTP/1.1";
     const DELETED: &str = r#"{"success":true,"errors":[],"messages":[],"result":null}"#;
-    const NO_WORKERS: &str = r#"{"success":true,"errors":[],"messages":[],"result":[]}"#;
-    const TAGGED_BOX: &str =
-        r#"{"success":true,"errors":[],"messages":[],"result":[{"id":"box","tags":["flareway"]}]}"#;
-    const UNTAGGED_BOX: &str = r#"{"success":true,"errors":[],"messages":[],"result":[{"id":"box","tags":["mine"]}]}"#;
+    const ABSENT_BOX: &str = r#"{"success":false,"errors":[{"code":10007,"message":"This Worker does not exist on your account."}],"messages":[],"result":null}"#;
+    const TAGGED_BOX: &str = r#"{"success":true,"errors":[],"messages":[],"result":{"id":"00000000000000000000000000000001","name":"box","tags":["flareway"]}}"#;
+    const UNTAGGED_BOX: &str = r#"{"success":true,"errors":[],"messages":[],"result":{"id":"00000000000000000000000000000001","name":"box","tags":["mine"]}}"#;
 
     enum Reply {
         Json(u16, &'static str),
@@ -132,14 +133,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_only_tagged_workers() {
-        let body = r#"{"success":true,"errors":[],"messages":[],"result":[
-            {"id":"box","tags":["team","flareway"],"created_on":"2026-01-02T03:04:05Z","modified_on":"2026-02-03T04:05:06Z"},
-            {"id":"null-tags","tags":null},
-            {"id":"no-tags"},
-            {"id":"similar-tag","tags":["flareway-other"]},
-            {"id":"bare","tags":["flareway"]}]}"#;
-        let cloudflare = FakeCloudflare::start(vec![Reply::Json(200, body)]).await;
+    async fn lists_only_tagged_workers_across_pages() {
+        let page1 = r#"{"success":true,"errors":null,"messages":[],"result_info":{"page":1,"per_page":2,"count":2,"total_count":3},"result":[
+            {"id":"id-1","name":"box","tags":["team","flareway"],"created_on":"2026-01-02T03:04:05Z","updated_on":"2026-02-03T04:05:06Z"},
+            {"id":"id-2","name":"null-tags","tags":null}]}"#;
+        let page2 = r#"{"success":true,"errors":null,"messages":[],"result_info":{"page":2,"per_page":2,"count":3,"total_count":3},"result":[
+            {"id":"id-1","name":"box","tags":["flareway"],"created_on":"2026-01-02T03:04:05Z","updated_on":"2026-02-03T04:05:06Z"},
+            {"id":"id-3","name":"no-tags"},
+            {"id":"id-4","name":"similar-tag","tags":["flareway-other"]},
+            {"id":"id-5","name":"bare","tags":["flareway"]}]}"#;
+        let cloudflare = FakeCloudflare::start(vec![Reply::Json(200, page1), Reply::Json(200, page2)]).await;
         let workers = list(&cloudflare.relay).await.expect("listed");
         assert_eq!(
             workers,
@@ -152,16 +155,16 @@ mod tests {
                 DeployedWorker { name: "bare".parse().expect("name"), created_on: None, modified_on: None },
             ]
         );
-        assert_eq!(cloudflare.requests().await, [LIST]);
+        assert_eq!(cloudflare.requests().await, [LIST_P1, LIST_P2]);
     }
 
     #[tokio::test]
     async fn cleanup_deletes_a_tagged_worker_and_a_forced_untagged_one() {
-        for (scripts, check) in [(TAGGED_BOX, OwnershipCheck::RequireTag), (UNTAGGED_BOX, OwnershipCheck::IgnoreTag)] {
-            let cloudflare = FakeCloudflare::start(vec![Reply::Json(200, scripts), Reply::Json(200, DELETED)]).await;
+        for (worker, check) in [(TAGGED_BOX, OwnershipCheck::RequireTag), (UNTAGGED_BOX, OwnershipCheck::IgnoreTag)] {
+            let cloudflare = FakeCloudflare::start(vec![Reply::Json(200, worker), Reply::Json(200, DELETED)]).await;
             let outcome = cleanup(&cloudflare.relay, &box_name(), check).await.expect("deleted");
             assert_eq!(outcome, Cleanup::Deleted);
-            assert_eq!(cloudflare.requests().await, [LIST, DELETE_BOX]);
+            assert_eq!(cloudflare.requests().await, [GET_BOX, DELETE_BOX]);
         }
     }
 
@@ -170,17 +173,26 @@ mod tests {
         let cloudflare = FakeCloudflare::start(vec![Reply::Json(200, UNTAGGED_BOX)]).await;
         let refused = cleanup(&cloudflare.relay, &box_name(), OwnershipCheck::RequireTag).await;
         assert!(matches!(refused, Err(Error::Relay(ApiError::UnmanagedWorker(name))) if name == "box"));
-        assert_eq!(cloudflare.requests().await, [LIST]);
+        assert_eq!(cloudflare.requests().await, [GET_BOX]);
     }
 
     #[tokio::test]
     async fn cleanup_of_an_absent_worker_succeeds_without_a_delete_request() {
-        let cloudflare = FakeCloudflare::start(vec![Reply::Json(200, NO_WORKERS)]).await;
+        let cloudflare = FakeCloudflare::start(vec![Reply::Json(404, ABSENT_BOX)]).await;
         let relay = cloudflare.relay.clone();
         // Spawned, because embedders run cleanups in tasks of their own.
         let outcome = tokio::spawn(async move { cleanup(&relay, &box_name(), OwnershipCheck::RequireTag).await });
         assert_eq!(outcome.await.expect("task").expect("absent"), Cleanup::AlreadyAbsent);
-        assert_eq!(cloudflare.requests().await, [LIST]);
+        assert_eq!(cloudflare.requests().await, [GET_BOX]);
+    }
+
+    #[tokio::test]
+    async fn cleanup_surfaces_unrelated_not_found_without_reporting_absent() {
+        let wrong_route = r#"{"success":false,"errors":[{"code":7003,"message":"Could not route"}],"result":null}"#;
+        let cloudflare = FakeCloudflare::start(vec![Reply::Json(404, wrong_route)]).await;
+        let err = cleanup(&cloudflare.relay, &box_name(), OwnershipCheck::RequireTag).await.expect_err("refused");
+        assert!(err.to_string().contains("7003"), "{err}");
+        assert_eq!(cloudflare.requests().await, [GET_BOX]);
     }
 
     #[tokio::test]
@@ -190,16 +202,16 @@ mod tests {
         let error = cleanup(&cloudflare.relay, &box_name(), OwnershipCheck::RequireTag).await.expect_err("refused");
         let text = error.to_string();
         assert!(text.contains("HTTP 400") && text.contains("still referenced (10064)"), "{text}");
-        assert_eq!(cloudflare.requests().await, [LIST, DELETE_BOX]);
+        assert_eq!(cloudflare.requests().await, [GET_BOX, DELETE_BOX]);
     }
 
     // The paused clock skips the retry delays.
     #[tokio::test(start_paused = true)]
     async fn cleanup_reports_a_deletion_whose_answer_was_lost() {
-        let replies = vec![Reply::Json(200, TAGGED_BOX), Reply::HangUp, Reply::Json(200, NO_WORKERS)];
+        let replies = vec![Reply::Json(200, TAGGED_BOX), Reply::HangUp, Reply::Json(404, ABSENT_BOX)];
         let cloudflare = FakeCloudflare::start(replies).await;
         let outcome = cleanup(&cloudflare.relay, &box_name(), OwnershipCheck::RequireTag).await.expect("gone");
         assert_eq!(outcome, Cleanup::Deleted);
-        assert_eq!(cloudflare.requests().await, [LIST, DELETE_BOX, LIST]);
+        assert_eq!(cloudflare.requests().await, [GET_BOX, DELETE_BOX, GET_BOX]);
     }
 }

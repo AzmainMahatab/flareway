@@ -59,9 +59,25 @@ pub struct CloudflareApi {
 #[derive(Deserialize)]
 struct Envelope<T> {
     success: bool,
+    // Why: GET /workers/workers returns `"errors": null` on success while other endpoints return `[]`.
     #[serde(default)]
-    errors: Vec<ApiMessage>,
+    errors: Option<Vec<ApiMessage>>,
     result: Option<T>,
+    #[serde(default)]
+    result_info: Option<ResultInfo>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub(crate) struct ResultInfo {
+    pub(crate) page: usize,
+    pub(crate) per_page: usize,
+    pub(crate) total_count: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Page<T> {
+    pub(crate) items: Vec<T>,
+    pub(crate) info: Option<ResultInfo>,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +124,31 @@ impl CloudflareApi {
         parse_envelope(operation, status, &body)
     }
 
+    /// Sends a paginated list request and returns both its items and `result_info`.
+    pub(crate) async fn send_page<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        request: RequestBuilder,
+    ) -> Result<Page<T>, ApiError> {
+        let response = request.send().await?;
+        let status = response.status();
+        let body = response.text().await?;
+        parse_page_envelope(operation, status, &body)
+    }
+
+    /// Sends a lookup request where HTTP 404 carrying `absent_code` means the resource does not exist.
+    pub(crate) async fn send_optional<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        request: RequestBuilder,
+        absent_code: i64,
+    ) -> Result<Option<T>, ApiError> {
+        let response = request.send().await?;
+        let status = response.status();
+        let body = response.text().await?;
+        parse_optional_envelope(operation, status, &body, absent_code)
+    }
+
     /// Like [`Self::send`] for operations whose `result` carries nothing we use (it may even be `null`).
     pub(crate) async fn send_unit(&self, operation: &str, request: RequestBuilder) -> Result<(), ApiError> {
         let response = request.send().await?;
@@ -127,7 +168,11 @@ fn parse_success(operation: &str, status: StatusCode, body: &str) -> Result<(), 
     if envelope.success {
         return Ok(());
     }
-    Err(ApiError::Refused { operation: operation.to_owned(), status, details: describe(&envelope.errors) })
+    Err(ApiError::Refused {
+        operation: operation.to_owned(),
+        status,
+        details: describe(envelope.errors.as_deref().unwrap_or(&[])),
+    })
 }
 
 fn parse_envelope<T: DeserializeOwned>(operation: &str, status: StatusCode, body: &str) -> Result<T, ApiError> {
@@ -138,8 +183,57 @@ fn parse_envelope<T: DeserializeOwned>(operation: &str, status: StatusCode, body
     })?;
     match envelope.result {
         Some(result) if envelope.success => Ok(result),
-        _ => Err(ApiError::Refused { operation: operation.to_owned(), status, details: describe(&envelope.errors) }),
+        _ => Err(ApiError::Refused {
+            operation: operation.to_owned(),
+            status,
+            details: describe(envelope.errors.as_deref().unwrap_or(&[])),
+        }),
     }
+}
+
+fn parse_page_envelope<T: DeserializeOwned>(
+    operation: &str,
+    status: StatusCode,
+    body: &str,
+) -> Result<Page<T>, ApiError> {
+    let envelope: Envelope<Vec<T>> = serde_json::from_str(body).map_err(|_| ApiError::UnexpectedBody {
+        operation: operation.to_owned(),
+        status,
+        excerpt: body.chars().take(MAX_ERROR_BODY_CHARS).collect(),
+    })?;
+    match envelope.result {
+        Some(items) if envelope.success => Ok(Page { items, info: envelope.result_info }),
+        _ => Err(ApiError::Refused {
+            operation: operation.to_owned(),
+            status,
+            details: describe(envelope.errors.as_deref().unwrap_or(&[])),
+        }),
+    }
+}
+
+fn parse_optional_envelope<T: DeserializeOwned>(
+    operation: &str,
+    status: StatusCode,
+    body: &str,
+    absent_code: i64,
+) -> Result<Option<T>, ApiError> {
+    let envelope: Envelope<T> = serde_json::from_str(body).map_err(|_| ApiError::UnexpectedBody {
+        operation: operation.to_owned(),
+        status,
+        excerpt: body.chars().take(MAX_ERROR_BODY_CHARS).collect(),
+    })?;
+    if envelope.success {
+        return envelope.result.map(Some).ok_or_else(|| ApiError::Refused {
+            operation: operation.to_owned(),
+            status,
+            details: describe(envelope.errors.as_deref().unwrap_or(&[])),
+        });
+    }
+    let errors = envelope.errors.as_deref().unwrap_or(&[]);
+    if status == StatusCode::NOT_FOUND && errors.iter().any(|e| e.code == absent_code) {
+        return Ok(None);
+    }
+    Err(ApiError::Refused { operation: operation.to_owned(), status, details: describe(errors) })
 }
 
 fn describe(errors: &[ApiMessage]) -> String {
@@ -163,6 +257,32 @@ mod tests {
         let body = r#"{"success":true,"errors":[],"messages":[],"result":{"subdomain":"alice"}}"#;
         let parsed: Subdomain = parse_envelope("get subdomain", StatusCode::OK, body).expect("success");
         assert_eq!(parsed, Subdomain { subdomain: "alice".into() });
+    }
+
+    #[test]
+    fn unwraps_paginated_envelope_with_null_errors() {
+        let body = r#"{"success":true,"errors":null,"messages":[],"result":[{"subdomain":"alice"}],"result_info":{"page":1,"per_page":100,"count":1,"total_count":1}}"#;
+        let page: Page<Subdomain> = parse_page_envelope("list", StatusCode::OK, body).expect("page");
+        assert_eq!(
+            page,
+            Page {
+                items: vec![Subdomain { subdomain: "alice".into() }],
+                info: Some(ResultInfo { page: 1, per_page: 100, total_count: 1 }),
+            }
+        );
+    }
+
+    #[test]
+    fn optional_envelope_treats_only_matching_not_found_code_as_absent() {
+        let absent = r#"{"success":false,"errors":[{"code":10007,"message":"not found"}],"result":null}"#;
+        assert_eq!(
+            parse_optional_envelope::<Subdomain>("get", StatusCode::NOT_FOUND, absent, 10007).expect("ok"),
+            None
+        );
+        let wrong_route = r#"{"success":false,"errors":[{"code":7003,"message":"Could not route"}],"result":null}"#;
+        assert!(parse_optional_envelope::<Subdomain>("get", StatusCode::NOT_FOUND, wrong_route, 10007).is_err());
+        let forbidden = r#"{"success":false,"errors":[{"code":10007,"message":"forbidden"}],"result":null}"#;
+        assert!(parse_optional_envelope::<Subdomain>("get", StatusCode::FORBIDDEN, forbidden, 10007).is_err());
     }
 
     #[test]

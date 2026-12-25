@@ -257,7 +257,7 @@ Administrators. Newly created Unix config directories use `0700`; existing paren
 ### Relay cleanup
 
 `flareway cleanup --name NAME` uses the same account/token options as `serve`. It acquires the same account/name
-state lock, lists Worker scripts, and checks the exact script's `flareway` tag. Missing Worker is a successful
+state lock, looks up the Worker directly (`GET /workers/workers/{name}`), and checks its `flareway` tag. Missing Worker is a successful
 cleanup; missing/different tags are a refusal. Deletion omits `force`, preserving Cloudflare's dependency checks.
 Only after successful remote deletion (or confirmed absence) is the local JSON removed. Unlink failure is reported
 and retryable; `.lock` remains. API refusal leaves saved credentials intact. There is no bulk cleanup command.

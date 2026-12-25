@@ -1,18 +1,19 @@
 //! Deploying the relay Worker that gives a tunnel its fixed `workers.dev` URL.
 
+use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use flareway_auth::Secret;
 use flareway_auth::carrier::WorkerPolicyJson;
 use http::Uri;
-use reqwest::Method;
 use reqwest::multipart::{Form, Part};
+use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::api::{ApiError, CloudflareApi};
+use crate::api::{ApiError, CloudflareApi, Page};
 
 pub const RELAY_SCRIPT: &str = include_str!("relay.js");
 const MAIN_MODULE: &str = "relay.js";
@@ -20,6 +21,12 @@ const MAIN_MODULE: &str = "relay.js";
 const COMPATIBILITY_DATE: &str = "2026-09-01";
 /// Tag on every Worker flareway uploads, so cleanup never touches anything else in the account.
 pub const WORKER_TAG: &str = "flareway";
+// Why: Cloudflare caps GET /workers/workers per_page at 100 (verified live 2026-12-25).
+const LIST_PAGE_SIZE: usize = 100;
+// Why: bounds pagination at 100,000 Workers so a malformed server cannot loop forever.
+const MAX_LIST_PAGES: usize = 1000;
+// Why: Cloudflare's error code for a missing Worker on GET /workers/workers/{name} (HTTP 404).
+const WORKER_NOT_FOUND_CODE: i64 = 10007;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RelaySettings {
@@ -114,14 +121,15 @@ struct AccountSubdomain {
 }
 
 #[derive(Deserialize)]
-struct Script {
-    id: String,
+struct WorkerRecord {
+    name: String,
+    #[serde(default)]
     tags: Option<Vec<String>>,
     created_on: Option<String>,
-    modified_on: Option<String>,
+    updated_on: Option<String>,
 }
 
-impl Script {
+impl WorkerRecord {
     fn is_tagged(&self) -> bool {
         self.tags.as_ref().is_some_and(|tags| tags.iter().any(|tag| tag == WORKER_TAG))
     }
@@ -178,9 +186,9 @@ struct DeploymentVersion {
     percentage: u8,
 }
 
-fn verify_owner(scripts: &[Script], name: &WorkerName, check: OwnershipCheck) -> Result<bool, ApiError> {
-    let Some(script) = scripts.iter().find(|script| script.id == name.as_str()) else { return Ok(false) };
-    if check == OwnershipCheck::RequireTag && !script.is_tagged() {
+fn verify_owner(worker: Option<&WorkerRecord>, name: &WorkerName, check: OwnershipCheck) -> Result<bool, ApiError> {
+    let Some(worker) = worker else { return Ok(false) };
+    if check == OwnershipCheck::RequireTag && !worker.is_tagged() {
         return Err(ApiError::UnmanagedWorker(name.to_string()));
     }
     Ok(true)
@@ -210,8 +218,8 @@ impl Relay {
     ///
     /// Never in practice: the only `expect` serializes a struct of plain strings to JSON.
     pub async fn deploy(&self, name: &WorkerName, target: &Uri, settings: &RelaySettings) -> Result<(), ApiError> {
-        let scripts = self.scripts("check relay ownership").await?;
-        let exists = verify_owner(&scripts, name, OwnershipCheck::RequireTag)?;
+        let existing = self.worker("check relay ownership", name).await?;
+        let exists = verify_owner(existing.as_ref(), name, OwnershipCheck::RequireTag)?;
         let target = target.to_string();
         let mut bindings = vec![Binding { kind: "plain_text", name: "TARGET", text: target.trim_end_matches('/') }];
         for (name, secret) in [
@@ -262,18 +270,42 @@ impl Relay {
         self.api.send_unit("enable the workers.dev route", enable).await
     }
 
-    /// The account's flareway-tagged Workers, in Cloudflare's order. A tagged script whose name is not a valid
+    /// The account's flareway-tagged Workers, in Cloudflare's order. A tagged Worker whose name is not a valid
     /// [`WorkerName`] cannot have been deployed by flareway and is left out.
     pub async fn list(&self) -> Result<Vec<DeployedWorker>, ApiError> {
-        let scripts = self.scripts("list relay Workers").await?;
-        Ok(scripts
-            .into_iter()
-            .filter(Script::is_tagged)
-            .filter_map(|script| {
-                let name = script.id.parse().ok()?;
-                Some(DeployedWorker { name, created_on: script.created_on, modified_on: script.modified_on })
-            })
-            .collect())
+        let mut workers = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut page = 1usize;
+        loop {
+            let path = format!("workers/workers?page={page}&per_page={LIST_PAGE_SIZE}");
+            let reply: Page<WorkerRecord> =
+                self.api.send_page("list relay Workers", self.api.account_request(Method::GET, &path)).await?;
+            let count = reply.items.len();
+            for record in reply.items {
+                if !record.is_tagged() || !seen.insert(record.name.clone()) {
+                    continue;
+                }
+                let Ok(name) = record.name.parse() else { continue };
+                workers.push(DeployedWorker { name, created_on: record.created_on, modified_on: record.updated_on });
+            }
+            let done = match reply.info {
+                Some(info) if info.per_page > 0 => {
+                    count == 0 || info.page.saturating_mul(info.per_page) >= info.total_count
+                }
+                _ => count < LIST_PAGE_SIZE,
+            };
+            if done {
+                return Ok(workers);
+            }
+            if page >= MAX_LIST_PAGES {
+                return Err(ApiError::UnexpectedBody {
+                    operation: "list relay Workers".to_owned(),
+                    status: StatusCode::OK,
+                    excerpt: format!("pagination exceeded {MAX_LIST_PAGES} pages"),
+                });
+            }
+            page += 1;
+        }
     }
 
     /// Finds the exactly named Worker and applies `check` to it; `None` when the account has no such Worker.
@@ -282,13 +314,18 @@ impl Relay {
         name: &'a WorkerName,
         check: OwnershipCheck,
     ) -> Result<Option<DeletableWorker<'a>>, ApiError> {
-        let scripts = self.scripts("check relay ownership").await?;
-        Ok(verify_owner(&scripts, name, check)?.then_some(DeletableWorker { api: &self.api, name }))
+        let existing = self.worker("check relay ownership", name).await?;
+        Ok(verify_owner(existing.as_ref(), name, check)?.then_some(DeletableWorker { api: &self.api, name }))
     }
 
-    // Why: this endpoint takes no page parameters and returns every script of the account in one reply.
-    async fn scripts(&self, operation: &str) -> Result<Vec<Script>, ApiError> {
-        self.api.send(operation, self.api.account_request(Method::GET, "workers/scripts")).await
+    async fn worker(&self, operation: &str, name: &WorkerName) -> Result<Option<WorkerRecord>, ApiError> {
+        self.api
+            .send_optional(
+                operation,
+                self.api.account_request(Method::GET, &format!("workers/workers/{name}")),
+                WORKER_NOT_FOUND_CODE,
+            )
+            .await
     }
 }
 
@@ -331,14 +368,13 @@ mod tests {
     #[test]
     fn cleanup_requires_an_exact_name_and_ownership_tag() {
         let name = "box".parse().expect("name");
-        let script = |id: &str, tags| Script { id: id.into(), tags, created_on: None, modified_on: None };
-        let verify = |scripts: &[Script]| verify_owner(scripts, &name, OwnershipCheck::RequireTag);
-        assert!(!verify(&[]).expect("absent"));
-        assert!(!verify(&[script("box-other", Some(vec![WORKER_TAG.into()]))]).expect("different name"));
+        let record = |tags| WorkerRecord { name: "box".into(), tags, created_on: None, updated_on: None };
+        let verify = |worker: Option<&WorkerRecord>| verify_owner(worker, &name, OwnershipCheck::RequireTag);
+        assert!(!verify(None).expect("absent"));
         for tags in [None, Some(vec![]), Some(vec!["flareway-other".into()])] {
-            assert!(matches!(verify(&[script("box", tags)]), Err(ApiError::UnmanagedWorker(_))));
+            assert!(matches!(verify(Some(&record(tags))), Err(ApiError::UnmanagedWorker(_))));
         }
-        assert!(verify(&[script("box", Some(vec![WORKER_TAG.into()]))]).expect("owned"));
+        assert!(verify(Some(&record(Some(vec![WORKER_TAG.into()])))).expect("owned"));
     }
 
     #[test]

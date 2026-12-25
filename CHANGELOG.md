@@ -22,6 +22,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Relay deployment, listing, and cleanup now read Workers through `GET /accounts/{account_id}/workers/workers` (paginated) and `GET /accounts/{account_id}/workers/workers/{name}` instead of Cloudflare's deprecated `GET /accounts/{account_id}/workers/scripts` listing.
 - Access policies refuse an Ed25519 public key that encodes no curve point; such a key was accepted before and never verified anything.
 - `flareway serve` runs on the library's relay supervisor. Its validation messages name settings (`allow_tcp_email requires ...`) instead of flags, and its warnings about gaps in the protection appear when the tunnel starts, not at `service install`.
 - A login refused because of its lifetime names the bound it broke and the times relative to the connector's clock, in the debug log.
