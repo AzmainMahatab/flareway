@@ -38,6 +38,7 @@ serde_json.workspace = true
 serde_urlencoded.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+time.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "io-std", "io-util", "time"] }
 tokio-util.workspace = true

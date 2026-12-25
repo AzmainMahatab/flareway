@@ -26,7 +26,7 @@ Explicit `4` or `6` restricts discovery to one family.
 
 `flareway serve [--config PATH | -c PATH] [--name NAME] [--backend auto|vpc|relay] [--http [PREFIX=]ADDR]... [--http-strip PREFIX=ADDR]... [--http-host-header HOST] [--http-no-tls-verify] [--http-ca-file PATH] [--http-origin-server-name NAME] [--ssh ADDR] [--tcp NAME=ADDR]... [--e2e | --e2e-key-file PATH] [--health-addr ADDR] [--health-file PATH]` needs `name`, `account_id`, a token source, and at least one of `--http`, `--http-strip`, `--ssh` or `--tcp` supplied via CLI/env or `--config`. `--http` maps `[PREFIX=]ADDR` (bare `ADDR` mounts `/` while preserving paths; `PREFIX=ADDR` mounts a normalized ASCII path prefix with no trailing `/`, empty/dot segments, `?`, `#`, `\`, `%` or control characters). `--http-strip PREFIX=ADDR` requires a non-root prefix, strips `PREFIX` on whole-segment boundaries before forwarding, sets `X-Forwarded-Prefix: PREFIX`, and rejects dot-segments (`.` / `..` / `%2e` variants) with `400 Bad Request`. Both reject `/.flareway`, `/.cloudflared`, and duplicate prefixes across `--http` and `--http-strip`. HTTP route targets accept bare `PORT`, `host:port`, `http://host[:port]`, `https://host[:port]`, `unix:/path` (or `unix:///path`), and `unix+tls:/path` (defaulting TCP ports to 80/443 for explicit schemes; rejecting paths/queries/userinfo on TCP URLs, `unix://host/...` authority forms, empty paths, control characters, or unknown schemes). Unix domain socket origins are supported on Linux and macOS (relative paths in TOML `[[http]]` resolve against the config file's parent directory) and fail fast with an explicit unsupported-platform error on Windows. `https://` and `unix+tls:` origins verify TLS against OS/platform trust roots by default (with `unix+tls:` defaulting SNI to `"localhost"` unless overridden); `--http-ca-file PATH` trusts a PEM CA bundle (max `1 MiB`), `--http-origin-server-name NAME` overrides TLS SNI, and `--http-no-tls-verify` opts out of certificate verification (mutually exclusive with `--http-ca-file`; TLS flags require at least one `https://` or `unix+tls:` route). `--http-host-header HOST` overrides the `Host` header forwarded to HTTP/HTTPS/Unix origins (otherwise the public `Host` is forwarded). Longest matching prefix wins; unmatched paths return `404` when no `/` route is configured. Each `--tcp` route names a 1–63 lowercase alphanumeric/inner-hyphen route with no duplicates. With `--tcp`, optional `--e2e` generates and persists an X25519 keypair in `ServeState` (reused across restarts), or `--e2e-key-file PATH` loads an RFC 8410 PKCS#8 X25519 PEM file without modifying saved state; neither affects `--ssh`.
 
-- **Configuration file (`--config PATH` / `-c PATH`):** never auto-discovered; loads a UTF-8 TOML file (max `128 KiB`) with `deny_unknown_fields` supporting `name`, `account_id` (32 hex digits), `api_token_file` (never inline secrets), repeated `[[http]]` (`origin`, optional `prefix` defaulting to `"/"`, optional `strip_prefix`, optional `host_header`, optional `no_tls_verify`, `ca_file`, `origin_server_name` on `https://` routes), `ssh`, `[tcp]` (`<name> = <port|"host:port">`), `e2e` / `e2e_key_file`, `[auth]` (`password_file`, `basic`, `login_lifetime`, `allow_email`, `allow_tcp_email`, `tcp_secret_file`, `ssh_secret_file`, `access_policy`), `[relay]` (`backend`), `[transport]` (`protocol`, `edge_ip_version`), `[logging]` (`log`, `file_log`, `log_dir`, `log_retain`), and `[health]` (`addr`, `file`). Relative paths in the config resolve against the config file's parent directory. Precedence is `CLI flag / env var > config file > default` for scalars, while supplied CLI collections (`--http`/`--http-strip`, `--tcp`, `--allow-email`, `--allow-tcp-email`) replace the corresponding config collection cleanly. Config resolution runs once before logging initialization so `[logging]` takes effect immediately.
+- **Configuration file (`--config PATH` / `-c PATH`):** never auto-discovered; loads a UTF-8 TOML file (max `128 KiB`) with `deny_unknown_fields` supporting `name`, `account_id` (32 hex digits), `api_token_file` (never inline secrets), repeated `[[http]]` (`origin`, optional `prefix` defaulting to `"/"`, optional `strip_prefix`, optional `host_header`, optional `no_tls_verify`, `ca_file`, `origin_server_name` on `https://` routes), `ssh`, `[tcp]` (`<name> = <port|"host:port">`), `e2e` / `e2e_key_file`, `[auth]` (`password_file`, `passkey_file`, `basic`, `login_lifetime`, `allow_email`, `allow_tcp_email`, `tcp_secret_file`, `ssh_secret_file`, `access_policy`), `[relay]` (`backend`), `[transport]` (`protocol`, `edge_ip_version`), `[logging]` (`log`, `file_log`, `log_dir`, `log_retain`), and `[health]` (`addr`, `file`). Relative paths in the config resolve against the config file's parent directory. Precedence is `CLI flag / env var > config file > default` for scalars, while supplied CLI collections (`--http`/`--http-strip`, `--tcp`, `--allow-email`, `--allow-tcp-email`) replace the corresponding config collection cleanly. Config resolution runs once before logging initialization so `[logging]` takes effect immediately.
 
 - **`NAME`** is 1–63 characters: lowercase letters, digits and inner hyphens.
 - **Credentials:** `--account-id` / `CLOUDFLARE_ACCOUNT_ID`, plus exactly one of `--api-token` /
@@ -105,10 +105,29 @@ Explicit `4` or `6` restricts discovery to one family.
 - **`--auth-basic`** (requires the accounts file) also accepts the account as HTTP Basic credentials on HTTP routes and
   challenges clients that do not look like browsers with `WWW-Authenticate: Basic`. The connector removes accepted
   credentials before forwarding.
-- **`--login-lifetime DURATION`** (`1m` to `30d`, default `4h`) sets how long password and email logins last, for sessions
-  and tokens.
+- **`--login-lifetime DURATION`** (`1m` to `30d`, default `4h`) sets how long password, passkey and email logins last, for
+  sessions and tokens.
 - **Sign-out:** GET `/.flareway/auth/logout` shows a button; POST ends the session.
 - Logins, refusals and sign-outs are audit events.
+
+### Passkey login
+
+`--auth-passkey-file PATH` on `serve` protects every route with passkeys ([ADR 020](docs/adr/020-passkeys.md)). `quick` does
+not have the option, and the library refuses passkeys at an address under `trycloudflare.com`.
+
+- **Passkey file:** JSON, at most 8 MiB, 1000 passkeys and 100 open invitations. A missing file holds none and is created by
+  the first change; a malformed one fails at start. Changes take an OS lock on `PATH.lock` and replace the file at once.
+- **`flareway auth passkey invite NAME RELAY --file PATH [--expires DURATION]`** prints a link that adds one passkey for
+  `NAME`, once, within `1h` by default. `list --file PATH` shows passkeys with ID, name, label and times, and open
+  invitations. `revoke ID --file PATH` removes a passkey and fails for an unknown ID.
+- **Adding one:** the link opens `/.flareway/auth/passkey/add`. The passkey must be discoverable and verify its user. The
+  page is open for 10 minutes; reloading it starts again. A used, expired or unknown invitation gets `403`.
+- **Login:** `/.flareway/auth/login` offers "Use a passkey" above the other configured methods. A refused passkey gets the
+  page again with `401` and a new challenge. A challenge accepts one answer, in the browser it was made for.
+- **SSH and TCP routes** admit tokens from the command-line login, with `NAME` as `sub`.
+- **Revocation:** `serve` rereads the file every second and ends the sessions, unused codes, tokens and open streams of
+  passkeys that are gone. While the file cannot be read, passkey logins fail and open ones continue.
+- Additions, logins and refusals are audit events.
 
 ### HTTP authentication, carrier secrets and scoped carrier access policies
 
@@ -151,16 +170,16 @@ startup and `1 s` policy reloads.
   exchanges for revoked subjects, and cancelling open matching `TcpOrigin` streams), and redeploys `ACCESS_POLICY` on
   the Worker (retaining the previous valid policy if a file edit is malformed, and retrying failed uploads while
   enforcing connector revocation).
-- **CLI PKCE login (password or email, `/.flareway/auth/cli/start` and `/.flareway/auth/cli/exchange`):** `flareway login`,
+- **CLI PKCE login (password, passkey or email, `/.flareway/auth/cli/start` and `/.flareway/auth/cli/exchange`):** `flareway login`,
   `proxy --login` and `forward --login` bind an ephemeral `127.0.0.1:<port>` callback (`port >= 1024`) with an RFC
-  7636 `S256` PKCE challenge, direct the browser to the password form or through the Cloudflare broker using `tcp` mail rules, receive a
+  7636 `S256` PKCE challenge, direct the browser to the login page or through the Cloudflare broker using `tcp` mail rules, receive a
   single-use `60 s` authorization code on finish without minting an HTTP session cookie, and exchange
   `(code, code_verifier)` for a short-lived Ed25519 capability token (`sub` = email or account name, `exp` within the login lifetime). Tokens are cached
   privately under `<state-root>/tokens/` (`0600` / Win32 owner DACL). Without auth flags, `proxy` and `forward` reuse
   a matching unexpired cached token without opening a browser; `--no-auth` skips the cache; `--login` runs
   single-flight interactive login and retries once on `401`/`403` rejection.
 
-When any protection option (`--auth-password-file`, `--allow-email`, `--allow-tcp-email`, `--tcp-secret-file`, `--ssh-secret-file`, or `--access-policy`) is
+When any protection option (`--auth-password-file`, `--auth-passkey-file`, `--allow-email`, `--allow-tcp-email`, `--tcp-secret-file`, `--ssh-secret-file`, or `--access-policy`) is
 enabled, origin traffic requires a connector-generated relay proof and the relay host. The Worker overwrites those
 headers, forwards verified `x-flareway-client-{sub,auth,jti,kid,iat}` headers to the connector, and strips client
 credentials before forwarding; the HTTP origin adapter removes all authentication headers and owned cookies in every

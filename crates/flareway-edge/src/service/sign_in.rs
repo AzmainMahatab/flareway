@@ -1,8 +1,8 @@
 //! Signing in at the tunnel's own origin: the login page, the mailed code's round trip, CLI logins and signing out.
 
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use flareway_auth::broker::{AUTHORIZE_URL, Broker};
@@ -11,10 +11,11 @@ use flareway_auth::carrier::{
     TokenId, mint_token,
 };
 use flareway_auth::flow::{Finished, Flow, LoginKind, LoginLifetime, LoginMethod, PENDING_TTL, SignedIn};
+use flareway_auth::passkey::{PasskeyBook, PasskeyLabel};
 use flareway_auth::pkce::{CliExchangeRequest, CliExchangeResponse, CliLoginRequest, CodeChallenge, CodeVerifier};
 use flareway_auth::{
-    AuthError, CLI_EXCHANGE_PATH, CLI_START_PATH, FINISH_PATH, LOGIN_EMAIL_PATH, LOGIN_PATH, LOGOUT_PATH, MailRule,
-    SESSION_COOKIE, Secret, cookies,
+    AuthError, CLI_EXCHANGE_PATH, CLI_START_PATH, ENROLL_PASSKEY_PATH, FINISH_PATH, LOGIN_EMAIL_PATH,
+    LOGIN_PASSKEY_PATH, LOGIN_PATH, LOGOUT_PATH, MailRule, SESSION_COOKIE, Secret, cookies,
 };
 use http::uri::Authority;
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, header};
@@ -25,6 +26,7 @@ use url::Url;
 use super::audit::{AUDIT_TARGET, CarrierAudit};
 use super::auth_response::{self, LoginPage, Notice, add_header, redirect};
 use super::guarded_ingress::PublicOrigin;
+use super::passkey_login::{PasskeyLogin, PasskeyStore};
 use super::password_login::{Credentials, PasswordLogin, PasswordOptions, Refusal};
 use super::sessions::SessionRegistry;
 use super::{EdgeRequest, Exchange};
@@ -36,6 +38,10 @@ const MAX_CALLBACK_BYTES: usize = 4 * 1024;
 const MAX_EXCHANGE_BYTES: usize = 2 * 1024;
 // Why: holds the longest accepted password with every byte percent-encoded, beside a name and the login state.
 const MAX_LOGIN_BYTES: usize = 5 * 1024;
+// Why: a passkey's answer is 1 to 3 KiB, more with a long attestation, and grows when it is percent-encoded.
+const MAX_PASSKEY_BYTES: usize = 32 * 1024;
+// Why: revoking a passkey should end its sessions about as fast as a changed access policy does.
+const REVOCATION_POLL: Duration = Duration::from_secs(1);
 // Why: matches the upstream recipient-policy limit while bounding policy checks per request.
 const MAX_MAIL_RULES: usize = 100;
 
@@ -88,6 +94,8 @@ pub struct SignInOptions {
     pub email: Option<EmailOtp>,
     /// Protects HTTP routes and, when there is a `token_issuer`, carrier routes.
     pub password: Option<PasswordOptions>,
+    /// Protects the same routes as a password does. The tunnel's address must be permanent.
+    pub passkeys: Option<Arc<dyn PasskeyStore>>,
     /// Signs the tokens that CLI logins receive for carrier routes; without it there are no CLI logins.
     pub token_issuer: Option<Arc<CarrierSigningKey>>,
     pub lifetime: LoginLifetime,
@@ -97,6 +105,7 @@ pub struct SignIn {
     origin: PublicOrigin,
     email: Option<EmailOtp>,
     password: Option<PasswordLogin>,
+    passkeys: Option<PasskeyLogin>,
     token_issuer: Option<Arc<CarrierSigningKey>>,
     // Why: all four HA connections share one flow; transitions hold the lock without awaiting IO.
     flow: Mutex<Flow>,
@@ -104,10 +113,12 @@ pub struct SignIn {
 
 impl SignIn {
     pub fn new(origin: PublicOrigin, options: SignInOptions) -> Result<Self, AuthError> {
+        let passkeys = options.passkeys.map(|store| PasskeyLogin::new(&origin, store)).transpose()?;
         let sign_in = Self {
             origin,
             email: options.email,
             password: options.password.map(PasswordLogin::new).transpose()?,
+            passkeys,
             token_issuer: options.token_issuer,
             flow: Mutex::new(Flow::new(options.lifetime)),
         };
@@ -115,10 +126,10 @@ impl SignIn {
         if has_tcp_rules && sign_in.token_issuer.is_none() {
             return Err(AuthError::Invalid("CLI email authentication requires an issuer signing key"));
         }
-        if sign_in.token_issuer.is_some() && !has_tcp_rules && sign_in.password.is_none() {
+        if sign_in.token_issuer.is_some() && !has_tcp_rules && !sign_in.has_accounts() {
             return Err(AuthError::Invalid("an issuer signing key requires a way to sign in for carrier routes"));
         }
-        if sign_in.email.is_none() && sign_in.password.is_none() {
+        if sign_in.email.is_none() && !sign_in.has_accounts() {
             return Err(AuthError::Invalid("sign-in requires at least one method"));
         }
         Ok(sign_in)
@@ -128,8 +139,17 @@ impl SignIn {
         self.email.as_ref().is_some_and(|email| !email.rules_for(kind).is_empty())
     }
 
+    /// Whether people sign in on the tunnel's own page, which opens every kind of route.
+    const fn has_accounts(&self) -> bool {
+        self.password.is_some() || self.passkeys.is_some()
+    }
+
+    pub(super) const fn offers_passkeys(&self) -> bool {
+        self.passkeys.is_some()
+    }
+
     fn protects_http(&self) -> bool {
-        self.password.is_some() || self.offers_email(LoginKind::Http)
+        self.has_accounts() || self.offers_email(LoginKind::Http)
     }
 
     pub(super) fn flow(&self) -> MutexGuard<'_, Flow> {
@@ -145,14 +165,16 @@ impl SignIn {
         client: IpAddr,
         sessions: Option<&SessionRegistry>,
     ) -> Result<Option<Response<Bytes>>, AuthError> {
-        let response = match (req.request.uri().path(), &self.password) {
+        let response = match (req.request.uri().path(), &self.passkeys) {
             (CLI_START_PATH, _) if self.token_issuer.is_some() => self.start_cli(req)?,
             (CLI_EXCHANGE_PATH, _) if let Some(issuer) = &self.token_issuer => {
                 self.exchange_cli(req, client, issuer, sessions).await?
             }
             (FINISH_PATH, _) => self.finish_email(req)?,
-            (LOGIN_PATH, Some(password)) => self.login(req, client, password).await?,
-            (LOGIN_EMAIL_PATH, Some(_)) => self.continue_with_email(req)?,
+            (LOGIN_PASSKEY_PATH, Some(passkeys)) => self.login_with_passkey(req, client, passkeys).await?,
+            (ENROLL_PASSKEY_PATH, Some(passkeys)) => self.add_passkey(req, passkeys).await?,
+            (LOGIN_PATH, _) if self.has_accounts() => self.login(req, client).await?,
+            (LOGIN_EMAIL_PATH, _) if self.has_accounts() => self.continue_with_email(req)?,
             (LOGOUT_PATH, _) if self.protects_http() => self.logout(req)?,
             _ => return Ok(None),
         };
@@ -216,22 +238,17 @@ impl SignIn {
         let state = Secret::random()?;
         let browser = Secret::random()?;
         register(&mut self.flow(), &state, browser.clone())?;
-        let mut response = match (&self.password, &self.email) {
-            (Some(_), _) => redirect(&format!("{LOGIN_PATH}?state={}", state.expose()))?,
-            (None, Some(email)) => email.redirect(&state)?,
-            (None, None) => unreachable!("invariant: a sign-in has at least one method"),
+        let mut response = match (self.has_accounts(), &self.email) {
+            (true, _) => redirect(&format!("{LOGIN_PATH}?state={}", state.expose()))?,
+            (false, Some(email)) => email.redirect(&state)?,
+            (false, None) => unreachable!("invariant: a sign-in has at least one method"),
         };
         let cookie = cookies::pending_cookie(&state, &browser, PENDING_TTL.as_secs());
         add_header(&mut response, header::SET_COOKIE, &cookie)?;
         Ok(response)
     }
 
-    async fn login(
-        &self,
-        req: &mut EdgeRequest,
-        client: IpAddr,
-        password: &PasswordLogin,
-    ) -> Result<Response<Bytes>, AuthError> {
+    async fn login(&self, req: &mut EdgeRequest, client: IpAddr) -> Result<Response<Bytes>, AuthError> {
         if req.exchange != Exchange::Http {
             return Err(AuthError::Invalid("the login page is not a WebSocket"));
         }
@@ -240,8 +257,9 @@ impl SignIn {
             let Some(login) = self.open_login(state_parameter(req.request.uri()), req.request.headers())? else {
                 return redirect("/");
             };
-            return Ok(self.login_page(&login, Notice::None));
+            return self.login_page(&login, Notice::None);
         }
+        let password = self.password.as_ref().ok_or(AuthError::Invalid("password authentication is disabled"))?;
         require_post(&req.request, req.exchange, FORM, "invalid login form")?;
         let body = read_bounded_body(req.request.body_mut(), MAX_LOGIN_BYTES).await?;
         let form: LoginForm =
@@ -249,26 +267,101 @@ impl SignIn {
         // Why before the password: only a page of this connector, in the browser it was served to, may submit one.
         let Some(login) = self.open_login(Some(form.state), req.request.headers())? else { return redirect("/") };
         match password.verify(client, form.username, form.password).await {
-            Ok(subject) => {
-                let user = SignedIn { subject, method: LoginMethod::Password };
-                let issued = Secret::random()?;
-                let finished = self.flow().complete(
-                    login.state,
-                    &login.browser,
-                    user,
-                    &issued,
-                    Instant::now(),
-                    unix_seconds()?,
-                )?;
-                finished_response(finished, &issued)
-            }
-            Err(Refusal::Wrong) => Ok(self.login_page(&login, Notice::WrongPassword)),
-            Err(Refusal::Wait(wait)) => Ok(self.login_page(&login, Notice::Wait { seconds: whole_seconds(wait) })),
+            Ok(subject) => self.complete(login, SignedIn { subject, method: LoginMethod::Password }),
+            Err(Refusal::Wrong) => self.login_page(&login, Notice::WrongPassword),
+            Err(Refusal::Wait(wait)) => self.login_page(&login, Notice::Wait { seconds: whole_seconds(wait) }),
         }
     }
 
-    fn login_page(&self, login: &OpenLogin, notice: Notice) -> Response<Bytes> {
+    fn complete(&self, login: OpenLogin, user: SignedIn) -> Result<Response<Bytes>, AuthError> {
+        let issued = Secret::random()?;
+        let finished =
+            self.flow().complete(login.state, &login.browser, user, &issued, Instant::now(), unix_seconds()?)?;
+        finished_response(finished, &issued)
+    }
+
+    async fn login_with_passkey(
+        &self,
+        req: &mut EdgeRequest,
+        client: IpAddr,
+        passkeys: &PasskeyLogin,
+    ) -> Result<Response<Bytes>, AuthError> {
+        require_post(&req.request, req.exchange, FORM, "invalid passkey login form")?;
+        let body = read_bounded_body(req.request.body_mut(), MAX_PASSKEY_BYTES).await?;
+        let form: PasskeyForm =
+            serde_urlencoded::from_bytes(&body).map_err(|_| AuthError::Invalid("invalid passkey login form"))?;
+        let Some(login) = self.open_login(Some(form.state), req.request.headers())? else { return redirect("/") };
+        let challenge = self.flow().take_passkey_challenge(&login.state);
+        let Some(challenge) = challenge else { return self.login_page(&login, Notice::None) };
+        match passkeys.finish(challenge, &form.answer).await {
+            Ok((id, subject)) => {
+                tracing::info!(
+                    target: AUDIT_TARGET, event = "login", auth = "passkey", sub = %subject, passkey = %id, client = %client,
+                    "signed in"
+                );
+                self.complete(login, SignedIn { subject, method: LoginMethod::Passkey(id) })
+            }
+            Err(error @ (AuthError::Passkey | AuthError::Webauthn(_))) => {
+                tracing::info!(
+                    target: AUDIT_TARGET, event = "login_refused", auth = "passkey", client = %client, %error,
+                    "passkey refused"
+                );
+                self.login_page(&login, Notice::WrongPasskey)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Shows an invited person the page to add a passkey, and stores the one it submits.
+    async fn add_passkey(&self, req: &mut EdgeRequest, passkeys: &PasskeyLogin) -> Result<Response<Bytes>, AuthError> {
+        let outcome = if matches!(*req.request.method(), Method::GET | Method::HEAD) && req.exchange == Exchange::Http {
+            let query: InviteQuery = serde_urlencoded::from_str(req.request.uri().query().unwrap_or_default())
+                .map_err(|_| AuthError::Invalid("missing passkey invitation"))?;
+            let invite = Secret::nonce(&query.invite)?;
+            match passkeys.open_invitation(&invite).await {
+                Ok(open) => auth_response::enroll_page(self.origin.host(), &open.user, &invite, &open.options),
+                Err(error) => Err(error),
+            }
+        } else {
+            require_post(&req.request, req.exchange, FORM, "invalid passkey form")?;
+            let body = read_bounded_body(req.request.body_mut(), MAX_PASSKEY_BYTES).await?;
+            let form: EnrollForm =
+                serde_urlencoded::from_bytes(&body).map_err(|_| AuthError::Invalid("invalid passkey form"))?;
+            let label = PasskeyLabel::try_from(form.label)?;
+            let invite = Secret::nonce(&form.invite)?;
+            match passkeys.enroll(invite.clone(), label, &form.answer).await {
+                Ok(true) => Ok(auth_response::enrolled_page()),
+                // Why: the invitation may still be good, and its page starts over or says that it is not.
+                Ok(false) => redirect(&format!("{ENROLL_PASSKEY_PATH}?invite={}", invite.expose())),
+                Err(error) => Err(error),
+            }
+        };
+        match outcome {
+            Err(AuthError::Invite) => Ok(auth_response::invite_refused_page()),
+            outcome => outcome,
+        }
+    }
+
+    /// Ends what logins with revoked passkeys gave: sessions, unused codes and tokens with their streams.
+    fn end_revoked(&self, book: &PasskeyBook, sessions: Option<&SessionRegistry>, now: u64) {
+        self.flow().end_revoked(|id| book.contains(id));
+        if let Some(sessions) = sessions {
+            sessions.withdraw_revoked(|id| book.contains(id), now);
+        }
+    }
+
+    fn login_page(&self, login: &OpenLogin, notice: Notice) -> Result<Response<Bytes>, AuthError> {
+        let passkey = match &self.passkeys {
+            Some(passkeys) => {
+                let (options, challenge) = passkeys.begin()?;
+                self.flow().offer_passkey(&login.state, challenge, Instant::now())?;
+                Some(options)
+            }
+            None => None,
+        };
         LoginPage {
+            passkey,
+            offers_password: self.password.is_some(),
             host: self.origin.host(),
             state: &login.state,
             for_cli: login.kind == LoginKind::Cli,
@@ -405,6 +498,9 @@ impl SignIn {
             exp: grant.expires_at,
         };
         let token = mint_token(issuer, &claims)?;
+        if let (LoginMethod::Passkey(passkey), Some(sessions)) = (method, sessions) {
+            sessions.record_passkey_token(jti.clone(), passkey, grant.expires_at);
+        }
         tracing::info!(
             target: AUDIT_TARGET,
             event = "carrier_token_issued",
@@ -420,6 +516,28 @@ impl SignIn {
         );
         let payload = CliExchangeResponse { token, sub, exp: grant.expires_at, scopes };
         Ok(auth_response::json(serde_json::to_vec(&payload)?))
+    }
+}
+
+/// Ends the logins of revoked passkeys, until the sign-in itself is gone.
+pub(super) async fn enforce_revocations(sign_in: Weak<SignIn>, sessions: Option<SessionRegistry>) {
+    let mut readable = true;
+    loop {
+        tokio::time::sleep(REVOCATION_POLL).await;
+        let Some(sign_in) = sign_in.upgrade() else { return };
+        let Some(passkeys) = &sign_in.passkeys else { return };
+        let checked = match (passkeys.load().await, unix_seconds()) {
+            (Ok(book), Ok(now)) => {
+                sign_in.end_revoked(&book, sessions.as_ref(), now);
+                Ok(())
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        };
+        // Why only on a change: a file that stays broken would otherwise repeat this every second.
+        if let (Err(error), true) = (&checked, readable) {
+            tracing::warn!(%error, "cannot read the passkeys; revoked ones keep their open logins until this is fixed");
+        }
+        readable = checked.is_ok();
     }
 }
 
@@ -502,6 +620,24 @@ struct LoginForm {
 }
 
 #[derive(Deserialize)]
+struct PasskeyForm {
+    state: String,
+    answer: String,
+}
+
+#[derive(Deserialize)]
+struct InviteQuery {
+    invite: String,
+}
+
+#[derive(Deserialize)]
+struct EnrollForm {
+    invite: String,
+    label: String,
+    answer: String,
+}
+
+#[derive(Deserialize)]
 struct StateQuery {
     state: String,
 }
@@ -570,4 +706,4 @@ pub(super) fn unix_seconds() -> Result<u64, AuthError> {
 
 #[cfg(test)]
 #[path = "sign_in_tests.rs"]
-mod tests;
+pub(super) mod tests;

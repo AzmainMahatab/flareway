@@ -48,6 +48,10 @@ snow = { workspace = true, features = [
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+url.workspace = true
+uuid = { workspace = true, features = ["serde"] }
+webauthn-rs.workspace = true
+webauthn-rs-proto.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -57,4 +61,9 @@ webpki-roots.workspace = true
 rustls-platform-verifier.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+passkey.workspace = true
+passkey-types.workspace = true
+public-suffix.workspace = true
 rcgen.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }

@@ -167,7 +167,7 @@ strip_prefix = true
 pg = 5432
 
 [auth]
-password_file = "./secrets/accounts"   # or basic = true, login_lifetime = "12h"
+password_file = "./secrets/accounts"   # or passkey_file, basic = true, login_lifetime = "12h"
 allow_email = ["*@example.com"]
 allow_tcp_email = ["ops@example.com"]
 
@@ -221,6 +221,20 @@ sign in with `flareway login` as [below](#email). Open `/.flareway/auth/logout` 
 For WebDAV and other clients without a browser, add `--auth-basic` to accept the same accounts through HTTP Basic
 authentication. Leave it off if your own service uses HTTP Basic, because flareway removes those credentials.
 
+### Passkeys
+
+A passkey signs in with a fingerprint, face or PIN, and cannot be phished. It belongs to one address, so it works with
+`flareway serve` and not with `flareway quick`:
+
+```sh
+flareway serve --name mybox --http 8080 --ssh 22 --auth-passkey-file ./secrets/passkeys.json
+flareway auth passkey invite alice mybox.example.workers.dev --file ./secrets/passkeys.json
+```
+
+The second command prints a link. Whoever uses it first adds a passkey as `alice`, so send it privately. It works once,
+for an hour. `flareway auth passkey list` shows the stored passkeys, and `flareway auth passkey revoke ID` removes one; a
+running tunnel ends its logins within seconds. Passkeys, a password and email can be used together.
+
 ### Email
 
 To require Cloudflare email OTP at the fixed URL (not on the `vpc` backend):
@@ -240,7 +254,7 @@ domain (a domain rule excludes its subdomains). HTTP login returns to the origin
 four hours unless `--login-lifetime` says otherwise, ending earlier when the connector restarts. Sign in with
 an ordinary HTTP GET before making API requests or opening an application WebSocket.
 
-For SSH and `--tcp` routes protected by a password, `--allow-email` or `--allow-tcp-email`, sign in through the browser
+For SSH and `--tcp` routes protected by a password, passkeys, `--allow-email` or `--allow-tcp-email`, sign in through the browser
 and cache a short-lived signed capability token (`<state-root>/tokens/`):
 
 ```sh

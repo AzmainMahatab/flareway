@@ -57,6 +57,7 @@ pub struct RelayConfigSection {
 #[derive(Default)]
 pub struct AuthConfigSection {
     pub password_file: Option<PathBuf>,
+    pub passkey_file: Option<PathBuf>,
     pub basic: bool,
     pub login_lifetime: Option<LoginLifetime>,
     pub allow_email: Vec<MailRule>,
@@ -123,6 +124,7 @@ struct RawHttpRoute {
 #[serde(deny_unknown_fields)]
 struct RawAuthConfig {
     password_file: Option<PathBuf>,
+    passkey_file: Option<PathBuf>,
     #[serde(default)]
     basic: bool,
     login_lifetime: Option<String>,
@@ -178,6 +180,7 @@ pub fn parse_serve_config(text: &str, base_dir: &Path) -> anyhow::Result<ServeCo
 
     let auth = AuthConfigSection {
         password_file: resolve_opt_path(raw.auth.password_file, base_dir, "auth.password_file")?,
+        passkey_file: resolve_opt_path(raw.auth.passkey_file, base_dir, "auth.passkey_file")?,
         basic: raw.auth.basic,
         login_lifetime: raw
             .auth
@@ -327,6 +330,7 @@ vnc = "10.0.0.2:5900"
 
 [auth]
 password_file = "secrets/accounts"
+passkey_file = "secrets/passkeys.json"
 basic = true
 login_lifetime = "7d"
 allow_email = ["*@example.com"]
@@ -375,6 +379,7 @@ file = "./run/health.json"
         assert!(parsed.e2e);
         assert!(parsed.e2e_key_file.is_none());
         assert_eq!(parsed.auth.password_file, Some(dir.path().join("secrets/accounts")));
+        assert_eq!(parsed.auth.passkey_file, Some(dir.path().join("secrets/passkeys.json")));
         assert!(parsed.auth.basic);
         assert_eq!(parsed.auth.login_lifetime, Some(parse_login_lifetime("7d").expect("lifetime")));
         assert_eq!(parsed.auth.allow_email.len(), 1);

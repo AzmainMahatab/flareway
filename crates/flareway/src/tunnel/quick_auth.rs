@@ -26,7 +26,7 @@ impl QuickGate {
         let issuer_key = token_issuer.as_deref().map(CarrierSigningKey::public_key);
         let policy = effective_policy(None, issuer_key.as_ref())?;
         let sessions = SessionRegistry::new(policy, token_issuer.is_some());
-        let options = SignInOptions { email: None, password: Some(password), token_issuer, lifetime };
+        let options = SignInOptions { password: Some(password), token_issuer, lifetime, ..SignInOptions::default() };
         Ok(Self { options, sessions })
     }
 

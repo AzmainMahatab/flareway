@@ -5,7 +5,10 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use flareway_auth::AuthError;
-use flareway_auth::carrier::{AccessPolicy, CarrierAuthKind, CarrierIdentity, CarrierRoute, Subject, verify_token};
+use flareway_auth::carrier::{
+    AccessPolicy, CarrierAuthKind, CarrierIdentity, CarrierRoute, Subject, TokenId, verify_token,
+};
+use flareway_auth::passkey::PasskeyId;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
@@ -14,6 +17,16 @@ struct RegistryState {
     require_policy: bool,
     next_id: u64,
     active: BTreeMap<u64, ActiveSession>,
+    /// Tokens issued to passkey logins that have not expired. Kept here because a sign-in is rebuilt with its tunnel.
+    passkey_tokens: BTreeMap<TokenId, PasskeyToken>,
+}
+
+struct PasskeyToken {
+    passkey: PasskeyId,
+    /// Unix seconds.
+    expires: u64,
+    /// The passkey was revoked, so the token is refused whatever the policy says.
+    withdrawn: bool,
 }
 
 struct ActiveSession {
@@ -58,7 +71,12 @@ impl SessionRegistry {
     #[must_use]
     pub fn new(policy: Option<AccessPolicy>, require_policy: bool) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(RegistryState { policy, require_policy, next_id: 1, active: BTreeMap::new() })),
+            inner: Arc::new(Mutex::new(RegistryState {
+                policy,
+                require_policy,
+                next_id: 1,
+                ..RegistryState::default()
+            })),
         }
     }
 
@@ -142,6 +160,28 @@ impl SessionRegistry {
         cancelled
     }
 
+    /// Remembers that the token `jti`, valid until `expires`, stands on `passkey`.
+    pub(super) fn record_passkey_token(&self, jti: TokenId, passkey: PasskeyId, expires: u64) {
+        let mut state = self.inner.lock().expect("invariant: session registry mutex is not poisoned");
+        state.passkey_tokens.insert(jti, PasskeyToken { passkey, expires, withdrawn: false });
+    }
+
+    /// Refuses the tokens of every passkey that `is_known` denies, and ends their streams.
+    pub(super) fn withdraw_revoked(&self, is_known: impl Fn(PasskeyId) -> bool, now: u64) {
+        let mut state = self.inner.lock().expect("invariant: session registry mutex is not poisoned");
+        let RegistryState { active, passkey_tokens, .. } = &mut *state;
+        for token in passkey_tokens.values_mut() {
+            token.withdrawn |= !is_known(token.passkey);
+        }
+        let is_withdrawn = |jti| passkey_tokens.get(jti).is_some_and(|token| token.withdrawn);
+        for session in active.values().filter(|session| session.identity.jti.as_ref().is_some_and(is_withdrawn)) {
+            session.cancel.cancel();
+        }
+        // Why last: an open stream may outlive its token, and must still end with the passkey.
+        let in_use = |jti: &TokenId| active.values().any(|session| session.identity.jti.as_ref() == Some(jti));
+        passkey_tokens.retain(|jti, token| now < token.expires || in_use(jti));
+    }
+
     /// Returns the number of currently active carrier sessions tracked by this registry.
     ///
     /// # Panics
@@ -153,6 +193,9 @@ impl SessionRegistry {
 }
 
 fn permits_locked(state: &RegistryState, identity: &CarrierIdentity, route: &CarrierRoute) -> bool {
+    if identity.jti.as_ref().is_some_and(|jti| state.passkey_tokens.get(jti).is_some_and(|token| token.withdrawn)) {
+        return false;
+    }
     match (state.require_policy, &state.policy) {
         (true, None) => false,
         (true, Some(_)) if identity.auth == CarrierAuthKind::Public => false,

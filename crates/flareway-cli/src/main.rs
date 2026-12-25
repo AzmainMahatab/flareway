@@ -11,6 +11,8 @@ mod health;
 mod keygen_cmd;
 mod logging;
 mod login_cmd;
+mod passkey_cmd;
+mod passkey_file;
 mod platform;
 mod policy_cmd;
 mod proxy_cmd;
@@ -62,7 +64,7 @@ enum RunCommand {
     Forward(forward_cmd::ForwardArgs),
     /// Add or remove SSH aliases backed by a flareway carrier.
     Ssh(ssh_cmd::SshArgs),
-    /// Prepare the accounts of `--auth-password-file`.
+    /// Prepare password accounts, and invite, list and revoke passkeys.
     Auth(auth_cmd::AuthCommandArgs),
     /// Generate an Ed25519 signing/client key file or inspect its public key.
     Keygen(keygen_cmd::KeygenArgs),

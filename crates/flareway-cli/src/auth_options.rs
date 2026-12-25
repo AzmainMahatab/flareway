@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Args;
-use flareway::{LoginLifetime, PasswordAccounts, PasswordOptions, RelayAuth};
+use flareway::{LoginLifetime, PasskeyStore, PasswordAccounts, PasswordOptions, RelayAuth};
 use flareway_auth::carrier::{AccessPolicy, CarrierSigningKey, CarrierToken, MAX_TOKEN_BYTES};
 use flareway_auth::noise::{NoisePrivateKey, NoisePublicKey, ParsedPrivateKey, parse_private_key_pem};
 use flareway_auth::{MailRule, Secret};
 use flareway_edge::carrier::CarrierAuth;
 
 use crate::expose::{AnnouncementSecrets, CarrierHint, ExposeArgs};
+use crate::passkey_file::PasskeyFile;
 
 // Why: PKCS#8 Ed25519 PEM files are a few hundred bytes; bound reads against unrelated large files.
 const MAX_PEM_READ_BYTES: usize = 4096;
@@ -30,7 +31,7 @@ pub struct PasswordArgs {
     /// Also accept the password as HTTP Basic authentication, for `WebDAV` and other clients without a browser.
     #[arg(long)]
     pub auth_basic: bool,
-    /// How long a password or email login lasts (e.g. `30m`, `12h`, `7d`; defaults to `4h`, at most `30d`).
+    /// How long a login lasts (e.g. `30m`, `12h`, `7d`; defaults to `4h`, at most `30d`).
     #[arg(long, value_name = "DURATION", value_parser = parse_login_lifetime)]
     pub login_lifetime: Option<LoginLifetime>,
 }
@@ -49,6 +50,9 @@ impl PasswordArgs {
 pub struct AuthArgs {
     #[command(flatten)]
     pub password: PasswordArgs,
+    /// Protect every route with the passkeys in this file (see `flareway auth passkey invite`); created when missing.
+    #[arg(long, value_name = "PATH")]
+    pub auth_passkey_file: Option<PathBuf>,
     /// Protect HTTP (and SSH/`--tcp` unless `--allow-tcp-email` overrides) with Cloudflare email OTP.
     #[arg(long, value_name = "RULE")]
     pub allow_email: Vec<MailRule>,
@@ -136,6 +140,7 @@ impl AuthConfig {
             allow_email: args.allow_email,
             allow_tcp_email: args.allow_tcp_email,
             password: args.password.load()?,
+            passkeys: args.auth_passkey_file.map(open_passkeys).transpose()?,
             login_lifetime: args.password.login_lifetime.unwrap_or_default(),
             tcp_secret: args.tcp_secret_file.as_deref().map(read_secret).transpose()?,
             ssh_secret: args.ssh_secret_file.as_deref().map(read_secret).transpose()?,
@@ -149,7 +154,7 @@ impl AuthConfig {
     pub fn announcement_secrets(&self) -> AnnouncementSecrets {
         let relay = &self.relay;
         let mail_rules = !(relay.allow_email.is_empty() && relay.allow_tcp_email.is_empty());
-        let login = self.has_carrier && (mail_rules || relay.password.is_some());
+        let login = self.has_carrier && (mail_rules || relay.has_accounts());
         let hint = |shared_secret: bool| {
             if login {
                 CarrierHint::Login
@@ -225,6 +230,14 @@ pub fn read_access_policy(path: &Path) -> anyhow::Result<AccessPolicy> {
     let policy: AccessPolicy = serde_json::from_slice(&bytes).context("parsing the access policy file")?;
     policy.validate().context("validating the access policy file")?;
     Ok(policy)
+}
+
+/// Opens the store after reading it once, so that a file that cannot be used stops the start.
+fn open_passkeys(path: PathBuf) -> anyhow::Result<Arc<dyn PasskeyStore>> {
+    let context = format!("reading the passkey file {}", path.display());
+    let store = PasskeyFile::new(path);
+    store.load().context(context)?;
+    Ok(Arc::new(store))
 }
 
 fn read_accounts(path: &Path) -> anyhow::Result<PasswordAccounts> {

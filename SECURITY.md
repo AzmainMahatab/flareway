@@ -38,6 +38,10 @@ are exempt.
   back only by the password's strength, so let a password manager create it. Sessions and tokens end when the connector
   restarts, which is also when changes to the file take effect. `--auth-basic` lets clients send the password with every
   request; the connector removes it before the origin.
+- **`--auth-passkey-file PATH`** puts every route behind passkeys. The browser signs only for the tunnel's exact address,
+  so a look-alike site gets nothing useful, and there is nothing to guess. An invitation link lets whoever uses it first
+  add a passkey, so send it privately. The file holds public keys only, but anyone who can write it can add themselves.
+  Revoking a passkey ends its sessions, tokens and open streams within seconds.
 - **`--allow-email RULE`** puts exposed HTTP, SSH and `--tcp` routes behind Cloudflare's email OTP broker (use
   optional **`--allow-tcp-email RULE`** to set separate carrier rules or protect SSH/`--tcp` while leaving HTTP
   public). The connector verifies the broker's ES256 assertion (issuer, audience, hostname, state, allowed address,

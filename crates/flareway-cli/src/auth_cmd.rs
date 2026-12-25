@@ -1,4 +1,4 @@
-//! `flareway auth`: prepares the accounts file of password sign-in.
+//! `flareway auth`: prepares password accounts and manages passkeys.
 
 use std::io::{IsTerminal, Read};
 
@@ -7,6 +7,8 @@ use clap::{Args, Subcommand};
 use flareway::PasswordHash;
 use flareway_auth::carrier::Subject;
 use flareway_auth::password::{MAX_PASSWORD_BYTES, PasswordAccounts};
+
+use crate::passkey_cmd::{self, PasskeyCommandArgs};
 
 #[derive(Args)]
 pub struct AuthCommandArgs {
@@ -21,15 +23,23 @@ enum AuthCommand {
         /// Account name to sign in with.
         name: Subject,
     },
+    /// Invite people to add a passkey to an `--auth-passkey-file`, and list or revoke the ones in it.
+    Passkey(PasskeyCommandArgs),
 }
 
 pub fn run(args: AuthCommandArgs) -> anyhow::Result<()> {
-    let AuthCommand::HashPassword { name } = args.command;
+    match args.command {
+        AuthCommand::HashPassword { name } => hash_password(&name),
+        AuthCommand::Passkey(args) => passkey_cmd::run(args),
+    }
+}
+
+fn hash_password(name: &Subject) -> anyhow::Result<()> {
     ensure!(!name.as_str().contains(':'), "an account name must not contain a colon");
     let stdin = std::io::stdin();
     let password = if stdin.is_terminal() { ask()? } else { read_line(stdin.lock())? };
     // Why: the account line is the command's stdout data output, meant to be appended to a file.
-    println!("{}", account_line(&name, &password)?);
+    println!("{}", account_line(name, &password)?);
     Ok(())
 }
 

@@ -168,6 +168,7 @@ fn resolve_with_config(
             auth_basic: password.auth_basic || cfg.auth.basic,
             login_lifetime: password.login_lifetime.or(cfg.auth.login_lifetime),
         },
+        auth_passkey_file: args.auth.auth_passkey_file.or(cfg.auth.passkey_file),
         allow_email: if args.auth.allow_email.is_empty() { cfg.auth.allow_email } else { args.auth.allow_email },
         allow_tcp_email: if args.auth.allow_tcp_email.is_empty() {
             cfg.auth.allow_tcp_email

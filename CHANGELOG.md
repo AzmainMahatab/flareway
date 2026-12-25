@@ -7,8 +7,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Passkey login on `flareway serve`: `--auth-passkey-file` (`[auth] passkey_file`) and `flareway auth passkey invite|list|revoke`. In the library: `RelayTunnelBuilder::passkeys`, `PasskeyStore`, `PasskeyBook` and `passkey_invitation_url`.
 - Password login on every backend and on `flareway quick`: `--auth-password-file`, `--auth-basic` for WebDAV clients, `[auth] password_file` and `basic`, and `flareway auth hash-password`. In the library: `password` on both tunnel builders, `PasswordOptions`, `PasswordAccounts` and `PasswordHash`.
-- `--login-lifetime` (`[auth] login_lifetime`, `login_lifetime` in the library) sets how long password and email logins last.
+- `--login-lifetime` (`[auth] login_lifetime`, `login_lifetime` in the library) sets how long logins last.
 - `/.flareway/auth/logout` signs a browser out.
 - `flareway serve --backend auto|vpc|relay` (`[relay] backend` in the configuration file, `RelayTunnelBuilder::backend` in the library). `vpc` puts a permanent tunnel of the account behind the relay Worker through Workers VPC: no `trycloudflare.com` hostname, no Worker upload on restart, and server-sent events without buffering. `auto` is the default.
 - Connectors answer the account's private-network streams, which is how a Workers VPC binding reaches them, from their configured routes.

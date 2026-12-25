@@ -16,7 +16,7 @@ use url::Url;
 use super::audit::CarrierAudit;
 use super::auth_response::{self, text};
 use super::sessions::SessionRegistry;
-use super::sign_in::{SignIn, unix_seconds};
+use super::sign_in::{self, SignIn, unix_seconds};
 use super::{EdgeRequest, READY_PATH, Service};
 use crate::ingress::Ingress;
 
@@ -45,6 +45,10 @@ impl PublicOrigin {
 
     pub(super) fn host(&self) -> &str {
         self.0.host_str().expect("invariant: a public origin has a host")
+    }
+
+    pub(super) const fn url(&self) -> &Url {
+        &self.0
     }
 
     pub(super) fn at(&self, path: &str) -> String {
@@ -91,6 +95,8 @@ impl std::fmt::Debug for GuardedIngress {
 }
 
 impl GuardedIngress {
+    /// # Panics
+    /// If `sign_in` offers passkeys and this is called outside a Tokio runtime, which watches for revoked ones.
     #[must_use]
     pub fn new(
         inner: Ingress,
@@ -99,7 +105,12 @@ impl GuardedIngress {
         sign_in: Option<SignIn>,
         carrier: CarrierGuardConfig,
     ) -> Self {
-        Self { inner: Arc::new(inner), front, origin, sign_in: sign_in.map(Arc::new), carrier }
+        let sign_in = sign_in.map(Arc::new);
+        if let Some(sign_in) = sign_in.as_ref().filter(|sign_in| sign_in.offers_passkeys()) {
+            // Why unowned: the task holds only a weak reference and ends with this gate.
+            tokio::spawn(sign_in::enforce_revocations(Arc::downgrade(sign_in), carrier.sessions.clone()));
+        }
+        Self { inner: Arc::new(inner), front, origin, sign_in, carrier }
     }
 
     pub(super) async fn serve(&self, mut req: EdgeRequest) {

@@ -66,6 +66,9 @@
   managers can fill it in; `flareway login` works for SSH and TCP routes. Guessing is slowed per client address.
   `--auth-basic` admits WebDAV clients, `--login-lifetime` sets how long a login lasts, and `flareway auth hash-password`
   creates the accounts. In the library: `password` and `login_lifetime` on both tunnel builders.
+- **Passkeys:** `serve --auth-passkey-file` lets invited people sign in with a passkey, in the browser and with
+  `flareway login`. `flareway auth passkey` creates one-time invitation links and lists or revokes passkeys; revoking ends
+  sessions, tokens and open streams within seconds. In the library: `passkeys` with a `PasskeyStore`.
 - **Email OTP:** `serve --allow-email RULE` protects HTTP and carrier routes (`--ssh`, `--tcp`) through
   Cloudflare's quick-tunnel broker; optional `--allow-tcp-email RULE` overrides SSH/`--tcp` rules or leaves HTTP
   public. Exact addresses and exact-domain wildcards are supported. Web login tickets are browser-bound and single-use;

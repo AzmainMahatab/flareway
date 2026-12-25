@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use http::uri::PathAndQuery;
 
 use crate::carrier::{CarrierScope, Subject};
+use crate::passkey::{PasskeyChallenge, PasskeyId};
 use crate::pkce::{CLI_CODE_TTL, CliLoginRequest, CodeChallenge, CodeVerifier};
 use crate::secret::SecretKey;
 use crate::{AuthError, Secret};
@@ -49,6 +50,7 @@ impl Default for LoginLifetime {
 pub enum LoginMethod {
     Email,
     Password,
+    Passkey(PasskeyId),
 }
 
 impl LoginMethod {
@@ -58,6 +60,15 @@ impl LoginMethod {
         match self {
             Self::Email => "email-otp",
             Self::Password => "password",
+            Self::Passkey(_) => "passkey",
+        }
+    }
+
+    /// Whether the credential behind the login still counts, given which passkeys do.
+    fn is_valid(self, is_known: impl Fn(PasskeyId) -> bool) -> bool {
+        match self {
+            Self::Email | Self::Password => true,
+            Self::Passkey(id) => is_known(id),
         }
     }
 }
@@ -82,6 +93,12 @@ enum PendingTarget {
 struct Pending {
     browser: Secret,
     target: PendingTarget,
+    passkey: Option<PasskeyChallenge>,
+    deadline: Instant,
+}
+
+struct Session {
+    method: LoginMethod,
     deadline: Instant,
 }
 
@@ -116,7 +133,7 @@ pub struct Flow {
     lifetime: LoginLifetime,
     pending: BTreeMap<SecretKey, Pending>,
     tickets: BTreeMap<SecretKey, Ticket>,
-    sessions: BTreeMap<SecretKey, Instant>,
+    sessions: BTreeMap<SecretKey, Session>,
     cli_codes: BTreeMap<SecretKey, CliCodeEntry>,
 }
 
@@ -129,8 +146,31 @@ impl Flow {
     pub fn expire(&mut self, now: Instant) {
         self.pending.retain(|_, pending| now < pending.deadline);
         self.tickets.retain(|_, ticket| now < ticket.deadline && self.pending.contains_key(&ticket.state.key()));
-        self.sessions.retain(|_, deadline| now < *deadline);
+        self.sessions.retain(|_, session| now < session.deadline);
         self.cli_codes.retain(|_, entry| now < entry.deadline);
+    }
+
+    /// Ends every session and unused CLI code of a passkey that `is_known` denies.
+    pub fn end_revoked(&mut self, is_known: impl Fn(PasskeyId) -> bool) {
+        self.sessions.retain(|_, session| session.method.is_valid(&is_known));
+        self.cli_codes.retain(|_, entry| entry.user.method.is_valid(&is_known));
+    }
+
+    /// Lets the open login `state` be completed with an answer to `challenge`, in place of any earlier challenge.
+    pub fn offer_passkey(
+        &mut self,
+        state: &Secret,
+        challenge: PasskeyChallenge,
+        now: Instant,
+    ) -> Result<(), AuthError> {
+        let pending = self.pending.get_mut(&state.key()).filter(|pending| now < pending.deadline);
+        pending.ok_or(AuthError::Pending)?.passkey = Some(challenge);
+        Ok(())
+    }
+
+    /// Takes the challenge of the open login `state`, so that it cannot be answered twice.
+    pub fn take_passkey_challenge(&mut self, state: &Secret) -> Option<PasskeyChallenge> {
+        self.pending.get_mut(&state.key())?.passkey.take()
     }
 
     /// Registers an HTTP browser login with independent browser binding and a local return path.
@@ -148,9 +188,10 @@ impl Flow {
             return Err(AuthError::Capacity);
         }
         validate_return_path(&path)?;
-        let previous = self
-            .pending
-            .insert(state.key(), Pending { browser, target: PendingTarget::Http(path), deadline: now + PENDING_TTL });
+        let previous = self.pending.insert(
+            state.key(),
+            Pending { browser, target: PendingTarget::Http(path), passkey: None, deadline: now + PENDING_TTL },
+        );
         assert!(previous.is_none(), "invariant: generated login states are unique");
         Ok(())
     }
@@ -170,9 +211,10 @@ impl Flow {
             return Err(AuthError::Capacity);
         }
         request.validate()?;
-        let previous = self
-            .pending
-            .insert(state.key(), Pending { browser, target: PendingTarget::Cli(request), deadline: now + PENDING_TTL });
+        let previous = self.pending.insert(
+            state.key(),
+            Pending { browser, target: PendingTarget::Cli(request), passkey: None, deadline: now + PENDING_TTL },
+        );
         assert!(previous.is_none(), "invariant: generated login states are unique");
         Ok(())
     }
@@ -274,7 +316,9 @@ impl Flow {
             self.pending.remove(&state.key()).expect("invariant: pending login was validated under exclusive access");
         match pending.target {
             PendingTarget::Http(return_path) => {
-                let previous = self.sessions.insert(issued.key(), now + self.lifetime.0);
+                let previous = self
+                    .sessions
+                    .insert(issued.key(), Session { method: user.method, deadline: now + self.lifetime.0 });
                 assert!(previous.is_none(), "invariant: generated sessions are unique");
                 Ok(Finished::Http { state, return_path, lifetime })
             }
@@ -328,7 +372,7 @@ impl Flow {
         Secret::nonce(cookie)
             .ok()
             .and_then(|session| self.sessions.get(&session.key()))
-            .is_some_and(|deadline| now < *deadline)
+            .is_some_and(|session| now < session.deadline)
     }
 
     /// Ends the session behind `cookie`; one that is unknown or over already has no effect to undo.

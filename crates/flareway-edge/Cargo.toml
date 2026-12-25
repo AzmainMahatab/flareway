@@ -55,6 +55,10 @@ uuid = { workspace = true, features = ["v4", "serde"] }
 webpki-roots.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+passkey.workspace = true
+passkey-types.workspace = true
+public-suffix.workspace = true
 capnp.workspace = true
 flareway-proto.workspace = true
 rcgen.workspace = true

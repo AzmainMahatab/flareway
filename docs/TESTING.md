@@ -106,6 +106,16 @@ route, and signing out. It creates its own `flareway-test-` Workers and deletes 
 uv run tools/live_password.py --token-file PATH_TO_TOKEN_FILE --flareway target/debug/flareway
 ```
 
+### Passkey login
+
+`tools/live_passkey.py` needs an installed Chrome, which it runs headless with a virtual authenticator. On `vpc` and
+`relay` it opens an invitation, adds a passkey, signs in from the browser and with `flareway login`, then revokes the passkey
+during an open TCP stream. `--screenshots DIRECTORY` keeps pictures of the pages:
+
+```sh
+uv run tools/live_passkey.py --token-file PATH_TO_TOKEN_FILE --flareway target/debug/flareway
+```
+
 ### Android
 
 `tools/probes/android` is an app without Java code, so nothing in it can give the library a `Context`. It serves a quick

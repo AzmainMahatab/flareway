@@ -9,8 +9,8 @@ use flareway_auth::{MailRule, Secret};
 use flareway_edge::ingress::Ingress;
 use flareway_edge::quick::AuthMode;
 use flareway_edge::service::{
-    CarrierGuardConfig, EmailOtp, Front, GuardedIngress, PasswordOptions, PublicOrigin, Service, SessionRegistry,
-    SignIn, SignInOptions,
+    CarrierGuardConfig, EmailOtp, Front, GuardedIngress, PasskeyStore, PasswordOptions, PublicOrigin, Service,
+    SessionRegistry, SignIn, SignInOptions,
 };
 use flareway_relay::worker::RelaySettings;
 use http::Uri;
@@ -33,7 +33,9 @@ pub struct RelayAuth {
     pub allow_tcp_email: Vec<MailRule>,
     /// Accounts that may sign in with a password, on every route and beside any mail rules.
     pub password: Option<PasswordOptions>,
-    /// How long a password or email login lasts; four hours by default.
+    /// People who may sign in with a passkey, on every route and beside the other methods.
+    pub passkeys: Option<Arc<dyn PasskeyStore>>,
+    /// How long a login lasts; four hours by default.
     pub login_lifetime: LoginLifetime,
     /// Shared secret for SSH and TCP routes.
     pub tcp_secret: Option<Secret>,
@@ -44,6 +46,12 @@ pub struct RelayAuth {
 }
 
 impl RelayAuth {
+    /// Whether people sign in on the tunnel's own page, which opens every kind of route.
+    #[must_use]
+    pub const fn has_accounts(&self) -> bool {
+        self.password.is_some() || self.passkeys.is_some()
+    }
+
     /// Checks that every protection applies to a route in `routes` and fits Cloudflare's limits, without network access.
     pub fn validate(&self, routes: &RouteSet) -> Result<()> {
         self.clone().resolve(routes).map(drop)
@@ -75,6 +83,7 @@ impl RelayAuth {
             return Err(Error::InvalidConfig("ssh_secret requires an SSH route".into()));
         }
 
+        let has_accounts = self.has_accounts();
         let http_rules = if routes.has_http() { self.allow_email.clone() } else { Vec::new() };
         let carrier_rules = if !routes.has_carrier() {
             Vec::new()
@@ -83,7 +92,7 @@ impl RelayAuth {
         } else {
             self.allow_tcp_email
         };
-        let carrier_login = !carrier_rules.is_empty() || (self.password.is_some() && routes.has_carrier());
+        let carrier_login = !carrier_rules.is_empty() || (has_accounts && routes.has_carrier());
         let token_issuer = carrier_login.then(CarrierSigningKey::generate).transpose()?.map(Arc::new);
         let issuer_pubkey = token_issuer.as_deref().map(CarrierSigningKey::public_key);
         let policy = effective_policy(self.access_policy.as_ref(), issuer_pubkey.as_ref())?;
@@ -92,12 +101,13 @@ impl RelayAuth {
         } else {
             Some(EmailRules { http_rules, carrier_rules, broker: Arc::new(Broker::new()?) })
         };
-        if email.is_none() && self.password.is_none() && self.login_lifetime != LoginLifetime::default() {
-            return Err(Error::InvalidConfig("login_lifetime requires password or email login".into()));
+        if email.is_none() && !has_accounts && self.login_lifetime != LoginLifetime::default() {
+            return Err(Error::InvalidConfig("login_lifetime requires password, passkey or email login".into()));
         }
         Ok(ResolvedAuth {
             email,
             password: self.password,
+            passkeys: self.passkeys,
             login_lifetime: self.login_lifetime,
             token_issuer,
             issuer_pubkey,
@@ -118,6 +128,7 @@ struct EmailRules {
 pub(super) struct ResolvedAuth {
     email: Option<EmailRules>,
     password: Option<PasswordOptions>,
+    passkeys: Option<Arc<dyn PasskeyStore>>,
     login_lifetime: LoginLifetime,
     /// Signs the tokens handed out after a carrier login; lives only as long as this tunnel.
     token_issuer: Option<Arc<CarrierSigningKey>>,
@@ -138,6 +149,7 @@ impl ResolvedAuth {
     pub(super) fn prepare(&self, checkpoint: &mut RelayCheckpoint) -> Result<bool> {
         let protected = self.email.is_some()
             || self.password.is_some()
+            || self.passkeys.is_some()
             || self.tcp_secret.is_some()
             || self.ssh_secret.is_some()
             || self.policy.is_some();
@@ -193,12 +205,13 @@ impl ResolvedAuth {
             tcp_secret: self.tcp_secret.is_some(),
         };
         let origin = PublicOrigin::new(relay)?;
-        let sign_in = if email.is_none() && self.password.is_none() {
+        let sign_in = if email.is_none() && self.password.is_none() && self.passkeys.is_none() {
             None
         } else {
             let options = SignInOptions {
                 email,
                 password: self.password.clone(),
+                passkeys: self.passkeys.clone(),
                 token_issuer: self.token_issuer.clone(),
                 lifetime: self.login_lifetime,
             };

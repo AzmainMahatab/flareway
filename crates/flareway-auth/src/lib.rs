@@ -8,6 +8,7 @@ pub mod carrier;
 pub mod cookies;
 pub mod flow;
 pub mod noise;
+pub mod passkey;
 pub mod password;
 pub mod pkce;
 pub mod recipient;
@@ -25,6 +26,10 @@ pub const AUTH_PATH_PREFIX: &str = "/.flareway/auth/";
 pub const LOGIN_PATH: &str = "/.flareway/auth/login";
 /// Continues an open login with a mailed code.
 pub const LOGIN_EMAIL_PATH: &str = "/.flareway/auth/email";
+/// Continues an open login with a passkey.
+pub const LOGIN_PASSKEY_PATH: &str = "/.flareway/auth/passkey";
+/// Adds a passkey for whoever holds an invitation.
+pub const ENROLL_PASSKEY_PATH: &str = "/.flareway/auth/passkey/add";
 pub const LOGOUT_PATH: &str = "/.flareway/auth/logout";
 pub const FINISH_PATH: &str = "/.flareway/auth/finish";
 pub const CLI_START_PATH: &str = "/.flareway/auth/cli/start";
@@ -80,6 +85,16 @@ pub enum AuthError {
         "broker assertion refused: {reason} (seconds from now: issued {issued}, expires {expires}, identity expires {identity_expires})"
     )]
     Lifetime { reason: &'static str, issued: i64, expires: i64, identity_expires: i64 },
+    #[error("unknown, expired or already used passkey invitation")]
+    Invite,
+    #[error("unknown or revoked passkey")]
+    Passkey,
+    #[error("cannot use the stored passkeys: {0}")]
+    PasskeyStore(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("the browser's passkey answer cannot be read: {0}")]
+    PasskeyAnswer(#[source] serde_json::Error),
+    #[error("passkey verification failed: {0}")]
+    Webauthn(#[source] Box<webauthn_rs::prelude::WebauthnError>),
     #[error("broker verification key is unavailable")]
     Key,
     #[error("broker request failed: {0}")]

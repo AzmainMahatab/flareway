@@ -14,9 +14,9 @@ use super::*;
 use crate::ingress::Ingress;
 use crate::service::{CarrierGuardConfig, Front, GuardedIngress, HttpOrigin, SSH_PATH, Service};
 
-const PASSWORD: &str = "correct horse+battery & 100%";
+pub const PASSWORD: &str = "correct horse+battery & 100%";
 
-fn accounts() -> PasswordAccounts {
+pub fn accounts() -> PasswordAccounts {
     // Why shared: hashing is slow on purpose.
     static HASH: LazyLock<PasswordHash> = LazyLock::new(|| PasswordHash::new(PASSWORD).expect("hash"));
     PasswordAccounts::new([("alice".parse().expect("name"), HASH.clone())]).expect("accounts")
@@ -38,31 +38,40 @@ fn email(http: &[&str], tcp: &[&str]) -> EmailOtp {
 }
 
 /// One browser: keeps the cookies it is given and sends every one of them back.
-struct Browser {
+pub struct Browser {
     guard: GuardedIngress,
-    cookies: Vec<(String, String)>,
+    pub cookies: Vec<(String, String)>,
     address: &'static str,
 }
 
-struct Answer {
-    status: StatusCode,
-    location: Option<String>,
+pub struct Answer {
+    pub status: StatusCode,
+    pub location: Option<String>,
     headers: Vec<(String, String)>,
-    body: String,
+    pub body: String,
 }
 
 impl Answer {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find_map(|(key, value)| (key == name).then_some(value.as_str()))
     }
 }
 
 impl Browser {
-    fn new(guard: &GuardedIngress) -> Self {
+    pub fn new(guard: &GuardedIngress) -> Self {
         Self { guard: guard.clone(), cookies: Vec::new(), address: "192.0.2.1" }
     }
 
-    async fn send(&mut self, method: Method, path: &str, form: &[(&str, &str)]) -> Answer {
+    pub async fn send(&mut self, method: Method, path: &str, form: &[(&str, &str)]) -> Answer {
+        let body = serde_urlencoded::to_string(form).expect("form");
+        self.request(method, path, (!form.is_empty()).then_some((FORM, body))).await
+    }
+
+    pub async fn send_as(&mut self, content_type: &'static str, path: &str, body: String) -> Answer {
+        self.request(Method::POST, path, Some((content_type, body))).await
+    }
+
+    async fn request(&mut self, method: Method, path: &str, content: Option<(&'static str, String)>) -> Answer {
         let mut request = request(path, method, true);
         let headers = request.headers_mut();
         headers.insert(CLIENT_IP_HEADER, HeaderValue::from_static(self.address));
@@ -71,9 +80,9 @@ impl Browser {
             let cookies: Vec<_> = self.cookies.iter().map(|(name, value)| format!("{name}={value}")).collect();
             headers.insert(header::COOKIE, cookies.join("; ").parse().expect("cookies"));
         }
-        if !form.is_empty() {
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(FORM));
-            *request.body_mut() = serde_urlencoded::to_string(form).expect("form").into();
+        if let Some((content_type, body)) = content {
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            *request.body_mut() = body.into();
         }
         let response = call(self.guard.clone(), request, Exchange::Http).await;
         let headers = crate::service::user_headers::decode_user_headers(response.headers());
@@ -94,17 +103,17 @@ impl Browser {
         Answer { location: answer.header("location").map(str::to_owned), ..answer }
     }
 
-    async fn get(&mut self, path: &str) -> Answer {
+    pub async fn get(&mut self, path: &str) -> Answer {
         self.send(Method::GET, path, &[]).await
     }
 
     /// Opens `path` and returns the state of the login it leads to.
-    async fn begin(&mut self, path: &str) -> String {
+    pub async fn begin(&mut self, path: &str) -> String {
         let location = self.get(path).await.location.expect("a redirect to the login page");
         location.strip_prefix("/.flareway/auth/login?state=").expect("login page").to_owned()
     }
 
-    async fn submit(&mut self, state: &str, name: &str, password: &str) -> Answer {
+    pub async fn submit(&mut self, state: &str, name: &str, password: &str) -> Answer {
         let form = [("state", state), ("username", name), ("password", password)];
         self.send(Method::POST, LOGIN_PATH, &form).await
     }

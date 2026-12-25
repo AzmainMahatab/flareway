@@ -12,7 +12,7 @@ use flareway_edge::EdgeError;
 use flareway_edge::discovery::{EdgeEndpoint, IpVersion};
 use flareway_edge::ingress::Ingress;
 use flareway_edge::quick::{self, AuthMode, QuickTunnel};
-use flareway_edge::service::PasswordOptions;
+use flareway_edge::service::{PasskeyStore, PasswordOptions};
 use flareway_edge::tunnel::{ProtocolMode, TunnelConfig};
 use flareway_relay::api::{ApiError, CloudflareApi, Credentials};
 use flareway_relay::worker::{Relay, RelaySettings, WorkerName, relay_url};
@@ -193,6 +193,17 @@ impl RelayTunnelBuilder {
     #[must_use]
     pub fn password(mut self, password: PasswordOptions) -> Self {
         self.auth.password = Some(password);
+        self
+    }
+
+    /// Lets the people whose passkeys are in `store` sign in, on every route. Works on every [`RelayBackend`].
+    ///
+    /// Invite people with [`PasskeyBook::invite`](flareway_auth::passkey::PasskeyBook::invite) and send them
+    /// [`passkey_invitation_url`](crate::passkey_invitation_url). Changes to the store, revocations included, take
+    /// effect within seconds.
+    #[must_use]
+    pub fn passkeys(mut self, store: Arc<dyn PasskeyStore>) -> Self {
+        self.auth.passkeys = Some(store);
         self
     }
 

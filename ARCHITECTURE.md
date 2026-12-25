@@ -124,9 +124,14 @@ See [ADR 007](docs/adr/007-credential-lifecycle.md) for the state and recovery b
 - `Front::Relay`: a Worker checks carrier credentials and proves itself with the relay secret.
 - `Front::Edge`: a quick tunnel, where nothing but Cloudflare's edge is in front, so the guard verifies carrier tokens.
 
-`SignIn` owns the login paths and combines password (`password_login`) and email OTP; both end in the same session or CLI
-code. `flareway-auth::password` holds the hashes, accounts and the guessing limit without IO. Hashing runs on blocking
+`SignIn` owns the login paths and combines password (`password_login`), passkeys (`passkey_login`) and email OTP; all end in
+the same session or CLI code. `flareway-auth::password` holds the hashes, accounts and the guessing limit without IO. Hashing runs on blocking
 threads. See [ADR 019](docs/adr/019-password-login.md).
+
+`flareway-auth::passkey` holds the stored passkeys, invitations and both `WebAuthn` ceremonies without IO. The connector
+reaches them through a `PasskeyStore`; the command line's is a locked JSON file. A task rereads the store and ends what
+revoked passkeys opened. `SessionRegistry` remembers the tokens issued to passkeys, because it outlives a rebuilt
+`SignIn`. See [ADR 020](docs/adr/020-passkeys.md).
 
 Behind a relay, readiness is public;
 only the exact broker callback accepts direct requests without the relay proof. HTTP sign-in and finish are
