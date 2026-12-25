@@ -5,12 +5,14 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use flareway_auth::carrier::AccessPolicy;
+use flareway_auth::flow::LoginLifetime;
 use flareway_auth::noise::NoisePrivateKey;
 use flareway_auth::{MailRule, Secret};
 use flareway_edge::EdgeError;
 use flareway_edge::discovery::{EdgeEndpoint, IpVersion};
 use flareway_edge::ingress::Ingress;
 use flareway_edge::quick::{self, AuthMode, QuickTunnel};
+use flareway_edge::service::PasswordOptions;
 use flareway_edge::tunnel::{ProtocolMode, TunnelConfig};
 use flareway_relay::api::{ApiError, CloudflareApi, Credentials};
 use flareway_relay::worker::{Relay, RelaySettings, WorkerName, relay_url};
@@ -185,6 +187,20 @@ impl RelayTunnelBuilder {
     pub fn allow_tcp_email(mut self, rule: &str) -> Result<Self> {
         self.auth.allow_tcp_email.push(rule.parse::<MailRule>()?);
         Ok(self)
+    }
+
+    /// Lets the accounts in `password` sign in, on every route. Works on every [`RelayBackend`].
+    #[must_use]
+    pub fn password(mut self, password: PasswordOptions) -> Self {
+        self.auth.password = Some(password);
+        self
+    }
+
+    /// Sets how long a login lasts instead of four hours.
+    #[must_use]
+    pub const fn login_lifetime(mut self, lifetime: LoginLifetime) -> Self {
+        self.auth.login_lifetime = lifetime;
+        self
     }
 
     #[must_use]

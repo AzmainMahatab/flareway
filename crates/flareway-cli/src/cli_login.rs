@@ -17,7 +17,7 @@ use crate::token_cache::TokenCache;
 pub fn browser_login(relay_origin: &Url, open_browser: bool) -> anyhow::Result<BrowserLogin> {
     Ok(BrowserLogin::new(relay_origin, move |url| {
         // Why: interactive sign-in prompt must reach the terminal at any log level while keeping SSH stdout clean.
-        eprintln!("Open this URL to sign in with Cloudflare Email OTP:\n  {url}");
+        eprintln!("Open this URL to sign in:\n  {url}");
         if open_browser && let Err(err) = open::that_detached(url.as_str()) {
             warn!(%err, "could not open a web browser automatically");
         }

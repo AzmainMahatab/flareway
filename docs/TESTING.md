@@ -97,6 +97,15 @@ uv run tools/probes/vpc/noise_forward.py --token-file PATH_TO_TOKEN_FILE --flare
 The first checks what a binding carries (`--cloudflared PATH` instead of `--serve-token` compares with `cloudflared`), the
 second sends 32 MiB both ways through an encrypted TCP route.
 
+### Password login
+
+`tools/live_password.py` signs in on `quick`, `vpc` and `relay`: the browser form, HTTP Basic, `flareway login` with a TCP
+route, and signing out. It creates its own `flareway-test-` Workers and deletes them:
+
+```sh
+uv run tools/live_password.py --token-file PATH_TO_TOKEN_FILE --flareway target/debug/flareway
+```
+
 ### Android
 
 `tools/probes/android` is an app without Java code, so nothing in it can give the library a `Context`. It serves a quick

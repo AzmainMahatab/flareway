@@ -18,7 +18,7 @@ use tracing::{info, warn};
 const POLICY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 use crate::account::{AccountArgs, ServeAccountArgs};
-use crate::auth_options::{AuthArgs, AuthConfig};
+use crate::auth_options::{AuthArgs, AuthConfig, PasswordArgs};
 use crate::config::{self, ServeConfig};
 use crate::expose::ExposeArgs;
 use crate::health::{HealthArgs, HealthMeta, HealthReporter};
@@ -161,7 +161,13 @@ fn resolve_with_config(
     };
     expose.validate()?;
 
+    let password = args.auth.password;
     let auth = AuthArgs {
+        password: PasswordArgs {
+            auth_password_file: password.auth_password_file.or(cfg.auth.password_file),
+            auth_basic: password.auth_basic || cfg.auth.basic,
+            login_lifetime: password.login_lifetime.or(cfg.auth.login_lifetime),
+        },
         allow_email: if args.auth.allow_email.is_empty() { cfg.auth.allow_email } else { args.auth.allow_email },
         allow_tcp_email: if args.auth.allow_tcp_email.is_empty() {
             cfg.auth.allow_tcp_email

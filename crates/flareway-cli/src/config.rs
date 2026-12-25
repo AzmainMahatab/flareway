@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
+use flareway::LoginLifetime;
 use flareway_auth::MailRule;
 use flareway_edge::ingress::PathPrefix;
 use flareway_relay::worker::WorkerName;
@@ -11,7 +12,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::account::parse_account;
-use crate::auth_options::read_bounded;
+use crate::auth_options::{parse_login_lifetime, read_bounded};
 use crate::expose::{
     HttpRoute, StrippedHttpRoute, TcpRoute, parse_host_header, parse_origin_server_name, validate_http_prefix,
 };
@@ -55,6 +56,9 @@ pub struct RelayConfigSection {
 
 #[derive(Default)]
 pub struct AuthConfigSection {
+    pub password_file: Option<PathBuf>,
+    pub basic: bool,
+    pub login_lifetime: Option<LoginLifetime>,
     pub allow_email: Vec<MailRule>,
     pub allow_tcp_email: Vec<MailRule>,
     pub tcp_secret_file: Option<PathBuf>,
@@ -118,6 +122,10 @@ struct RawHttpRoute {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawAuthConfig {
+    password_file: Option<PathBuf>,
+    #[serde(default)]
+    basic: bool,
+    login_lifetime: Option<String>,
     #[serde(default)]
     allow_email: Vec<String>,
     #[serde(default)]
@@ -169,6 +177,14 @@ pub fn parse_serve_config(text: &str, base_dir: &Path) -> anyhow::Result<ServeCo
     ensure!(!(raw.e2e && e2e_key_file.is_some()), "e2e and e2e_key_file cannot both be set in config");
 
     let auth = AuthConfigSection {
+        password_file: resolve_opt_path(raw.auth.password_file, base_dir, "auth.password_file")?,
+        basic: raw.auth.basic,
+        login_lifetime: raw
+            .auth
+            .login_lifetime
+            .as_deref()
+            .map(|text| parse_login_lifetime(text).context("validating auth.login_lifetime"))
+            .transpose()?,
         allow_email: parse_mail_rules(raw.auth.allow_email, "auth.allow_email")?,
         allow_tcp_email: parse_mail_rules(raw.auth.allow_tcp_email, "auth.allow_tcp_email")?,
         tcp_secret_file: resolve_opt_path(raw.auth.tcp_secret_file, base_dir, "auth.tcp_secret_file")?,
@@ -310,6 +326,9 @@ pg = 5432
 vnc = "10.0.0.2:5900"
 
 [auth]
+password_file = "secrets/accounts"
+basic = true
+login_lifetime = "7d"
 allow_email = ["*@example.com"]
 allow_tcp_email = ["ops@example.com"]
 tcp_secret_file = "secrets/tcp-secret"
@@ -355,6 +374,9 @@ file = "./run/health.json"
         assert_eq!(parsed.tcp[1].name.as_str(), "vnc");
         assert!(parsed.e2e);
         assert!(parsed.e2e_key_file.is_none());
+        assert_eq!(parsed.auth.password_file, Some(dir.path().join("secrets/accounts")));
+        assert!(parsed.auth.basic);
+        assert_eq!(parsed.auth.login_lifetime, Some(parse_login_lifetime("7d").expect("lifetime")));
         assert_eq!(parsed.auth.allow_email.len(), 1);
         assert_eq!(parsed.auth.allow_tcp_email.len(), 1);
         assert_eq!(parsed.auth.tcp_secret_file, Some(dir.path().join("secrets/tcp-secret")));

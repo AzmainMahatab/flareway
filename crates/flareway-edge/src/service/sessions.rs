@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use flareway_auth::carrier::{AccessPolicy, CarrierAuthKind, CarrierIdentity, CarrierRoute, Subject};
+use flareway_auth::AuthError;
+use flareway_auth::carrier::{AccessPolicy, CarrierAuthKind, CarrierIdentity, CarrierRoute, Subject, verify_token};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
@@ -78,6 +79,19 @@ impl SessionRegistry {
     pub fn permits(&self, identity: &CarrierIdentity, route: &CarrierRoute) -> bool {
         let state = self.inner.lock().expect("invariant: session registry mutex is not poisoned");
         permits_locked(&state, identity, route)
+    }
+
+    /// Verifies a capability token for `route` on `host` under the current policy snapshot.
+    pub(super) fn verify_token(
+        &self,
+        token: &str,
+        host: &str,
+        route: &CarrierRoute,
+        unix_seconds: u64,
+    ) -> Result<CarrierIdentity, AuthError> {
+        let state = self.inner.lock().expect("invariant: session registry mutex is not poisoned");
+        let policy = state.policy.as_ref().ok_or(AuthError::Invalid("no access policy is in force"))?;
+        verify_token(token, host, route, policy, unix_seconds)
     }
 
     /// Checks whether the current active policy has explicitly revoked `sub`.

@@ -459,18 +459,13 @@ fn auth_args(phase: &str) -> anyhow::Result<AuthArgs> {
     match phase {
         "initial" | "reuse" | "recovery" | "public-again" => Ok(AuthArgs::default()),
         "secret" => Ok(AuthArgs {
-            allow_email: vec![],
-            allow_tcp_email: vec![],
             tcp_secret_file: Some(std::env::var("FLAREWAY_LIVE_SECRET_FILE")?.into()),
-            ssh_secret_file: None,
-            access_policy: None,
+            ..AuthArgs::default()
         }),
         "otp" => Ok(AuthArgs {
             allow_email: vec![std::env::var("FLAREWAY_LIVE_EMAIL")?.parse()?],
-            allow_tcp_email: vec![],
             tcp_secret_file: Some(std::env::var("FLAREWAY_LIVE_SECRET_FILE")?.into()),
-            ssh_secret_file: None,
-            access_policy: None,
+            ..AuthArgs::default()
         }),
         _ => anyhow::bail!("unknown live-test phase"),
     }

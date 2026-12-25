@@ -1,6 +1,6 @@
 use cookie::{Cookie, SameSite};
 use flareway_auth::recipient::parse_address;
-use flareway_auth::{FINISH_PATH, MailRule, SESSION_COOKIE, Secret, cookies};
+use flareway_auth::{MailRule, SESSION_COOKIE, Secret, cookies};
 use http::{HeaderMap, HeaderValue, header};
 
 #[test]
@@ -58,7 +58,7 @@ fn cookies_are_host_bound_secure_and_duplicates_are_refused() {
     assert_eq!(session.same_site(), Some(SameSite::Lax));
     assert_eq!(session.max_age().expect("max age").whole_seconds(), 30);
     let pending = Cookie::parse(cookies::pending_cookie(&state, &binding, 60)).expect("pending");
-    assert_eq!(pending.path(), Some(FINISH_PATH));
+    assert_eq!(pending.path(), Some("/.flareway/auth/"));
     let mut headers = HeaderMap::new();
     headers.append(
         header::COOKIE,

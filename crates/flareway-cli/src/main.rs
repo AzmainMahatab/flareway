@@ -1,4 +1,5 @@
 mod account;
+mod auth_cmd;
 mod auth_options;
 mod cleanup_cmd;
 mod cli_login;
@@ -26,7 +27,7 @@ mod token_cache;
 mod token_cmd;
 mod transport;
 
-pub(crate) use flareway::{origin, ready, retry, target};
+pub(crate) use flareway::{origin, target};
 
 use clap::{CommandFactory, Parser, Subcommand};
 use std::process::ExitCode;
@@ -61,15 +62,17 @@ enum RunCommand {
     Forward(forward_cmd::ForwardArgs),
     /// Add or remove SSH aliases backed by a flareway carrier.
     Ssh(ssh_cmd::SshArgs),
+    /// Prepare the accounts of `--auth-password-file`.
+    Auth(auth_cmd::AuthCommandArgs),
     /// Generate an Ed25519 signing/client key file or inspect its public key.
     Keygen(keygen_cmd::KeygenArgs),
     /// Mint scoped capability tokens for SSH and TCP carrier routes.
     Token(token_cmd::TokenArgs),
     /// Manage declarative `--access-policy` JSON files, authorized keys and revocations.
     Policy(policy_cmd::PolicyArgs),
-    /// Sign in with Cloudflare Email OTP in a browser and cache a short-lived carrier token.
+    /// Sign in to a protected tunnel in a browser and cache a short-lived carrier token.
     Login(login_cmd::LoginArgs),
-    /// Remove cached Cloudflare Email OTP carrier tokens from local state.
+    /// Remove cached login tokens from local state.
     Logout(login_cmd::LogoutArgs),
     /// Delete an exactly named flareway-owned Worker and its saved tunnel state.
     Cleanup(cleanup_cmd::CleanupArgs),
@@ -119,6 +122,7 @@ async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Res
         RunCommand::Proxy(args) => StandardCommand::Proxy(args),
         RunCommand::Forward(args) => StandardCommand::Forward(args),
         RunCommand::Ssh(args) => StandardCommand::Ssh(args),
+        RunCommand::Auth(args) => StandardCommand::Auth(args),
         RunCommand::Keygen(args) => StandardCommand::Keygen(args),
         RunCommand::Token(args) => StandardCommand::Token(args),
         RunCommand::Policy(args) => StandardCommand::Policy(args),
@@ -137,6 +141,7 @@ async fn run(command: RunCommand, logging: &logging::LoggingArgs) -> anyhow::Res
         StandardCommand::Proxy(args) => proxy_cmd::run(args).await,
         StandardCommand::Forward(args) => forward_cmd::run(args).await,
         StandardCommand::Ssh(args) => ssh_cmd::run(args),
+        StandardCommand::Auth(args) => auth_cmd::run(args),
         StandardCommand::Keygen(args) => keygen_cmd::run(&args),
         StandardCommand::Token(args) => token_cmd::run(args),
         StandardCommand::Policy(args) => policy_cmd::run(args),
@@ -158,6 +163,7 @@ enum StandardCommand {
     Proxy(proxy_cmd::ProxyArgs),
     Forward(forward_cmd::ForwardArgs),
     Ssh(ssh_cmd::SshArgs),
+    Auth(auth_cmd::AuthCommandArgs),
     Keygen(keygen_cmd::KeygenArgs),
     Token(token_cmd::TokenArgs),
     Policy(policy_cmd::PolicyArgs),
@@ -175,6 +181,7 @@ impl StandardCommand {
             Self::Proxy(_) => ("proxy", "warn", false),
             Self::Forward(_) => ("forward", "info", false),
             Self::Ssh(_) => ("ssh", "info", false),
+            Self::Auth(_) => ("auth", "warn", false),
             Self::Keygen(_) => ("keygen", "warn", false),
             Self::Token(_) => ("token", "warn", false),
             Self::Policy(_) => ("policy", "warn", false),

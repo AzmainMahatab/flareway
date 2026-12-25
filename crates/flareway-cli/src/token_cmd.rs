@@ -73,23 +73,12 @@ fn run_mint(args: &MintArgs) -> anyhow::Result<()> {
 }
 
 fn parse_ttl(input: &str) -> anyhow::Result<Duration> {
-    let trimmed = input.trim();
-    anyhow::ensure!(trimmed.len() >= 2, "duration must end with s, m, h or d (e.g. 4h)");
-    let (digits, unit) = trimmed.split_at(trimmed.len() - 1);
-    let value: u64 = digits.parse().context("duration count must be a non-negative integer")?;
-    let multiplier = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 60 * 60,
-        "d" => 24 * 60 * 60,
-        _ => anyhow::bail!("duration unit must be s, m, h or d"),
-    };
-    let secs = value.checked_mul(multiplier).context("duration overflows")?;
+    let ttl = auth_options::parse_duration(input)?;
     anyhow::ensure!(
-        (1..=MAX_TOKEN_TTL_SECS).contains(&secs),
+        (1..=MAX_TOKEN_TTL_SECS).contains(&ttl.as_secs()),
         "token TTL must be between 1s and 365d ({MAX_TOKEN_TTL_SECS}s)"
     );
-    Ok(Duration::from_secs(secs))
+    Ok(ttl)
 }
 
 #[cfg(test)]

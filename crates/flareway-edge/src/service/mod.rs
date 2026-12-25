@@ -1,9 +1,12 @@
 //! Origin services: what an edge stream is proxied to.
 
 mod audit;
+mod auth_response;
 mod guarded_ingress;
 mod http_origin;
+mod password_login;
 mod sessions;
+mod sign_in;
 mod tcp_origin;
 #[cfg(test)]
 mod user_headers;
@@ -16,9 +19,11 @@ use http::{Request, StatusCode};
 use tracing::debug;
 
 pub use audit::AUDIT_TARGET;
-pub use guarded_ingress::{CarrierGuardConfig, EmailOtp, GuardedIngress};
+pub use guarded_ingress::{CarrierGuardConfig, Front, GuardedIngress, PublicOrigin};
 pub use http_origin::{HttpOrigin, HttpOriginOptions, OriginTlsConfig, validate_origin_server_name};
+pub use password_login::PasswordOptions;
 pub use sessions::SessionRegistry;
+pub use sign_in::{EmailOtp, SignIn, SignInOptions};
 pub use tcp_origin::TcpOrigin;
 
 pub const SSH_PATH: &str = "/.flareway/ssh";
@@ -48,7 +53,7 @@ pub enum Service {
     TcpOverWebSocket(TcpOrigin),
     /// Answer every request with a fixed status.
     Status(StatusCode),
-    /// Enforce relay provenance and optional email or carrier authentication before dispatching to inner ingress.
+    /// Enforce relay provenance, sign-in and carrier authentication before dispatching to inner ingress.
     Guarded(GuardedIngress),
 }
 

@@ -1,4 +1,4 @@
-//! Browser email OTP login for SSH and TCP routes, yielding short-lived carrier tokens.
+//! Browser login for SSH and TCP routes, yielding short-lived carrier tokens.
 //!
 //! [`BrowserLogin`] runs one PKCE (RFC 7636 `S256`) sign-in through a loopback callback. [`TokenSource`] adds a
 //! caller-provided [`TokenStore`] so that a saved token is reused and concurrent callers share one sign-in.
@@ -112,7 +112,7 @@ pub trait TokenStore: Send + Sync {
 
 type Launch = dyn Fn(&Url) + Send + Sync;
 
-/// Browser email OTP sign-in to one relay.
+/// Browser sign-in to one tunnel, by whichever methods it offers.
 #[derive(Clone)]
 pub struct BrowserLogin {
     http: reqwest::Client,

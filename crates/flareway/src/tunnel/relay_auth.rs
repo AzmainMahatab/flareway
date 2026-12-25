@@ -1,13 +1,17 @@
-//! Who may use a relay tunnel: mail rules, shared secrets and access policies, enforced by the Worker and the connector.
+//! Who may use a relay tunnel: mail rules, passwords, shared secrets and access policies, enforced by the Worker and the connector.
 
 use std::sync::Arc;
 
 use flareway_auth::broker::Broker;
 use flareway_auth::carrier::{AccessPolicy, CarrierPublicKey, CarrierSigningKey, effective_policy};
+use flareway_auth::flow::LoginLifetime;
 use flareway_auth::{MailRule, Secret};
 use flareway_edge::ingress::Ingress;
 use flareway_edge::quick::AuthMode;
-use flareway_edge::service::{CarrierGuardConfig, EmailOtp, GuardedIngress, Service, SessionRegistry};
+use flareway_edge::service::{
+    CarrierGuardConfig, EmailOtp, Front, GuardedIngress, PasswordOptions, PublicOrigin, Service, SessionRegistry,
+    SignIn, SignInOptions,
+};
 use flareway_relay::worker::RelaySettings;
 use http::Uri;
 use tracing::warn;
@@ -27,6 +31,10 @@ pub struct RelayAuth {
     pub allow_email: Vec<MailRule>,
     /// Email OTP rules for SSH and TCP routes only; on their own they leave HTTP routes public.
     pub allow_tcp_email: Vec<MailRule>,
+    /// Accounts that may sign in with a password, on every route and beside any mail rules.
+    pub password: Option<PasswordOptions>,
+    /// How long a password or email login lasts; four hours by default.
+    pub login_lifetime: LoginLifetime,
     /// Shared secret for SSH and TCP routes.
     pub tcp_secret: Option<Secret>,
     /// Shared secret for the SSH route only, overriding `tcp_secret` there.
@@ -75,29 +83,44 @@ impl RelayAuth {
         } else {
             self.allow_tcp_email
         };
-        let issuer = if carrier_rules.is_empty() { None } else { Some(Arc::new(CarrierSigningKey::generate()?)) };
-        let issuer_pubkey = issuer.as_deref().map(CarrierSigningKey::public_key);
+        let carrier_login = !carrier_rules.is_empty() || (self.password.is_some() && routes.has_carrier());
+        let token_issuer = carrier_login.then(CarrierSigningKey::generate).transpose()?.map(Arc::new);
+        let issuer_pubkey = token_issuer.as_deref().map(CarrierSigningKey::public_key);
         let policy = effective_policy(self.access_policy.as_ref(), issuer_pubkey.as_ref())?;
         let email = if http_rules.is_empty() && carrier_rules.is_empty() {
             None
         } else {
-            Some(EmailRules { http_rules, carrier_rules, issuer, broker: Arc::new(Broker::new()?) })
+            Some(EmailRules { http_rules, carrier_rules, broker: Arc::new(Broker::new()?) })
         };
-        Ok(ResolvedAuth { email, issuer_pubkey, tcp_secret: self.tcp_secret, ssh_secret: self.ssh_secret, policy })
+        if email.is_none() && self.password.is_none() && self.login_lifetime != LoginLifetime::default() {
+            return Err(Error::InvalidConfig("login_lifetime requires password or email login".into()));
+        }
+        Ok(ResolvedAuth {
+            email,
+            password: self.password,
+            login_lifetime: self.login_lifetime,
+            token_issuer,
+            issuer_pubkey,
+            tcp_secret: self.tcp_secret,
+            ssh_secret: self.ssh_secret,
+            policy,
+        })
     }
 }
 
 struct EmailRules {
     http_rules: Vec<MailRule>,
     carrier_rules: Vec<MailRule>,
-    /// Signs the tokens handed out after a carrier login; lives only as long as this tunnel.
-    issuer: Option<Arc<CarrierSigningKey>>,
     broker: Arc<Broker>,
 }
 
 /// Validated protections, with the keys and clients they need while serving.
 pub(super) struct ResolvedAuth {
     email: Option<EmailRules>,
+    password: Option<PasswordOptions>,
+    login_lifetime: LoginLifetime,
+    /// Signs the tokens handed out after a carrier login; lives only as long as this tunnel.
+    token_issuer: Option<Arc<CarrierSigningKey>>,
     pub(super) issuer_pubkey: Option<CarrierPublicKey>,
     tcp_secret: Option<Secret>,
     ssh_secret: Option<Secret>,
@@ -113,8 +136,11 @@ impl ResolvedAuth {
 
     /// Gives a protected tunnel its relay secret and removes it from an unprotected one; returns whether it changed.
     pub(super) fn prepare(&self, checkpoint: &mut RelayCheckpoint) -> Result<bool> {
-        let protected =
-            self.email.is_some() || self.tcp_secret.is_some() || self.ssh_secret.is_some() || self.policy.is_some();
+        let protected = self.email.is_some()
+            || self.password.is_some()
+            || self.tcp_secret.is_some()
+            || self.ssh_secret.is_some()
+            || self.policy.is_some();
         match (protected, checkpoint.relay_secret.is_some()) {
             (true, false) => checkpoint.relay_secret = Some(Secret::random()?),
             (false, true) => checkpoint.relay_secret = None,
@@ -137,7 +163,7 @@ impl ResolvedAuth {
         })
     }
 
-    /// Puts `inner` behind the relay proof, email login and carrier checks when the tunnel is protected.
+    /// Puts `inner` behind the relay proof, sign-in and carrier checks when the tunnel is protected.
     pub(super) fn guard(
         &self,
         inner: Ingress,
@@ -157,7 +183,6 @@ impl ResolvedAuth {
                     host.to_owned(),
                     email.http_rules.clone(),
                     email.carrier_rules.clone(),
-                    email.issuer.clone(),
                     Arc::clone(&email.broker),
                 )?)
             })
@@ -167,7 +192,19 @@ impl ResolvedAuth {
             ssh_secret: self.ssh_secret.is_some() || self.tcp_secret.is_some(),
             tcp_secret: self.tcp_secret.is_some(),
         };
-        let guard = GuardedIngress::new(inner, proof.clone(), relay, email, carrier)?;
+        let origin = PublicOrigin::new(relay)?;
+        let sign_in = if email.is_none() && self.password.is_none() {
+            None
+        } else {
+            let options = SignInOptions {
+                email,
+                password: self.password.clone(),
+                token_issuer: self.token_issuer.clone(),
+                lifetime: self.login_lifetime,
+            };
+            Some(SignIn::new(origin.clone(), options)?)
+        };
+        let guard = GuardedIngress::new(inner, Front::Relay(proof.clone()), origin, sign_in, carrier);
         Ok(Ingress::default().fallback(Service::Guarded(guard)))
     }
 }
@@ -261,6 +298,25 @@ mod tests {
         }
         let open = RelayAuth::default().resolve(&routes(true, true, true)).expect("resolve");
         assert_eq!(open.mode(), AuthMode::Public);
+    }
+
+    #[test]
+    fn a_password_protects_every_route_without_needing_a_quick_tunnel() {
+        let hash = "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+        let accounts = format!("alice:{hash}").parse().expect("accounts");
+        let auth = RelayAuth { password: Some(PasswordOptions { accounts, basic: false }), ..RelayAuth::default() };
+        for (routes, issuers) in [(routes(true, false, false), 0), (routes(true, true, false), 1)] {
+            let resolved = auth.clone().resolve(&routes).expect("resolve");
+            assert_eq!(resolved.mode(), AuthMode::Public, "only the email broker needs a quick tunnel");
+            assert_eq!(resolved.policy.as_ref().map_or(0, |policy| policy.issuers.len()), issuers);
+            let mut checkpoint = checkpoint();
+            assert!(resolved.prepare(&mut checkpoint).expect("prepare"));
+            assert!(checkpoint.relay_secret.is_some(), "the relay must not be bypassed");
+        }
+
+        let week = LoginLifetime::new(std::time::Duration::from_hours(7 * 24)).expect("lifetime");
+        let pointless = RelayAuth { login_lifetime: week, ..RelayAuth::default() };
+        assert!(matches!(pointless.validate(&routes(true, false, false)), Err(Error::InvalidConfig(_))));
     }
 
     #[test]

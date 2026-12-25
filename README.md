@@ -167,6 +167,7 @@ strip_prefix = true
 pg = 5432
 
 [auth]
+password_file = "./secrets/accounts"   # or basic = true, login_lifetime = "12h"
 allow_email = ["*@example.com"]
 allow_tcp_email = ["ops@example.com"]
 
@@ -201,7 +202,28 @@ Pass `--no-start` to register and enable without starting immediately, or `--nam
 
 ## Optional protection
 
-Both HTTP and carrier routes (`--ssh`, `--tcp`) are public by default. To require Cloudflare email OTP at the fixed URL:
+Both HTTP and carrier routes (`--ssh`, `--tcp`) are public by default.
+
+### Password
+
+A password works on every backend and on `flareway quick`. Create an account line, which holds only a hash, and pass the
+file:
+
+```sh
+flareway auth hash-password alice >> ./secrets/accounts
+flareway serve --name mybox --http 8080 --ssh 22 --auth-password-file ./secrets/accounts
+flareway quick --http 8080 --auth-password-file ./secrets/accounts --login-lifetime 12h
+```
+
+Browsers get a login page on the tunnel's own address, which password managers can fill in. For SSH and `--tcp` routes,
+sign in with `flareway login` as [below](#email). Open `/.flareway/auth/logout` to sign out.
+
+For WebDAV and other clients without a browser, add `--auth-basic` to accept the same accounts through HTTP Basic
+authentication. Leave it off if your own service uses HTTP Basic, because flareway removes those credentials.
+
+### Email
+
+To require Cloudflare email OTP at the fixed URL (not on the `vpc` backend):
 
 ```sh
 # Protect everything exposed on this tunnel (HTTP, SSH and --tcp)
@@ -215,14 +237,14 @@ flareway serve --name split --http 8080 --ssh 22 --allow-tcp-email ops@example.c
 
 Cloudflare sends the code; no mail domain or sending service is needed. Rules match exact addresses or an exact
 domain (a domain rule excludes its subdomains). HTTP login returns to the original path on the fixed URL and lasts
-four hours, ending earlier when the connector restarts. Sign in with
+four hours unless `--login-lifetime` says otherwise, ending earlier when the connector restarts. Sign in with
 an ordinary HTTP GET before making API requests or opening an application WebSocket.
 
-For SSH and `--tcp` routes protected by `--allow-email` or `--allow-tcp-email`, sign in via browser Email OTP PKCE
+For SSH and `--tcp` routes protected by a password, `--allow-email` or `--allow-tcp-email`, sign in through the browser
 and cache a short-lived signed capability token (`<state-root>/tokens/`):
 
 ```sh
-# Sign in once (caches token for up to 4h; plain forward/proxy reuse it automatically)
+# Sign in once (caches the token until the login ends; plain forward/proxy reuse it automatically)
 flareway login mybox.example.workers.dev
 flareway forward mybox.example.workers.dev/pg --listen 5432
 
@@ -234,6 +256,8 @@ flareway forward mybox.example.workers.dev/pg --listen 5432 --login --no-browser
 flareway forward mybox.example.workers.dev/pg --listen 5432 --no-auth
 flareway logout mybox.example.workers.dev
 ```
+
+### Shared secrets and access policies
 
 To add a shared secret before SSH or `--tcp` connections, put a random secret of 32–256 visible ASCII bytes in a
 private file and distribute it to clients through a secure channel:

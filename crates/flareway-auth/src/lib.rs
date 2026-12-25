@@ -8,6 +8,7 @@ pub mod carrier;
 pub mod cookies;
 pub mod flow;
 pub mod noise;
+pub mod password;
 pub mod pkce;
 pub mod recipient;
 pub mod secret;
@@ -19,6 +20,12 @@ pub use secret::Secret;
 pub use tls::{client_tls_config, http_client_builder};
 
 pub const CALLBACK_PATH: &str = "/.cloudflared/qt-auth/callback";
+/// Everything a sign-in serves on the tunnel's own origin; the browser binding cookie is limited to it.
+pub const AUTH_PATH_PREFIX: &str = "/.flareway/auth/";
+pub const LOGIN_PATH: &str = "/.flareway/auth/login";
+/// Continues an open login with a mailed code.
+pub const LOGIN_EMAIL_PATH: &str = "/.flareway/auth/email";
+pub const LOGOUT_PATH: &str = "/.flareway/auth/logout";
 pub const FINISH_PATH: &str = "/.flareway/auth/finish";
 pub const CLI_START_PATH: &str = "/.flareway/auth/cli/start";
 pub const CLI_EXCHANGE_PATH: &str = "/.flareway/auth/cli/exchange";

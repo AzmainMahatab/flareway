@@ -1,4 +1,4 @@
-//! Interactive CLI Email OTP login (`flareway login`) and cached token removal (`flareway logout`).
+//! Interactive CLI login (`flareway login`) and cached token removal (`flareway logout`).
 
 use std::path::Path;
 use std::str::FromStr;
@@ -56,7 +56,7 @@ pub struct LogoutArgs {
     target: Option<RelayHostTarget>,
 }
 
-/// Runs interactive browser Email OTP login and saves a short-lived capability token in the private cache.
+/// Runs interactive browser login and saves a short-lived capability token in the private cache.
 pub async fn run_login(args: LoginArgs) -> anyhow::Result<()> {
     let state_root = platform::state_root()?;
     let cache = TokenCache::open(&state_root);
@@ -69,7 +69,7 @@ pub async fn run_login(args: LoginArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Removes one or all cached Email OTP carrier tokens from the private token cache.
+/// Removes one or all cached carrier tokens from the private token cache.
 pub fn run_logout(args: &LogoutArgs) -> anyhow::Result<()> {
     let message = logout_in_root(&platform::state_root()?, args.target.as_ref())?;
     // Why: logout confirmation is the command's own data output on stdout.

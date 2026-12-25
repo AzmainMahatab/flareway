@@ -2,10 +2,11 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::Args;
-use flareway::RelayAuth;
+use flareway::{LoginLifetime, PasswordAccounts, PasswordOptions, RelayAuth};
 use flareway_auth::carrier::{AccessPolicy, CarrierSigningKey, CarrierToken, MAX_TOKEN_BYTES};
 use flareway_auth::noise::{NoisePrivateKey, NoisePublicKey, ParsedPrivateKey, parse_private_key_pem};
 use flareway_auth::{MailRule, Secret};
@@ -17,9 +18,37 @@ use crate::expose::{AnnouncementSecrets, CarrierHint, ExposeArgs};
 const MAX_PEM_READ_BYTES: usize = 4096;
 // Why: human-formatted policy JSON whose compact form must fit Cloudflare's 5 KB binding budget.
 const MAX_POLICY_READ_BYTES: usize = 128 * 1024;
+// Why: holds the largest accepted number of accounts at the length of a hash plus a long name.
+const MAX_ACCOUNTS_READ_BYTES: usize = 512 * 1024;
+
+/// Sign-in with a password, on every kind of tunnel.
+#[derive(Args, Default)]
+pub struct PasswordArgs {
+    /// Protect every route with the accounts in this file, one `NAME:HASH` line each (see `flareway auth hash-password`).
+    #[arg(long, value_name = "PATH")]
+    pub auth_password_file: Option<PathBuf>,
+    /// Also accept the password as HTTP Basic authentication, for `WebDAV` and other clients without a browser.
+    #[arg(long)]
+    pub auth_basic: bool,
+    /// How long a password or email login lasts (e.g. `30m`, `12h`, `7d`; defaults to `4h`, at most `30d`).
+    #[arg(long, value_name = "DURATION", value_parser = parse_login_lifetime)]
+    pub login_lifetime: Option<LoginLifetime>,
+}
+
+impl PasswordArgs {
+    pub fn load(&self) -> anyhow::Result<Option<PasswordOptions>> {
+        let Some(path) = &self.auth_password_file else {
+            anyhow::ensure!(!self.auth_basic, "--auth-basic requires --auth-password-file");
+            return Ok(None);
+        };
+        Ok(Some(PasswordOptions { accounts: read_accounts(path)?, basic: self.auth_basic }))
+    }
+}
 
 #[derive(Args, Default)]
 pub struct AuthArgs {
+    #[command(flatten)]
+    pub password: PasswordArgs,
     /// Protect HTTP (and SSH/`--tcp` unless `--allow-tcp-email` overrides) with Cloudflare email OTP.
     #[arg(long, value_name = "RULE")]
     pub allow_email: Vec<MailRule>,
@@ -59,7 +88,7 @@ pub struct CarrierAuthArgs {
     /// File containing an Ed25519 PKCS#8 PEM private key for proof-of-possession.
     #[arg(long = "key-file", value_name = "PATH")]
     pub key: Option<PathBuf>,
-    /// Authenticate via browser Cloudflare Email OTP login and cache the issued capability token.
+    /// Sign in in a browser and cache the issued capability token.
     #[arg(long)]
     pub login: bool,
     /// Connect anonymously without reading cached `--login` credentials.
@@ -106,6 +135,8 @@ impl AuthConfig {
         let relay = RelayAuth {
             allow_email: args.allow_email,
             allow_tcp_email: args.allow_tcp_email,
+            password: args.password.load()?,
+            login_lifetime: args.password.login_lifetime.unwrap_or_default(),
             tcp_secret: args.tcp_secret_file.as_deref().map(read_secret).transpose()?,
             ssh_secret: args.ssh_secret_file.as_deref().map(read_secret).transpose()?,
             access_policy: args.access_policy.as_deref().map(read_access_policy).transpose()?,
@@ -117,10 +148,11 @@ impl AuthConfig {
     #[must_use]
     pub fn announcement_secrets(&self) -> AnnouncementSecrets {
         let relay = &self.relay;
-        let email_login = self.has_carrier && !(relay.allow_email.is_empty() && relay.allow_tcp_email.is_empty());
+        let mail_rules = !(relay.allow_email.is_empty() && relay.allow_tcp_email.is_empty());
+        let login = self.has_carrier && (mail_rules || relay.password.is_some());
         let hint = |shared_secret: bool| {
-            if email_login {
-                CarrierHint::EmailOtp
+            if login {
+                CarrierHint::Login
             } else if shared_secret {
                 CarrierHint::SharedSecret
             } else if relay.access_policy.is_some() {
@@ -195,6 +227,35 @@ pub fn read_access_policy(path: &Path) -> anyhow::Result<AccessPolicy> {
     Ok(policy)
 }
 
+fn read_accounts(path: &Path) -> anyhow::Result<PasswordAccounts> {
+    let limit = u64::try_from(MAX_ACCOUNTS_READ_BYTES + 1).unwrap_or(u64::MAX);
+    let bytes = read_bounded(path, limit, "opening the password file", "password file")?;
+    anyhow::ensure!(bytes.len() <= MAX_ACCOUNTS_READ_BYTES, "password file exceeds maximum size");
+    let text = std::str::from_utf8(&bytes).context("password file must contain text")?;
+    text.parse().with_context(|| format!("validating the password file {}", path.display()))
+}
+
+pub fn parse_login_lifetime(input: &str) -> anyhow::Result<LoginLifetime> {
+    Ok(LoginLifetime::new(parse_duration(input)?)?)
+}
+
+/// Parses a count with one of the units s, m, h and d.
+pub fn parse_duration(input: &str) -> anyhow::Result<Duration> {
+    let trimmed = input.trim();
+    let unit =
+        trimmed.chars().last().filter(char::is_ascii_alphabetic).context("duration must end with s, m, h or d")?;
+    let count: u64 =
+        trimmed[..trimmed.len() - 1].parse().context("duration count must be a non-negative integer (e.g. 4h)")?;
+    let seconds = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 60 * 60,
+        'd' => 24 * 60 * 60,
+        _ => anyhow::bail!("duration unit must be s, m, h or d"),
+    };
+    Ok(Duration::from_secs(count.checked_mul(seconds).context("duration overflows")?))
+}
+
 pub(crate) fn read_bounded(path: &Path, limit: u64, open_msg: &str, label: &str) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)
@@ -205,7 +266,7 @@ pub(crate) fn read_bounded(path: &Path, limit: u64, open_msg: &str, label: &str)
     Ok(bytes)
 }
 
-fn strip_trailing_eol(text: &str) -> &str {
+pub(crate) fn strip_trailing_eol(text: &str) -> &str {
     text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text)
 }
 
@@ -283,11 +344,10 @@ mod tests {
             ..ExposeArgs::default()
         };
         let both_auth = AuthArgs {
-            allow_email: vec![],
-            allow_tcp_email: vec![],
             tcp_secret_file: Some(tcp_file.path().to_path_buf()),
             ssh_secret_file: Some(ssh_file.path().to_path_buf()),
             access_policy: Some(policy_file.path().to_path_buf()),
+            ..AuthArgs::default()
         };
         let cfg = AuthConfig::load(both_auth, &ssh_and_tcp).expect("combined");
         let RelayAuth { tcp_secret, ssh_secret, access_policy, .. } = &cfg.relay;
@@ -307,13 +367,46 @@ mod tests {
         let everywhere = || AuthArgs { allow_email: rule("*@example.com"), ..AuthArgs::default() };
         let split = AuthArgs { allow_tcp_email: rule("ops@example.com"), ..everywhere() };
         for (args, expose, expected) in [
-            (everywhere(), ExposeArgs { ssh: ssh(), ..ExposeArgs::default() }, CarrierHint::EmailOtp),
-            (split, ExposeArgs { http: http(), ssh: ssh(), ..ExposeArgs::default() }, CarrierHint::EmailOtp),
+            (everywhere(), ExposeArgs { ssh: ssh(), ..ExposeArgs::default() }, CarrierHint::Login),
+            (split, ExposeArgs { http: http(), ssh: ssh(), ..ExposeArgs::default() }, CarrierHint::Login),
             (everywhere(), ExposeArgs { http: http(), ..ExposeArgs::default() }, CarrierHint::Public),
         ] {
             let cfg = AuthConfig::load(args, &expose).expect("valid");
             assert_eq!(cfg.announcement_secrets().ssh, expected);
             assert_eq!(cfg.announcement_secrets().tcp, expected);
+        }
+    }
+
+    #[test]
+    fn a_password_file_is_checked_at_start_and_announces_login() {
+        let hash = flareway::PasswordHash::new("a long enough password").expect("hash");
+        let mut file = tempfile::NamedTempFile::new().expect("file");
+        writeln!(file, "# team\nalice:{hash}").expect("write");
+        let password = |path: Option<&Path>, auth_basic| PasswordArgs {
+            auth_password_file: path.map(Path::to_path_buf),
+            auth_basic,
+            login_lifetime: None,
+        };
+        let expose = ExposeArgs { ssh: Some("22".parse().expect("ssh")), ..ExposeArgs::default() };
+        let load = |password| AuthConfig::load(AuthArgs { password, ..AuthArgs::default() }, &expose);
+
+        let config = load(password(Some(file.path()), true)).expect("valid");
+        assert!(config.relay.password.as_ref().is_some_and(|password| password.basic));
+        assert_eq!(config.announcement_secrets().ssh, CarrierHint::Login);
+
+        assert!(load(password(None, true)).is_err(), "Basic authentication alone protects nothing");
+        writeln!(file, "bob:a long enough password").expect("write");
+        assert!(load(password(Some(file.path()), false)).is_err(), "a password in place of a hash");
+    }
+
+    #[test]
+    fn login_lifetimes_are_bounded_durations() {
+        assert_eq!(
+            parse_login_lifetime("7d").expect("days"),
+            LoginLifetime::new(Duration::from_hours(168)).expect("7 d")
+        );
+        for refused in ["30s", "31d", "4", "h", "", "4é", "-4h"] {
+            assert!(parse_login_lifetime(refused).is_err(), "{refused:?}");
         }
     }
 

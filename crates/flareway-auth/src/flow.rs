@@ -3,8 +3,7 @@ use std::time::{Duration, Instant};
 
 use http::uri::PathAndQuery;
 
-use crate::broker::Identity;
-use crate::carrier::CarrierScope;
+use crate::carrier::{CarrierScope, Subject};
 use crate::pkce::{CLI_CODE_TTL, CliLoginRequest, CodeChallenge, CodeVerifier};
 use crate::secret::SecretKey;
 use crate::{AuthError, Secret};
@@ -13,7 +12,7 @@ use crate::{AuthError, Secret};
 pub const PENDING_TTL: Duration = Duration::from_mins(10);
 // Why: a ticket only needs to survive the immediate navigation from callback to finish.
 pub const TICKET_TTL: Duration = Duration::from_mins(1);
-// Why: local HTTP sessions and ephemeral OTP carrier tokens last 4 hours (matching cloudflared's
+// Why: unless configured otherwise, local HTTP sessions and login tokens last 4 hours (matching cloudflared's
 // intended session cap) rather than clamping to the broker's identity_exp, which Cloudflare's
 // Access app currently issues for ~5 s (cloudflare/cloudflared#1752).
 pub const SESSION_TTL: Duration = Duration::from_hours(4);
@@ -21,6 +20,53 @@ pub const SESSION_TTL: Duration = Duration::from_hours(4);
 const MAX_PENDING: usize = 1024;
 const MAX_SESSIONS: usize = 4096;
 const MAX_CLI_CODES: usize = 1024;
+const MIN_LIFETIME: Duration = Duration::from_mins(1);
+const MAX_LIFETIME: Duration = Duration::from_hours(30 * 24);
+
+/// How long a login lasts: an HTTP session, and the token a CLI login issues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginLifetime(Duration);
+
+impl LoginLifetime {
+    pub const DEFAULT: Self = Self(SESSION_TTL);
+
+    pub fn new(lifetime: Duration) -> Result<Self, AuthError> {
+        if !(MIN_LIFETIME..=MAX_LIFETIME).contains(&lifetime) {
+            return Err(AuthError::Invalid("a login may last between one minute and 30 days"));
+        }
+        Ok(Self(lifetime))
+    }
+}
+
+impl Default for LoginLifetime {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// How a user proved who they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMethod {
+    Email,
+    Password,
+}
+
+impl LoginMethod {
+    /// The name used in audit records.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Email => "email-otp",
+            Self::Password => "password",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedIn {
+    pub subject: Subject,
+    pub method: LoginMethod,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginKind {
@@ -41,13 +87,13 @@ struct Pending {
 
 struct Ticket {
     state: Secret,
-    identity: Identity,
+    user: SignedIn,
     deadline: Instant,
 }
 
 struct CliCodeEntry {
     code_challenge: CodeChallenge,
-    email: String,
+    user: SignedIn,
     scope: CarrierScope,
     expires_at: u64,
     deadline: Instant,
@@ -60,13 +106,14 @@ pub enum Finished {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliGrant {
-    pub email: String,
+    pub user: SignedIn,
     pub scope: CarrierScope,
     pub expires_at: u64,
 }
 
 #[derive(Default)]
 pub struct Flow {
+    lifetime: LoginLifetime,
     pending: BTreeMap<SecretKey, Pending>,
     tickets: BTreeMap<SecretKey, Ticket>,
     sessions: BTreeMap<SecretKey, Instant>,
@@ -74,6 +121,11 @@ pub struct Flow {
 }
 
 impl Flow {
+    #[must_use]
+    pub fn new(lifetime: LoginLifetime) -> Self {
+        Self { lifetime, ..Self::default() }
+    }
+
     pub fn expire(&mut self, now: Instant) {
         self.pending.retain(|_, pending| now < pending.deadline);
         self.tickets.retain(|_, ticket| now < ticket.deadline && self.pending.contains_key(&ticket.state.key()));
@@ -127,16 +179,28 @@ impl Flow {
 
     pub fn awaiting_callback(&self, state: &Secret, now: Instant) -> Result<LoginKind, AuthError> {
         let key = state.key();
-        let Some(pending) = self.pending.get(&key).filter(|pending| now < pending.deadline) else {
-            return Err(AuthError::Pending);
-        };
+        let kind = self.kind(state, now)?;
         if self.tickets.values().any(|ticket| ticket.state.key() == key) {
             return Err(AuthError::Pending);
         }
-        Ok(match pending.target {
+        Ok(kind)
+    }
+
+    /// What the open login `state` is for.
+    pub fn kind(&self, state: &Secret, now: Instant) -> Result<LoginKind, AuthError> {
+        Ok(match self.open(state, now)?.target {
             PendingTarget::Http(_) => LoginKind::Http,
             PendingTarget::Cli(_) => LoginKind::Cli,
         })
+    }
+
+    fn open(&self, state: &Secret, now: Instant) -> Result<&Pending, AuthError> {
+        self.pending.get(&state.key()).filter(|pending| now < pending.deadline).ok_or(AuthError::Pending)
+    }
+
+    /// Checks that `browser` is the one that began the login `state`.
+    pub fn check_browser(&self, state: &Secret, browser: &str, now: Instant) -> Result<(), AuthError> {
+        if self.open(state, now)?.browser.matches(browser) { Ok(()) } else { Err(AuthError::Browser) }
     }
 
     /// Exchanges a validated assertion for a short-lived ticket.
@@ -147,28 +211,26 @@ impl Flow {
         &mut self,
         state: &Secret,
         ticket: &Secret,
-        identity: Identity,
+        user: SignedIn,
         now: Instant,
     ) -> Result<(), AuthError> {
         self.awaiting_callback(state, now)?;
         let previous =
-            self.tickets.insert(ticket.key(), Ticket { state: state.clone(), identity, deadline: now + TICKET_TTL });
+            self.tickets.insert(ticket.key(), Ticket { state: state.clone(), user, deadline: now + TICKET_TTL });
         assert!(previous.is_none(), "invariant: generated login tickets are unique");
         Ok(())
     }
 
     pub fn finish_state(&self, ticket: &Secret, now: Instant) -> Result<&Secret, AuthError> {
         let ticket = self.tickets.get(&ticket.key()).filter(|ticket| now < ticket.deadline).ok_or(AuthError::Ticket)?;
-        if self.pending.get(&ticket.state.key()).is_none_or(|pending| now >= pending.deadline) {
-            return Err(AuthError::Pending);
-        }
+        self.open(&ticket.state, now)?;
         Ok(&ticket.state)
     }
 
-    /// Consumes a browser-bound ticket once and either issues a session or creates a CLI exchange code.
+    /// Consumes a browser-bound ticket once and completes its login.
     ///
     /// # Panics
-    /// If internal maps violate their validated relationships, or the caller reuses a generated secret.
+    /// If the caller reuses a generated secret.
     pub fn finish(
         &mut self,
         ticket_id: &Secret,
@@ -177,32 +239,44 @@ impl Flow {
         now: Instant,
         unix_seconds: u64,
     ) -> Result<Finished, AuthError> {
-        let state = self.finish_state(ticket_id, now)?;
-        let pending = self.pending.get(&state.key()).expect("invariant: finish_state validated this pending login");
-        if !pending.browser.matches(browser) {
-            return Err(AuthError::Browser);
-        }
-        match &pending.target {
+        let state = self.finish_state(ticket_id, now)?.clone();
+        let user = self.tickets[&ticket_id.key()].user.clone();
+        let finished = self.complete(state, browser, user, issued, now, unix_seconds)?;
+        self.tickets.remove(&ticket_id.key());
+        Ok(finished)
+    }
+
+    /// Ends the login `state` for a verified `user`, and either issues a session or creates a CLI exchange code.
+    ///
+    /// # Panics
+    /// If the caller reuses a generated secret.
+    pub fn complete(
+        &mut self,
+        state: Secret,
+        browser: &str,
+        user: SignedIn,
+        issued: &Secret,
+        now: Instant,
+        unix_seconds: u64,
+    ) -> Result<Finished, AuthError> {
+        self.check_browser(&state, browser, now)?;
+        match self.open(&state, now)?.target {
             PendingTarget::Http(_) if self.sessions.len() >= MAX_SESSIONS => return Err(AuthError::Capacity),
             PendingTarget::Cli(_) if self.cli_codes.len() >= MAX_CLI_CODES => return Err(AuthError::Capacity),
             PendingTarget::Http(_) | PendingTarget::Cli(_) => {}
         }
-        let ticket_key = ticket_id.key();
-        // Why: once the fresh broker assertion is verified at callback, the connector owns its local
-        // session/token lifetime (SESSION_TTL) and revocation (process restart or AccessPolicy).
+        // Why: once the user is verified, the connector owns its local session/token lifetime and revocation
+        // (process restart or AccessPolicy).
         // Clamping to identity_exp breaks logins while Cloudflare's broker issues ~5 s identities
         // (cloudflare/cloudflared#1752).
-        let lifetime = SESSION_TTL.as_secs();
-        let ticket = self.tickets.remove(&ticket_key).expect("invariant: ticket was validated under exclusive access");
-        let pending = self
-            .pending
-            .remove(&ticket.state.key())
-            .expect("invariant: pending login was validated under exclusive access");
+        let lifetime = self.lifetime.0.as_secs();
+        let pending =
+            self.pending.remove(&state.key()).expect("invariant: pending login was validated under exclusive access");
         match pending.target {
             PendingTarget::Http(return_path) => {
-                let previous = self.sessions.insert(issued.key(), now + SESSION_TTL);
+                let previous = self.sessions.insert(issued.key(), now + self.lifetime.0);
                 assert!(previous.is_none(), "invariant: generated sessions are unique");
-                Ok(Finished::Http { state: ticket.state, return_path, lifetime })
+                Ok(Finished::Http { state, return_path, lifetime })
             }
             PendingTarget::Cli(request) => {
                 let expires_at = unix_seconds.saturating_add(lifetime);
@@ -210,7 +284,7 @@ impl Flow {
                     issued.key(),
                     CliCodeEntry {
                         code_challenge: request.code_challenge,
-                        email: ticket.identity.email,
+                        user,
                         scope: request.scope,
                         expires_at,
                         deadline: now + CLI_CODE_TTL,
@@ -218,7 +292,7 @@ impl Flow {
                 );
                 assert!(previous.is_none(), "invariant: generated CLI authorization codes are unique");
                 Ok(Finished::Cli {
-                    state: ticket.state,
+                    state,
                     loopback_port: request.loopback_port,
                     cli_state: request.cli_state,
                     code: issued.clone(),
@@ -246,7 +320,7 @@ impl Flow {
         if !entry.code_challenge.matches_verifier(verifier) {
             return Err(AuthError::Invalid("PKCE code verifier does not match login challenge"));
         }
-        Ok(CliGrant { email: entry.email, scope: entry.scope, expires_at: entry.expires_at })
+        Ok(CliGrant { user: entry.user, scope: entry.scope, expires_at: entry.expires_at })
     }
 
     #[must_use]
@@ -255,6 +329,13 @@ impl Flow {
             .ok()
             .and_then(|session| self.sessions.get(&session.key()))
             .is_some_and(|deadline| now < *deadline)
+    }
+
+    /// Ends the session behind `cookie`; one that is unknown or over already has no effect to undo.
+    pub fn end_session(&mut self, cookie: &str) {
+        if let Ok(session) = Secret::nonce(cookie) {
+            self.sessions.remove(&session.key());
+        }
     }
 }
 

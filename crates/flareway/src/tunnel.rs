@@ -3,10 +3,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use flareway_auth::flow::LoginLifetime;
 use flareway_auth::noise::{NoisePrivateKey, NoisePublicKey};
 use flareway_edge::EdgeError;
 use flareway_edge::discovery::IpVersion;
 use flareway_edge::quick::{self, AuthMode};
+use flareway_edge::service::PasswordOptions;
 use flareway_edge::tunnel::ProtocolMode;
 use http::Uri;
 use tokio::sync::{oneshot, watch};
@@ -22,11 +24,13 @@ use crate::ready::{Lookup, READY_DEADLINE, wait_until_ready};
 use crate::retry;
 use crate::session;
 use crate::transport::EdgeTransport;
+use quick_auth::QuickGate;
 
 #[cfg(feature = "relay")]
 mod backend;
 #[cfg(feature = "relay")]
 mod live_policy;
+mod quick_auth;
 #[cfg(feature = "relay")]
 mod relay;
 #[cfg(feature = "relay")]
@@ -66,6 +70,8 @@ pub struct QuickTunnelBuilder {
     http: Option<reqwest::Client>,
     endpoints: CloudflareEndpoints,
     health: Option<HealthHandle>,
+    password: Option<PasswordOptions>,
+    login_lifetime: LoginLifetime,
 }
 
 impl Default for QuickTunnelBuilder {
@@ -85,6 +91,8 @@ impl QuickTunnelBuilder {
             http: None,
             endpoints: CloudflareEndpoints::cloudflare(),
             health: None,
+            password: None,
+            login_lifetime: LoginLifetime::DEFAULT,
         }
     }
 
@@ -137,6 +145,20 @@ impl QuickTunnelBuilder {
     #[must_use]
     pub fn e2e_key(mut self, key: NoisePrivateKey) -> Self {
         self.e2e = E2eOption::Explicit(key);
+        self
+    }
+
+    /// Lets only the accounts in `password` in, on every route. [`crate::BrowserLogin`] signs in to SSH and TCP routes.
+    #[must_use]
+    pub fn password(mut self, password: PasswordOptions) -> Self {
+        self.password = Some(password);
+        self
+    }
+
+    /// Sets how long a login lasts instead of four hours.
+    #[must_use]
+    pub const fn login_lifetime(mut self, lifetime: LoginLifetime) -> Self {
+        self.login_lifetime = lifetime;
         self
     }
 
@@ -196,7 +218,9 @@ impl QuickTunnelBuilder {
         self.routes.validate()?;
         let e2e_key = resolve_e2e(&self.e2e, !self.routes.tcp.is_empty())?;
         let e2e_pubkey = e2e_key.as_deref().map(NoisePrivateKey::public_key);
-        let ingress = self.routes.build_ingress(None, e2e_key.as_ref())?;
+        let gate =
+            self.password.map(|password| QuickGate::new(password, self.login_lifetime, &self.routes)).transpose()?;
+        let ingress = self.routes.build_ingress(gate.as_ref().map(QuickGate::sessions), e2e_key.as_ref())?;
         let http = match self.http {
             Some(client) => client,
             None => default_http_client()?,
@@ -217,6 +241,10 @@ impl QuickTunnelBuilder {
             .url()
             .parse()
             .map_err(|_| Error::InvalidConfig(format!("invalid quick tunnel URL: {}", quick.url())))?;
+        let ingress = match gate {
+            Some(gate) => gate.guard(ingress, &url)?,
+            None => ingress,
+        };
         let hostname = quick.hostname.clone();
         let health = self.health.unwrap_or_else(|| HealthHandle::detached(HealthMeta::quick(self.transport)));
         health.set_public_url(url.to_string());

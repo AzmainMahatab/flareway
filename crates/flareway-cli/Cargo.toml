@@ -32,6 +32,7 @@ hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 open.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
+rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded.workspace = true

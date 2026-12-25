@@ -1,10 +1,8 @@
-//! CLI interrupt signal handling wrapping `flareway::session`.
+//! Turns interrupt signals into a graceful shutdown.
 
 use anyhow::Context;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
-
-pub use flareway::session::{run, unless_cancelled};
 
 pub async fn until_interrupt<T, F, Fut>(work: F) -> anyhow::Result<T>
 where

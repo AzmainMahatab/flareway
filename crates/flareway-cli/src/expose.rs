@@ -37,7 +37,7 @@ impl FromStr for StrippedHttpRoute {
 pub enum CarrierHint {
     #[default]
     Public,
-    EmailOtp,
+    Login,
     SharedSecret,
     AccessPolicy,
 }
@@ -47,7 +47,7 @@ impl CarrierHint {
     pub const fn flag(self) -> &'static str {
         match self {
             Self::Public => "",
-            Self::EmailOtp => " --login",
+            Self::Login => " --login",
             Self::SharedSecret => " --tcp-secret-file PATH",
             Self::AccessPolicy => " --key-file PATH",
         }
@@ -463,7 +463,7 @@ mod tests {
         assert!(policy_only[0].contains("--key-file PATH"));
         assert!(policy_only[1].contains("--key-file PATH"));
         let otp_only = expose
-            .announcement(&url, AnnouncementSecrets { ssh: CarrierHint::EmailOtp, tcp: CarrierHint::EmailOtp }, None)
+            .announcement(&url, AnnouncementSecrets { ssh: CarrierHint::Login, tcp: CarrierHint::Login }, None)
             .expect("otp");
         assert!(otp_only[0].contains(" --login"));
         assert!(otp_only[1].contains(" --login"));
@@ -481,7 +481,7 @@ mod tests {
         let e2e_lines = expose
             .announcement(
                 &url,
-                AnnouncementSecrets { ssh: CarrierHint::EmailOtp, tcp: CarrierHint::EmailOtp },
+                AnnouncementSecrets { ssh: CarrierHint::Login, tcp: CarrierHint::Login },
                 Some(&e2e_pub),
             )
             .expect("e2e announcement");

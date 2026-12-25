@@ -1,10 +1,17 @@
+use std::time::Instant;
+
 use super::*;
 use crate::ingress::PathPrefix;
-use crate::service::{SSH_PATH, TCP_PATH_PREFIX, TcpOrigin};
-use flareway_auth::broker::Identity;
-use flareway_auth::carrier::{AccessPolicy, CarrierSigningKey, effective_policy, verify_token};
-use flareway_auth::pkce::CodeVerifier;
-use flareway_auth::{CLIENT_AUTH_HEADER, CLIENT_IAT_HEADER, CLIENT_JTI_HEADER, CLIENT_KID_HEADER, CLIENT_SUB_HEADER};
+use crate::service::{EmailOtp, Exchange, SSH_PATH, SignInOptions, TCP_PATH_PREFIX, TcpOrigin};
+use flareway_auth::broker::Broker;
+use flareway_auth::carrier::{AccessPolicy, CarrierScope, CarrierSigningKey, effective_policy, verify_token};
+use flareway_auth::flow::{LoginKind, LoginMethod, SignedIn};
+use flareway_auth::pkce::{CliExchangeRequest, CliExchangeResponse, CodeVerifier};
+use flareway_auth::{
+    CLIENT_AUTH_HEADER, CLIENT_IAT_HEADER, CLIENT_JTI_HEADER, CLIENT_KID_HEADER, CLIENT_SUB_HEADER, FINISH_PATH,
+    SESSION_COOKIE, cookies,
+};
+use http::{HeaderValue, Request, header};
 use tokio::task::JoinSet;
 
 fn guard(ssh: bool, email: bool) -> GuardedIngress {
@@ -12,20 +19,31 @@ fn guard(ssh: bool, email: bool) -> GuardedIngress {
 }
 
 fn guard_with_carrier(ssh: bool, email: bool, carrier: CarrierGuardConfig) -> GuardedIngress {
-    let email = email.then(|| {
-        EmailOtp::new(
-            "test.trycloudflare.com".into(),
-            vec!["dev@example.com".parse().expect("rule")],
-            Vec::new(),
-            None,
-            Arc::new(Broker::new().expect("broker")),
-        )
-        .expect("email")
-    });
-    guard_with_email(ssh, email, carrier)
+    let email = email.then(|| email_sign_in(&["dev@example.com"], &[], None));
+    guard_with_sign_in(ssh, email, carrier)
 }
 
-fn guard_with_email(ssh: bool, email: Option<EmailOtp>, carrier: CarrierGuardConfig) -> GuardedIngress {
+pub(in crate::service) fn relay_origin() -> PublicOrigin {
+    PublicOrigin::new(&"https://relay.example/".parse().expect("relay")).expect("origin")
+}
+
+fn email_sign_in(http: &[&str], tcp: &[&str], token_issuer: Option<Arc<CarrierSigningKey>>) -> SignIn {
+    let rules = |rules: &[&str]| rules.iter().map(|rule| rule.parse().expect("rule")).collect();
+    let broker = Arc::new(Broker::new().expect("broker"));
+    let email = EmailOtp::new("test.trycloudflare.com".into(), rules(http), rules(tcp), broker).expect("email");
+    SignIn::new(relay_origin(), SignInOptions { email: Some(email), token_issuer, ..SignInOptions::default() })
+        .expect("sign-in")
+}
+
+pub(in crate::service) fn user(email: &str) -> SignedIn {
+    SignedIn { subject: email.parse().expect("subject"), method: LoginMethod::Email }
+}
+
+pub(in crate::service) fn guard_with_sign_in(
+    ssh: bool,
+    sign_in: Option<SignIn>,
+    carrier: CarrierGuardConfig,
+) -> GuardedIngress {
     let mut inner = Ingress::default()
         .fallback(Service::Status(StatusCode::ACCEPTED))
         .route(PathPrefix::new(READY_PATH).expect("path"), Service::Status(StatusCode::NO_CONTENT))
@@ -43,15 +61,14 @@ fn guard_with_email(ssh: bool, email: Option<EmailOtp>, carrier: CarrierGuardCon
     }
     GuardedIngress::new(
         inner,
-        "test-proof-secret-at-least-32-bytes".parse().expect("proof"),
-        &"https://relay.example/".parse().expect("relay"),
-        email,
+        Front::Relay("test-proof-secret-at-least-32-bytes".parse().expect("proof")),
+        relay_origin(),
+        sign_in,
         carrier,
     )
-    .expect("guard")
 }
 
-fn request(path: &str, method: Method, proof: bool) -> Request<Bytes> {
+pub(in crate::service) fn request(path: &str, method: Method, proof: bool) -> Request<Bytes> {
     let mut request = Request::builder()
         .uri(format!("https://test.trycloudflare.com{path}"))
         .method(method)
@@ -67,7 +84,11 @@ fn request(path: &str, method: Method, proof: bool) -> Request<Bytes> {
     request
 }
 
-async fn call(guard: GuardedIngress, request: Request<Bytes>, exchange: Exchange) -> Response<Bytes> {
+pub(in crate::service) async fn call(
+    guard: GuardedIngress,
+    request: Request<Bytes>,
+    exchange: Exchange,
+) -> Response<Bytes> {
     let (client, server) = tokio::io::duplex(64 * 1024);
     let mut tasks = JoinSet::new();
     tasks.spawn(async move {
@@ -152,17 +173,10 @@ async fn finish_requires_the_browser_cookie_and_replay_is_refused() {
     let state = Secret::random().expect("state");
     let browser = Secret::random().expect("browser");
     let ticket = Secret::random().expect("ticket");
-    let email = guard.email.as_ref().expect("email");
     {
-        let mut flow = email.flow.lock().expect("lock");
+        let mut flow = guard.sign_in.as_ref().expect("sign-in").flow();
         flow.begin("/project?q=1".parse().expect("path"), &state, browser.clone(), Instant::now()).expect("begin");
-        flow.accept_callback(
-            &state,
-            &ticket,
-            Identity { email: "dev@example.com".into(), expires_at: unix_seconds().expect("clock") + 100 },
-            Instant::now(),
-        )
-        .expect("callback");
+        flow.accept_callback(&state, &ticket, user("dev@example.com"), Instant::now()).expect("callback");
     }
     let path = format!("{FINISH_PATH}?ticket={}", ticket.expose());
     assert_eq!(
@@ -245,23 +259,15 @@ async fn carrier_policy_enforces_identity_headers_and_hot_revocation() {
 }
 
 fn build_cli_guard(
-    http_rules: Vec<&str>,
-    tcp_rules: Vec<&str>,
+    http_rules: &[&str],
+    tcp_rules: &[&str],
     issuer: Arc<CarrierSigningKey>,
     policy: &AccessPolicy,
 ) -> (GuardedIngress, SessionRegistry) {
     let registry = SessionRegistry::new(Some(policy.clone()), true);
-    let email_otp = EmailOtp::new(
-        "test.trycloudflare.com".into(),
-        http_rules.into_iter().map(|rule| rule.parse().expect("rule")).collect(),
-        tcp_rules.into_iter().map(|rule| rule.parse().expect("rule")).collect(),
-        Some(issuer),
-        Arc::new(Broker::new().expect("broker")),
-    )
-    .expect("email otp");
-    let guard = guard_with_email(
+    let guard = guard_with_sign_in(
         true,
-        Some(email_otp),
+        Some(email_sign_in(http_rules, tcp_rules, Some(issuer))),
         CarrierGuardConfig { sessions: Some(registry.clone()), ssh_secret: false, tcp_secret: false },
     );
     (guard, registry)
@@ -284,7 +290,7 @@ async fn issue_cli_code(
     let start_headers = crate::service::user_headers::decode_user_headers(start_resp.headers());
     let start_location =
         start_headers.iter().find_map(|(name, value)| (name == "location").then_some(value.as_str())).expect("loc");
-    let location = Url::parse(start_location).expect("url");
+    let location = url::Url::parse(start_location).expect("url");
     let broker_state =
         location.query_pairs().find_map(|(k, v)| (k == "state").then(|| v.into_owned())).expect("broker state");
     let set_cookie = start_headers
@@ -293,20 +299,12 @@ async fn issue_cli_code(
         .expect("cookie");
     let cookie_pair = set_cookie.split(';').next().expect("cookie pair").to_owned();
 
-    let email = guard.email.as_ref().expect("email");
     let ticket = Secret::random().expect("ticket");
-    let expires_at = unix_seconds().expect("now") + 600;
     {
-        let mut flow = email.flow.lock().expect("lock");
+        let mut flow = guard.sign_in.as_ref().expect("sign-in").flow();
         let parsed_state = Secret::nonce(&broker_state).expect("nonce");
         assert_eq!(flow.awaiting_callback(&parsed_state, Instant::now()).expect("awaiting"), LoginKind::Cli);
-        flow.accept_callback(
-            &parsed_state,
-            &ticket,
-            Identity { email: email_addr.to_owned(), expires_at },
-            Instant::now(),
-        )
-        .expect("callback");
+        flow.accept_callback(&parsed_state, &ticket, user(email_addr), Instant::now()).expect("callback");
     }
 
     let mut finish_req = request(&format!("{FINISH_PATH}?ticket={}", ticket.expose()), Method::GET, true);
@@ -320,7 +318,7 @@ async fn issue_cli_code(
 
     let loopback_location =
         finish_headers.iter().find_map(|(name, value)| (name == "location").then_some(value.as_str())).expect("loc");
-    let loopback = Url::parse(loopback_location).expect("loopback");
+    let loopback = url::Url::parse(loopback_location).expect("loopback");
     assert_eq!((loopback.host_str(), loopback.port(), loopback.path()), (Some("127.0.0.1"), Some(41234), "/callback"));
     let code = loopback.query_pairs().find_map(|(k, v)| (k == "code").then(|| v.into_owned())).expect("code");
     let returned_state =
@@ -343,7 +341,7 @@ async fn post_cli_exchange(guard: &GuardedIngress, code: &str, verifier: &CodeVe
 async fn cli_pkce_flow_mints_scoped_token_and_keeps_http_public_for_tcp_only_email() {
     let issuer = Arc::new(CarrierSigningKey::generate().expect("issuer"));
     let merged = effective_policy(None, Some(&issuer.public_key())).expect("merge").expect("policy");
-    let (guard, _) = build_cli_guard(Vec::new(), vec!["ops@example.com"], issuer, &merged);
+    let (guard, _) = build_cli_guard(&[], &["ops@example.com"], issuer, &merged);
 
     assert_eq!(
         call(guard.clone(), request("/", Method::GET, true), Exchange::Http).await.status(),
@@ -393,16 +391,10 @@ async fn cli_pkce_flow_mints_scoped_token_and_keeps_http_public_for_tcp_only_ema
 }
 
 #[tokio::test]
-async fn cli_exchange_rejects_replay_wrong_verifier_revoked_sub_split_rules_and_disabled_mode() {
+async fn cli_exchange_rejects_replay_wrong_verifier_revoked_sub_and_disabled_mode() {
     let issuer = Arc::new(CarrierSigningKey::generate().expect("issuer"));
     let merged = effective_policy(None, Some(&issuer.public_key())).expect("merge").expect("policy");
-    let (guard, registry) =
-        build_cli_guard(vec!["web@example.com"], vec!["ops@example.com"], Arc::clone(&issuer), &merged);
-    let email = guard.email.as_ref().expect("email");
-    assert!(
-        !email.rules_for(LoginKind::Http).iter().any(|r| r.allows(&"ops@example.com".parse().expect("mail")))
-            && email.rules_for(LoginKind::Cli).iter().any(|r| r.allows(&"ops@example.com".parse().expect("mail")))
-    );
+    let (guard, registry) = build_cli_guard(&["web@example.com"], &["ops@example.com"], Arc::clone(&issuer), &merged);
 
     // Wrong verifier burns the single-use code cleanly and prevents subsequent replay.
     let verifier = CodeVerifier::generate().expect("verifier");
@@ -473,22 +465,13 @@ async fn email_otp_protects_prefixed_http_routes_and_returns_to_original_prefix_
         .route(PathPrefix::new(READY_PATH).expect("path"), Service::Status(StatusCode::NO_CONTENT))
         .route(PathPrefix::new(TCP_PATH_PREFIX).expect("path"), Service::Status(StatusCode::NOT_FOUND))
         .route(docs_prefix, Service::Http(docs_origin));
-    let email_otp = EmailOtp::new(
-        "test.trycloudflare.com".into(),
-        vec!["dev@example.com".parse().expect("rule")],
-        Vec::new(),
-        None,
-        Arc::new(Broker::new().expect("broker")),
-    )
-    .expect("email otp");
     let guard = GuardedIngress::new(
         inner,
-        "test-proof-secret-at-least-32-bytes".parse().expect("proof"),
-        &"https://relay.example/".parse().expect("relay"),
-        Some(email_otp),
+        Front::Relay("test-proof-secret-at-least-32-bytes".parse().expect("proof")),
+        relay_origin(),
+        Some(email_sign_in(&["dev@example.com"], &[], None)),
         CarrierGuardConfig::default(),
-    )
-    .expect("guard");
+    );
 
     // 1. Unauthenticated GET /docs/guide?p=2 redirects to broker with a pending cookie.
     let unauth = call(guard.clone(), request("/docs/guide?p=2", Method::GET, true), Exchange::Http).await;
@@ -496,7 +479,7 @@ async fn email_otp_protects_prefixed_http_routes_and_returns_to_original_prefix_
     let headers = crate::service::user_headers::decode_user_headers(unauth.headers());
     let location =
         headers.iter().find_map(|(name, val)| (name == "location").then_some(val.as_str())).expect("location");
-    let broker_state = Url::parse(location)
+    let broker_state = url::Url::parse(location)
         .expect("url")
         .query_pairs()
         .find_map(|(k, v)| (k == "state").then(|| v.into_owned()))
@@ -513,17 +496,10 @@ async fn email_otp_protects_prefixed_http_routes_and_returns_to_original_prefix_
     // 2. Accept callback, finish login -> 302 Location: /docs/guide?p=2 + session cookie.
     let ticket = Secret::random().expect("ticket");
     {
-        let email = guard.email.as_ref().expect("email");
-        let mut flow = email.flow.lock().expect("lock");
+        let mut flow = guard.sign_in.as_ref().expect("sign-in").flow();
         let parsed_state = Secret::nonce(&broker_state).expect("nonce");
         assert_eq!(flow.awaiting_callback(&parsed_state, Instant::now()).expect("awaiting"), LoginKind::Http);
-        flow.accept_callback(
-            &parsed_state,
-            &ticket,
-            Identity { email: "dev@example.com".into(), expires_at: unix_seconds().expect("now") + 600 },
-            Instant::now(),
-        )
-        .expect("accept");
+        flow.accept_callback(&parsed_state, &ticket, user("dev@example.com"), Instant::now()).expect("accept");
     }
     let mut finish_req = request(&format!("{FINISH_PATH}?ticket={}", ticket.expose()), Method::GET, true);
     finish_req.headers_mut().insert(header::COOKIE, HeaderValue::from_str(&pending_cookie).expect("cookie"));
@@ -551,4 +527,11 @@ async fn email_otp_protects_prefixed_http_routes_and_returns_to_original_prefix_
     assert_eq!(authed_resp.status(), StatusCode::OK);
     assert_eq!(authed_resp.body().as_ref(), b"docs:/guide?p=2");
     origin_task.await.expect("origin task");
+}
+
+impl GuardedIngress {
+    /// The same guard as it stands on a tunnel that clients reach directly.
+    pub(in crate::service) fn without_worker(self) -> Self {
+        Self { front: Front::Edge, ..self }
+    }
 }

@@ -46,8 +46,10 @@ pub use flareway_relay as relay;
 pub use carrier::{CarrierConnection, CarrierDialer, TcpForwarder, TcpForwarderBuilder};
 pub use endpoints::CloudflareEndpoints;
 pub use error::{Error, Result};
+pub use flareway_auth::flow::LoginLifetime;
+pub use flareway_auth::password::{PasswordAccounts, PasswordHash};
 pub use flareway_edge::carrier::CarrierStream;
-pub use flareway_edge::service::AUDIT_TARGET;
+pub use flareway_edge::service::{AUDIT_TARGET, PasswordOptions};
 pub use health::{
     ActiveProtocol, ConnectionState, ConnectionStatus, HealthHandle, HealthMeta, HealthMode, HealthPhase,
     HealthSnapshot, HealthTracker, ProtocolSummary,

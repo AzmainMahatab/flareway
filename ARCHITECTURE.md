@@ -119,7 +119,16 @@ See [ADR 007](docs/adr/007-credential-lifecycle.md) for the state and recovery b
 
 ## Optional authentication
 
-`GuardedIngress` composes an inner ingress with relay provenance and optional email OTP. Readiness is public;
+`GuardedIngress` composes an inner ingress with what stands in front of it (`Front`) and an optional `SignIn`:
+
+- `Front::Relay`: a Worker checks carrier credentials and proves itself with the relay secret.
+- `Front::Edge`: a quick tunnel, where nothing but Cloudflare's edge is in front, so the guard verifies carrier tokens.
+
+`SignIn` owns the login paths and combines password (`password_login`) and email OTP; both end in the same session or CLI
+code. `flareway-auth::password` holds the hashes, accounts and the guessing limit without IO. Hashing runs on blocking
+threads. See [ADR 019](docs/adr/019-password-login.md).
+
+Behind a relay, readiness is public;
 only the exact broker callback accepts direct requests without the relay proof. HTTP sign-in and finish are
 connector services; actual TCP routes bypass email login while retaining the Worker SSH gate.
 

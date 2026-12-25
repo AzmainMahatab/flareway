@@ -1,7 +1,7 @@
 use cookie::{Cookie, SameSite};
 use http::{HeaderMap, HeaderValue, header};
 
-use crate::{AuthError, FINISH_PATH, PENDING_COOKIE_PREFIX, SESSION_COOKIE, Secret};
+use crate::{AUTH_PATH_PREFIX, AuthError, PENDING_COOKIE_PREFIX, SESSION_COOKIE, Secret};
 
 #[must_use]
 pub fn pending_name(state: &Secret) -> String {
@@ -10,17 +10,22 @@ pub fn pending_name(state: &Secret) -> String {
 
 #[must_use]
 pub fn pending_cookie(state: &Secret, binding: &Secret, lifetime: u64) -> String {
-    secure_cookie(pending_name(state), binding.expose(), FINISH_PATH, lifetime)
+    secure_cookie(pending_name(state), binding.expose(), AUTH_PATH_PREFIX, lifetime)
 }
 
 #[must_use]
 pub fn clear_pending(state: &Secret) -> String {
-    secure_cookie(pending_name(state), "", FINISH_PATH, 0)
+    secure_cookie(pending_name(state), "", AUTH_PATH_PREFIX, 0)
 }
 
 #[must_use]
 pub fn session_cookie(session: &Secret, lifetime: u64) -> String {
     secure_cookie(SESSION_COOKIE.to_owned(), session.expose(), "/", lifetime)
+}
+
+#[must_use]
+pub fn clear_session() -> String {
+    secure_cookie(SESSION_COOKIE.to_owned(), "", "/", 0)
 }
 
 fn secure_cookie(name: String, value: &str, path: &'static str, lifetime: u64) -> String {
@@ -30,7 +35,7 @@ fn secure_cookie(name: String, value: &str, path: &'static str, lifetime: u64) -
         .http_only(true)
         .same_site(SameSite::Lax)
         .max_age(cookie::time::Duration::seconds(
-            i64::try_from(lifetime).expect("invariant: cookie lifetimes are bounded to four hours"),
+            i64::try_from(lifetime).expect("invariant: cookie lifetimes are bounded to 30 days"),
         ))
         .build()
         .to_string()

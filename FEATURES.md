@@ -61,12 +61,17 @@
 - **Graceful stop:** Ctrl-C unregisters every connection and drains in-flight requests for up to 30 s.
 - **Persistent state:** atomic credential and deployment-state replacement, isolated per account and Worker name,
   with an OS lock preventing simultaneous owners. Missing state provisions a tunnel; malformed state is an error.
+- **Password login:** `--auth-password-file` on `serve` and `quick` puts every route behind accounts with Argon2id hashes,
+  on every backend and without an outside login service. The login form is on the tunnel's own address, so password
+  managers can fill it in; `flareway login` works for SSH and TCP routes. Guessing is slowed per client address.
+  `--auth-basic` admits WebDAV clients, `--login-lifetime` sets how long a login lasts, and `flareway auth hash-password`
+  creates the accounts. In the library: `password` and `login_lifetime` on both tunnel builders.
 - **Email OTP:** `serve --allow-email RULE` protects HTTP and carrier routes (`--ssh`, `--tcp`) through
   Cloudflare's quick-tunnel broker; optional `--allow-tcp-email RULE` overrides SSH/`--tcp` rules or leaves HTTP
   public. Exact addresses and exact-domain wildcards are supported. Web login tickets are browser-bound and single-use;
   CLI `flareway login`, `flareway logout`, `forward --login`, `proxy --login` and `ssh add --login` run an RFC 7636 `S256`
   PKCE loopback exchange to mint and privately cache short-lived Ed25519 capability tokens (`4h`), reused cleanly
-  by no-flag runs and bypassable with `--no-auth` or `--no-browser`. Sessions and OTP tokens last four hours;
+  by no-flag runs and bypassable with `--no-auth` or `--no-browser`. Sessions and OTP tokens last four hours by default;
   connector restart rotates the ephemeral OTP issuer key and invalidates issued OTP tokens.
   Authentication headers and cookies are removed before forwarding to HTTP.
 - **TCP and SSH shared secrets and scoped access policies:** `--tcp-secret-file` (`TCP_SECRET`) gates both

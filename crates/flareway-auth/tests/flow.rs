@@ -1,8 +1,9 @@
 use std::time::{Duration, Instant};
 
-use flareway_auth::broker::Identity;
 use flareway_auth::carrier::CarrierScope;
-use flareway_auth::flow::{CliGrant, Finished, Flow, LoginKind, PENDING_TTL, SESSION_TTL, TICKET_TTL};
+use flareway_auth::flow::{
+    CliGrant, Finished, Flow, LoginKind, LoginLifetime, LoginMethod, PENDING_TTL, SESSION_TTL, SignedIn, TICKET_TTL,
+};
 use flareway_auth::pkce::{CLI_CODE_TTL, CliLoginRequest, CodeVerifier};
 use flareway_auth::{AuthError, Secret};
 
@@ -16,15 +17,15 @@ struct Login {
     ticket: Secret,
 }
 
-fn identity(expires_at: u64) -> Identity {
-    Identity { email: "dev@example.com".into(), expires_at }
+fn user() -> SignedIn {
+    SignedIn { subject: "dev@example.com".parse().expect("subject"), method: LoginMethod::Email }
 }
 
-fn login(flow: &mut Flow, now: Instant, identity_exp: u64) -> Login {
+fn login(flow: &mut Flow, now: Instant) -> Login {
     let login = Login { state: secret(), browser: secret(), ticket: secret() };
     flow.begin("/project?q=%2F".parse().expect("path"), &login.state, login.browser.clone(), now).expect("begin");
     assert_eq!(flow.awaiting_callback(&login.state, now).expect("awaiting"), LoginKind::Http);
-    flow.accept_callback(&login.state, &login.ticket, identity(identity_exp), now).expect("callback");
+    flow.accept_callback(&login.state, &login.ticket, user(), now).expect("callback");
     login
 }
 
@@ -32,7 +33,7 @@ fn login(flow: &mut Flow, now: Instant, identity_exp: u64) -> Login {
 fn wrong_browser_cannot_consume_a_ticket_and_success_is_single_use() {
     let now = Instant::now();
     let mut flow = Flow::default();
-    let login = login(&mut flow, now, 10_000);
+    let login = login(&mut flow, now);
     assert!(matches!(flow.finish(&login.ticket, secret().expose(), &secret(), now, 100), Err(AuthError::Browser)));
     assert!(flow.awaiting_callback(&login.state, now).is_err());
     let session = secret();
@@ -44,15 +45,15 @@ fn wrong_browser_cannot_consume_a_ticket_and_success_is_single_use() {
     assert_eq!(lifetime, SESSION_TTL.as_secs());
     assert!(flow.authenticated(session.expose(), now));
     assert!(flow.finish(&login.ticket, login.browser.expose(), &secret(), now, 100).is_err());
-    assert!(flow.accept_callback(&login.state, &secret(), identity(10_000), now).is_err());
+    assert!(flow.accept_callback(&login.state, &secret(), user(), now).is_err());
 }
 
 #[test]
 fn parallel_logins_have_independent_browser_bindings() {
     let now = Instant::now();
     let mut flow = Flow::default();
-    let first = login(&mut flow, now, 10_000);
-    let second = login(&mut flow, now, 10_000);
+    let first = login(&mut flow, now);
+    let second = login(&mut flow, now);
     assert!(matches!(
         flow.finish(&first.ticket, second.browser.expose(), &secret(), now, 100),
         Err(AuthError::Browser)
@@ -62,20 +63,20 @@ fn parallel_logins_have_independent_browser_bindings() {
 }
 
 #[test]
-fn session_lifetime_uses_full_four_hours_even_with_short_broker_identity() {
+fn sessions_last_four_hours_unless_configured() {
     let now = Instant::now();
-    // Why: Cloudflare's broker currently issues ~5 s identity_exp values (cloudflare/cloudflared#1752);
-    // once verified at callback, local sessions last SESSION_TTL regardless of identity_exp.
-    for identity_exp in [105, 130, 100_000] {
-        let mut flow = Flow::default();
-        let login = login(&mut flow, now, identity_exp);
+    let week = Duration::from_hours(7 * 24);
+    for (mut flow, expected) in
+        [(Flow::default(), Duration::from_hours(4)), (Flow::new(LoginLifetime::new(week).expect("lifetime")), week)]
+    {
+        let login = login(&mut flow, now);
         let session = secret();
         let Finished::Http { lifetime, .. } =
             flow.finish(&login.ticket, login.browser.expose(), &session, now, 100).expect("finish")
         else {
             panic!("expected Finished::Http");
         };
-        assert_eq!(lifetime, SESSION_TTL.as_secs());
+        assert_eq!(lifetime, expected.as_secs());
         assert!(flow.authenticated(session.expose(), now + Duration::from_secs(lifetime - 1)));
         assert!(!flow.authenticated(session.expose(), now + Duration::from_secs(lifetime)));
         flow.expire(now + Duration::from_secs(lifetime));
@@ -93,7 +94,7 @@ fn pending_and_ticket_expiry_are_strict_boundaries() {
         (now + PENDING_TTL).checked_sub(Duration::from_secs(1)).expect("pending lifetime exceeds one second");
     assert!(flow.awaiting_callback(&state, just_before_expiry).is_ok());
     assert!(flow.awaiting_callback(&state, now + PENDING_TTL).is_err());
-    let login = login(&mut flow, now, 105);
+    let login = login(&mut flow, now);
     assert!(flow.finish_state(&login.ticket, now + TICKET_TTL).is_err());
     assert!(flow.finish(&login.ticket, login.browser.expose(), &secret(), now + TICKET_TTL, 160).is_err());
     flow.expire(now + PENDING_TTL);
@@ -118,7 +119,7 @@ fn pruning_keeps_live_entries_and_drops_each_entry_at_its_deadline() {
     let t0 = Instant::now();
     let second = Duration::from_secs(1);
     let mut flow = Flow::default();
-    let early = login(&mut flow, t0, 100_000);
+    let early = login(&mut flow, t0);
     flow.expire(t0 + TICKET_TTL.checked_sub(second).expect("ticket lifetime exceeds one second"));
     assert!(flow.finish_state(&early.ticket, t0).is_ok(), "a live ticket survives pruning");
     flow.expire(t0 + TICKET_TTL);
@@ -130,12 +131,12 @@ fn pruning_keeps_live_entries_and_drops_each_entry_at_its_deadline() {
     let ticket = secret();
     let late = t0 + PENDING_TTL.checked_sub(Duration::from_secs(30)).expect("login lifetime exceeds 30 s");
     flow.begin("/".parse().expect("path"), &state, secret(), t0).expect("begin");
-    flow.accept_callback(&state, &ticket, identity(100_000), late).expect("callback");
+    flow.accept_callback(&state, &ticket, user(), late).expect("callback");
     flow.expire(t0 + PENDING_TTL);
     assert!(matches!(flow.finish_state(&ticket, late), Err(AuthError::Ticket)));
 
     let mut flow = Flow::default();
-    let login = login(&mut flow, t0, 130);
+    let login = login(&mut flow, t0);
     let session = secret();
     let Finished::Http { lifetime, .. } =
         flow.finish(&login.ticket, login.browser.expose(), &session, t0, 100).expect("finish")
@@ -187,7 +188,7 @@ fn cli_pkce_flow_issues_single_use_code_rejects_wrong_verifier_and_creates_no_ht
     )
     .expect("begin_cli");
     assert_eq!(flow.awaiting_callback(&state, t0).expect("kind"), LoginKind::Cli);
-    flow.accept_callback(&state, &ticket, identity(unix_now + 20_000), t0).expect("callback");
+    flow.accept_callback(&state, &ticket, user(), t0).expect("callback");
 
     let Finished::Cli { loopback_port, cli_state: finished_cli_state, code, lifetime, .. } =
         flow.finish(&ticket, browser.expose(), &code_secret, t0, unix_now).expect("finish cli")
@@ -220,16 +221,12 @@ fn cli_pkce_flow_issues_single_use_code_rejects_wrong_verifier_and_creates_no_ht
         t0,
     )
     .expect("begin_cli 2");
-    flow.accept_callback(&state2, &ticket2, identity(unix_now + 5), t0).expect("callback 2");
+    flow.accept_callback(&state2, &ticket2, user(), t0).expect("callback 2");
     flow.finish(&ticket2, browser2.expose(), &code2, t0, unix_now).expect("finish 2");
     let grant = flow.exchange_cli_code(&code2, &verifier, t0, unix_now).expect("exchange");
     assert_eq!(
         grant,
-        CliGrant {
-            email: "dev@example.com".into(),
-            scope: CarrierScope::All,
-            expires_at: unix_now + SESSION_TTL.as_secs(),
-        }
+        CliGrant { user: user(), scope: CarrierScope::All, expires_at: unix_now + SESSION_TTL.as_secs() }
     );
     assert!(flow.exchange_cli_code(&code2, &verifier, t0, unix_now).is_err());
 
@@ -250,10 +247,31 @@ fn cli_pkce_flow_issues_single_use_code_rejects_wrong_verifier_and_creates_no_ht
         t0,
     )
     .expect("begin_cli 3");
-    flow.accept_callback(&state3, &ticket3, identity(unix_now + 600), t0).expect("callback 3");
+    flow.accept_callback(&state3, &ticket3, user(), t0).expect("callback 3");
     flow.finish(&ticket3, browser3.expose(), &code3, t0, unix_now).expect("finish 3");
     assert!(matches!(
         flow.exchange_cli_code(&code3, &verifier, t0 + CLI_CODE_TTL, unix_now + 60),
         Err(AuthError::Ticket)
     ));
+}
+
+#[test]
+fn a_verified_user_completes_a_login_once_and_only_in_the_browser_that_began_it() {
+    let now = Instant::now();
+    let mut flow = Flow::default();
+    let (state, browser, session) = (secret(), secret(), secret());
+    flow.begin("/files".parse().expect("path"), &state, browser.clone(), now).expect("begin");
+    let mut complete = |browser: &str, issued: &Secret| flow.complete(state.clone(), browser, user(), issued, now, 100);
+    assert!(matches!(complete(secret().expose(), &secret()), Err(AuthError::Browser)));
+    let Finished::Http { return_path, .. } = complete(browser.expose(), &session).expect("complete") else {
+        panic!("expected Finished::Http");
+    };
+    assert_eq!(return_path.as_str(), "/files");
+    assert!(matches!(complete(browser.expose(), &secret()), Err(AuthError::Pending)));
+
+    assert!(flow.authenticated(session.expose(), now));
+    flow.end_session("not a session");
+    assert!(flow.authenticated(session.expose(), now));
+    flow.end_session(session.expose());
+    assert!(!flow.authenticated(session.expose(), now));
 }

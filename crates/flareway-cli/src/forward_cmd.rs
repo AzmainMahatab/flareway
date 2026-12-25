@@ -46,7 +46,7 @@ async fn run_command(args: ForwardArgs, shutdown: CancellationToken) -> anyhow::
     let e2e = resolve_e2e_target(&url, args.e2e_pubkey, args.e2e_pubkey_file.as_deref())?;
     let mode = args.auth.resolve()?;
     let provider = CarrierAuthProvider::from_state_dir(&url, mode, !args.no_browser)?;
-    // Why: complete any interactive browser Email OTP sign-in before binding/announcing so TCP clients do not time out.
+    // Why: complete any interactive browser sign-in before binding/announcing so TCP clients do not time out.
     let _ = provider.initial_auth(shutdown.clone()).await?;
     let client = CarrierClient::new(CarrierAuth::None);
 
