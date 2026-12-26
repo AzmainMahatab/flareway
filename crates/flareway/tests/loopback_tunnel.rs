@@ -257,6 +257,9 @@ async fn account_api() -> url::Url {
             let body = format!(r#"{{"success":true,"errors":[],"result":{result}}}"#);
             let reply = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
             stream.write_all(reply.as_bytes()).await.expect("reply");
+            // Why: the side that closes first blocks its port pair for a while. Windows may give the client's next
+            // connection the same port, and that connection then hangs.
+            let _ = stream.read(&mut [0]).await;
         }
     });
     format!("http://{address}").parse().expect("URL")

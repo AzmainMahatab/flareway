@@ -189,6 +189,9 @@ mod tests {
                     body.len()
                 );
                 stream.write_all(response.as_bytes()).await.expect("reply");
+                // Why: the side that closes first blocks its port pair for a while. Windows may give the client's next
+                // connection the same port, and that connection then hangs.
+                let _ = stream.read(&mut [0]).await;
             }
         }
         lines

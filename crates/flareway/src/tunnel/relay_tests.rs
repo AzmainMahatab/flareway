@@ -17,8 +17,11 @@ use super::*;
 // Why: everything here is loopback IO that finishes in milliseconds; reaching this means a hang.
 const DEADLINE: Duration = Duration::from_secs(20);
 
-async fn bounded<T>(work: impl Future<Output = T>) -> T {
-    tokio::time::timeout(DEADLINE, work).await.expect("finished before the deadline")
+/// Awaits `work`, or fails naming the line that waited.
+#[track_caller]
+fn bounded<T>(work: impl Future<Output = T>) -> impl Future<Output = T> {
+    let caller = std::panic::Location::caller();
+    async move { tokio::time::timeout(DEADLINE, work).await.unwrap_or_else(|_| panic!("{caller} waited too long")) }
 }
 
 /// The bindings of one uploaded Worker version.
@@ -149,8 +152,10 @@ impl Api {
         Self { relay: Relay::new(api), uploads, switches, _server: AbortOnDropHandle::new(server) }
     }
 
-    async fn upload(&mut self) -> Upload {
-        bounded(self.uploads.recv()).await.expect("server runs")
+    #[track_caller]
+    fn upload(&mut self) -> impl Future<Output = Upload> {
+        let upload = bounded(self.uploads.recv());
+        async { upload.await.expect("server runs") }
     }
 
     fn assert_no_upload(&mut self) {
@@ -186,74 +191,82 @@ async fn serve_api(listener: TcpListener, switches: Arc<ApiSwitches>, seen: mpsc
         let (mut stream, _) = listener.accept().await.expect("accept");
         let (switches, seen) = (Arc::clone(&switches), seen.clone());
         tokio::spawn(async move {
-            let (line, body) = read_request(&mut stream).await;
-            let ok = |result: &str| (200, format!(r#"{{"success":true,"errors":[],"result":{result}}}"#));
-            let deleted_tunnel = line
-                .strip_prefix("DELETE /accounts/acct/cfd_tunnel/")
-                .and_then(|rest| rest.strip_suffix("?cascade=true HTTP/1.1"))
-                .map(|id| id.parse::<Uuid>().expect("tunnel ID"));
-            let dns = switches.dns.lock().expect("lock").answer(&line, &body);
-            let (status, reply) = match line.as_str() {
-                _ if dns.is_some() => ok(&dns.expect("checked").to_string()),
-                "GET /accounts/acct/workers/subdomain HTTP/1.1" => ok(r#"{"subdomain":"alice"}"#),
-                "GET /accounts/acct/workers/workers/box HTTP/1.1" => ok(r#"{"name":"box","tags":["flareway"]}"#),
-                "GET /accounts/acct/connectivity/directory/services?per_page=1 HTTP/1.1" => {
-                    if switches.forbid_vpc.load(Ordering::SeqCst) {
-                        (403, r#"{"success":false,"errors":[{"code":10000,"message":"denied"}],"result":null}"#.into())
-                    } else {
-                        ok("[]")
+            // Why kept open: a server that closes first blocks the port pair for a while. Windows may give the client's
+            // next connection the same port, and that connection then hangs.
+            while let Some((line, body)) = read_request(&mut stream).await {
+                let ok = |result: &str| (200, format!(r#"{{"success":true,"errors":[],"result":{result}}}"#));
+                let deleted_tunnel = line
+                    .strip_prefix("DELETE /accounts/acct/cfd_tunnel/")
+                    .and_then(|rest| rest.strip_suffix("?cascade=true HTTP/1.1"))
+                    .map(|id| id.parse::<Uuid>().expect("tunnel ID"));
+                let dns = switches.dns.lock().expect("lock").answer(&line, &body);
+                let (status, reply) = match line.as_str() {
+                    _ if dns.is_some() => ok(&dns.expect("checked").to_string()),
+                    "GET /accounts/acct/workers/subdomain HTTP/1.1" => ok(r#"{"subdomain":"alice"}"#),
+                    "GET /accounts/acct/workers/workers/box HTTP/1.1" => ok(r#"{"name":"box","tags":["flareway"]}"#),
+                    "GET /accounts/acct/connectivity/directory/services?per_page=1 HTTP/1.1" => {
+                        if switches.forbid_vpc.load(Ordering::SeqCst) {
+                            (
+                                403,
+                                r#"{"success":false,"errors":[{"code":10000,"message":"denied"}],"result":null}"#
+                                    .into(),
+                            )
+                        } else {
+                            ok("[]")
+                        }
                     }
-                }
-                "GET /accounts/acct/cfd_tunnel?name=flareway-box&is_deleted=false HTTP/1.1" => {
-                    let account = switches.account.lock().expect("lock");
-                    let listed = account.present.iter().map(|id| serde_json::json!({"id": id, "name": "flareway-box"}));
-                    ok(&Value::from_iter(listed).to_string())
-                }
-                "POST /accounts/acct/cfd_tunnel HTTP/1.1" => {
-                    let asked: Value = serde_json::from_str(&body).expect("JSON");
-                    assert_eq!((&asked["name"], &asked["config_src"]), (&"flareway-box".into(), &"local".into()));
-                    let id = switches.account.lock().expect("lock").create();
-                    let created = serde_json::json!({"id": id, "name": "flareway-box", "account_tag": id.to_string()});
-                    ok(&created.to_string())
-                }
-                _ if deleted_tunnel.is_some() => {
-                    let mut account = switches.account.lock().expect("lock");
-                    let before = account.present.len();
-                    account.present.retain(|id| Some(*id) != deleted_tunnel);
-                    assert_eq!(account.present.len() + 1, before, "deleted an unknown tunnel");
-                    ok("null")
-                }
-                "POST /accounts/acct/workers/scripts/box/versions HTTP/1.1" => {
-                    let start = body.find(r#"{"main_module""#).expect("metadata part");
-                    let metadata = serde_json::Deserializer::from_str(&body[start..]).into_iter().next();
-                    let upload = Upload(metadata.expect("metadata").expect("JSON"));
-                    let refused = switches.refuse_uploads.load(Ordering::SeqCst)
-                        || (upload.bound_tunnel().is_some() && switches.refuse_tunnel_bindings.load(Ordering::SeqCst));
-                    // The test may have ended with an upload still in flight.
-                    let _ = seen.send(upload);
-                    switches.answers.acquire().await.expect("open").forget();
-                    if refused {
-                        (400, r#"{"success":false,"errors":[{"code":1,"message":"refused"}],"result":null}"#.into())
-                    } else {
-                        ok(r#"{"id":"00000000-0000-0000-0000-000000000009"}"#)
+                    "GET /accounts/acct/cfd_tunnel?name=flareway-box&is_deleted=false HTTP/1.1" => {
+                        let account = switches.account.lock().expect("lock");
+                        let listed =
+                            account.present.iter().map(|id| serde_json::json!({"id": id, "name": "flareway-box"}));
+                        ok(&Value::from_iter(listed).to_string())
                     }
-                }
-                "POST /accounts/acct/workers/scripts/box/deployments HTTP/1.1"
-                | "POST /accounts/acct/workers/scripts/box/subdomain HTTP/1.1" => ok("null"),
-                other => panic!("unexpected request: {other}"),
-            };
-            let reply = format!(
-                "HTTP/1.1 {status} Reply\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
-                reply.len()
-            );
-            // The client may have cancelled its request.
-            let _ = stream.write_all(reply.as_bytes()).await;
+                    "POST /accounts/acct/cfd_tunnel HTTP/1.1" => {
+                        let asked: Value = serde_json::from_str(&body).expect("JSON");
+                        assert_eq!((&asked["name"], &asked["config_src"]), (&"flareway-box".into(), &"local".into()));
+                        let id = switches.account.lock().expect("lock").create();
+                        let created =
+                            serde_json::json!({"id": id, "name": "flareway-box", "account_tag": id.to_string()});
+                        ok(&created.to_string())
+                    }
+                    _ if deleted_tunnel.is_some() => {
+                        let mut account = switches.account.lock().expect("lock");
+                        let before = account.present.len();
+                        account.present.retain(|id| Some(*id) != deleted_tunnel);
+                        assert_eq!(account.present.len() + 1, before, "deleted an unknown tunnel");
+                        ok("null")
+                    }
+                    "POST /accounts/acct/workers/scripts/box/versions HTTP/1.1" => {
+                        let start = body.find(r#"{"main_module""#).expect("metadata part");
+                        let metadata = serde_json::Deserializer::from_str(&body[start..]).into_iter().next();
+                        let upload = Upload(metadata.expect("metadata").expect("JSON"));
+                        let refused = switches.refuse_uploads.load(Ordering::SeqCst)
+                            || (upload.bound_tunnel().is_some()
+                                && switches.refuse_tunnel_bindings.load(Ordering::SeqCst));
+                        // The test may have ended with an upload still in flight.
+                        let _ = seen.send(upload);
+                        switches.answers.acquire().await.expect("open").forget();
+                        if refused {
+                            (400, r#"{"success":false,"errors":[{"code":1,"message":"refused"}],"result":null}"#.into())
+                        } else {
+                            ok(r#"{"id":"00000000-0000-0000-0000-000000000009"}"#)
+                        }
+                    }
+                    "POST /accounts/acct/workers/scripts/box/deployments HTTP/1.1"
+                    | "POST /accounts/acct/workers/scripts/box/subdomain HTTP/1.1" => ok("null"),
+                    other => panic!("unexpected request: {other}"),
+                };
+                let reply = format!("HTTP/1.1 {status} Reply\r\ncontent-length: {}\r\n\r\n{reply}", reply.len());
+                // The client may have cancelled its request.
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
         });
     }
 }
 
-async fn read_request(stream: &mut TcpStream) -> (String, String) {
-    let mut head = Vec::new();
+/// The next request line and body, or `None` once the client closed the connection.
+async fn read_request(stream: &mut TcpStream) -> Option<(String, String)> {
+    let mut head = vec![stream.read_u8().await.ok()?];
     while !head.ends_with(b"\r\n\r\n") {
         head.push(stream.read_u8().await.expect("request head"));
     }
@@ -265,7 +278,7 @@ async fn read_request(stream: &mut TcpStream) -> (String, String) {
         .map_or(0, |(_, value)| value.parse().expect("length"));
     let mut body = vec![0; length];
     stream.read_exact(&mut body).await.expect("body");
-    (head.lines().next().expect("request line").to_owned(), String::from_utf8(body).expect("text parts"))
+    Some((head.lines().next().expect("request line").to_owned(), String::from_utf8(body).expect("text parts")))
 }
 
 /// One tunnel lifetime as the edge sees it.
@@ -371,8 +384,10 @@ impl Edge {
         (network, Self { sessions, provisioned })
     }
 
-    async fn session(&mut self) -> EdgeSession {
-        bounded(self.sessions.recv()).await.expect("supervisor runs")
+    #[track_caller]
+    fn session(&mut self) -> impl Future<Output = EdgeSession> {
+        let session = bounded(self.sessions.recv());
+        async { session.await.expect("supervisor runs") }
     }
 
     fn provisioned(&self) -> Vec<AuthMode> {
