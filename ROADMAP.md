@@ -58,7 +58,7 @@ Pre-itemized build history (phases 0–8) lives in [completed phases](docs/roadm
   - [x] R48a SSH and TCP — `ssh`, `scp` and TCP forwards work through `serve --backend do-relay` with the same credentials and encryption as elsewhere, and copies of any size survive dropped connections [details](docs/roadmap/R48.md#r48a-ssh-and-tcp)
   - [x] R48b HTTP and sign-in — HTTP routes, WebSockets, server-sent events and password and passkey login work through `do-relay` [details](docs/roadmap/R48.md#r48b-http-and-sign-in)
   - [x] R48c Automatic choice — `--backend auto` serves over port 443 when port 7844 cannot be reached, and says so [details](docs/roadmap/R48.md#r48c-automatic-choice)
-- [ ] R50 Gaps an embedding app meets — endpoints for the Worker and zone cleanup calls, a list of `zone` tunnels and records, `tunnel` in every audit event, withdrawing a passkey invitation, and telling which backend `auto` chose [details](docs/roadmap/R50.md#r50-gaps-an-embedding-app-meets)
+- [ ] R50 Gaps an embedding app meets — endpoints for the Worker and zone cleanup calls, a list of `zone` tunnels and records, `tunnel` in every audit event, withdrawing a passkey invitation, telling which backend `auto` chose, a grace period that can be set, and ending a connection when its token ends [details](docs/roadmap/R50.md#r50-gaps-an-embedding-app-meets)
 
 ## Reliability
 
