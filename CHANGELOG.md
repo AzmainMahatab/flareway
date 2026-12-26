@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
 ### Added
 
 - `flareway serve --backend do-relay` carries web pages, SSH and TCP over port 443 through a Durable Object, for networks that block port 7844. `--backend auto` picks it at the start on such a network. SSH and TCP sessions survive dropped connections. In the library: `RelayBackend::DurableObject`. SSH and TCP clients need this version of flareway.

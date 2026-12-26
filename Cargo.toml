@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/flareway", "crates/flareway-auth", "crates/flareway-cli", "crates/flareway-edge", "crates/flareway-link", "crates/flareway-proto", "crates/flareway-protocol", "crates/flareway-relay"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MPL-2.0"
 publish = false

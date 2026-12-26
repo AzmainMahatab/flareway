@@ -104,4 +104,4 @@
 
 ## Planned
 
-See [ROADMAP.md](ROADMAP.md) for the full list. All planned v0.1.0 items are complete; `[?] R8` remains parked pending reproduction evidence.
+See [ROADMAP.md](ROADMAP.md) for the full list. Everything planned for v0.2.0 is built. Two items stay open: a check of password login with a real password manager (R45), and a relay error that could not be reproduced (R8).

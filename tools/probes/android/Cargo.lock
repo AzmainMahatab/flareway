@@ -828,7 +828,7 @@ checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "flareway"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "backon",
  "flareway-auth",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "flareway-auth"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "flareway-edge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "flareway-link"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "backon",
  "bytes",
@@ -947,14 +947,14 @@ dependencies = [
 
 [[package]]
 name = "flareway-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "capnp",
 ]
 
 [[package]]
 name = "flareway-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "flareway-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "flareway-auth",
