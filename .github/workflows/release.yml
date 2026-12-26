@@ -31,6 +31,7 @@ jobs:
     outputs:
       tag: ${{ steps.version_output.outputs.tag }}
       changelog: ${{ steps.version_output.outputs.changelog }}
+      published: ${{ steps.published.outputs.published }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
@@ -58,6 +59,21 @@ jobs:
           elif git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
             echo "::error::$TAG is already released; bump the version in Cargo.toml first."
             exit 1
+          fi
+
+      # Publishing a draft creates its tag, which starts this workflow again. The release is complete and immutable by
+      # then, so nothing is left to build.
+      - name: Look for a Published Release
+        id: published
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ steps.declared.outputs.version }}
+        run: |
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft | not) | .tag_name')
+          if grep -qxF "$TAG" <<< "$releases"; then
+            echo "::notice::$TAG is already published; nothing to build."
+            echo "published=true" >> "$GITHUB_OUTPUT"
           fi
 
       # The exact version is passed in (`custom_tag`), so the action only tags and writes the
@@ -106,6 +122,7 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     needs: version
+    if: needs.version.outputs.published != 'true'
     runs-on: ${{ matrix.os }}
     # Why: release LTO and AWS-LC compilation take longer than the ordinary workspace gate.
     timeout-minutes: 45

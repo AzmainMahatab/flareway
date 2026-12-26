@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Why: this is the source revision reviewed for Release 2026.12.0.
-  CLOUDFLARED_BASELINE: ecafefe385e764c94cc408ee00be7d94a2d2edca
+  # Why: this is the source revision reviewed for Release 2026.12.2.
+  CLOUDFLARED_BASELINE: 00b084f2a66c8035b0028b416c57b784f5a5bd08
 
 jobs:
   drift:

@@ -15,7 +15,7 @@ Rust `1.100.1` is pinned in `rust-toolchain.toml`; Cargo checks and release buil
 
 ## Upstream drift
 
-The baseline is cloudflared `ecafefe385e764c94cc408ee00be7d94a2d2edca` (Release `2026.12.0`).
+The baseline is cloudflared `00b084f2a66c8035b0028b416c57b784f5a5bd08` (Release `2026.12.2`).
 Watched sources cover registration/control, HTTP/2 headers, QUIC selection/framing/half-close, feature flags,
 discovery, embedded Cloudflare roots, Cap'n Proto schemas, configuration RPC and quick-tunnel broker authentication.
 Entire protocol/broker directories are included where new files could affect the contract.
@@ -49,6 +49,7 @@ The `smoke` stage unpacks every archive on a runner matching its own OS and CPU 
 
 ## Verification status
 
+- **R49 (v0.2.0):** Draft run `51877525375` built and smoke-tested all 5 targets. The draft's archives passed the checksum, provenance and live checks, and that same draft was published as immutable [`v0.2.0`](https://github.com/AzmainMahatab/flareway/releases/tag/v0.2.0) ([R49](roadmap/R49.md#r49-publish-v020)).
 - **R2 & R3 (`review/status-roadmap`):** Earlier hosted `release-builds.yml` run `45063538097` verified Linux/Windows/macOS CI and all 4 initial release archives (`pt_interp=False`, `dt_needed=0`, SHA-256 checksums, `flareway.exe --version`); `Live Cloudflare edge` (`39714637828`, `43873069305`) and `Cloudflared drift` (`45065801612` passing; `41445976626`/`42621602663`/`43870621972` failing on drift) are also proven.
 - **R28 (`trusted-repo` baseline on `main`):** Local `normalize_eol.py`, `trusted-repo` `verify.ts --release-ready`, `cargo deny --locked check`, Rust `1.100.0` workspace gates (`146 passed; 0 failed; 5 ignored`), Bun tests (`7 pass`), Ruff, actionlint and local Windows `--release` `smoke-release.ps1` passed; hosted CI run `45068099147` (`aaa8ad9`) passed all 8 jobs including `Formatting`, `Advisories, Licences & Sources`, `Python and workflow lint`, `Worker runtime`, `ubuntu-24.04`, `macos-15`, `windows-11-arm`, and `windows-latest` ([R28](roadmap/R28.md#r28-adopt-trusted-repo-baseline)).
 - **R10 (Linux & macOS live runtime verification):** Hosted `Live Cloudflare edge` run `46243554631` (`include_relay=true`, `protocol=quic`, commit `dc826a9`) passed all 4/4 jobs across `ubuntu-24.04` and `macos-15` (`Live Edge & Quick` and `Live Relay Serve`), proving live `serve`, `quick`, `proxy`, SSH/SFTP, managed OpenSSH aliases, QUIC/HTTP/2 fallback, and `cleanup` on both platforms ([R10](roadmap/R10.md#r10-linux-and-macos-runtime-verification)).
