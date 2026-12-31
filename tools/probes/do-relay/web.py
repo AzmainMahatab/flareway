@@ -33,8 +33,7 @@ sys.path.insert(0, str(ROOT / "tools/probes/vpc"))
 from cf import Account
 
 HEAD, DATA, END, RESET, CREDIT, TEXT, BINARY, CLOSE = range(1, 9)
-SCRIPTS = ROOT / "crates/flareway-relay/src"
-MODULES = ("relay.js", "hub.js", "web.js", "shared.js")
+SCRIPT = ROOT / "crates/flareway-relay/dist/relay.js"
 KIB = 1024
 MIB = KIB * KIB
 CHUNK = 64 * KIB
@@ -150,13 +149,10 @@ def deploy(account: Account, name: str, secret: str) -> str:
         ],
         "migrations": {"new_tag": "v1", "new_sqlite_classes": ["Hub"]},
     }
-    files = {"metadata": (None, json.dumps(metadata), "application/json")}
-    for module in MODULES:
-        files[module] = (
-            module,
-            (SCRIPTS / module).read_bytes(),
-            "application/javascript+module",
-        )
+    files = {
+        "metadata": (None, json.dumps(metadata), "application/json"),
+        "relay.js": ("relay.js", SCRIPT.read_bytes(), "application/javascript+module"),
+    }
     _ = account.call("PUT", f"workers/scripts/{name}", files=files).result
     _ = account.call(
         "POST", f"workers/scripts/{name}/subdomain", json={"enabled": True}

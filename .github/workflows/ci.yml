@@ -168,14 +168,11 @@ jobs:
         run: cargo clippy --locked --target "$ANDROID_TARGET" -- -D warnings
 
   worker:
-    name: Worker runtime
+    name: TypeScript and Worker runtime
     if: github.event_name == 'pull_request' || github.actor == github.repository_owner
     runs-on: ubuntu-24.04
     # Why: these runtime tests are small; include time to download Bun and workerd.
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: crates/flareway-relay
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
@@ -187,11 +184,11 @@ jobs:
         with:
           bun-version: 1.5.0
 
-      - name: Install locked runtime dependencies
+      - name: Install locked dependencies
         run: bun install --frozen-lockfile
 
-      - name: Run Worker tests
-        run: bun test
+      - name: Check types, style and bundles, and run the Worker tests
+        run: bun run verify
 
   tooling:
     name: Python and workflow lint

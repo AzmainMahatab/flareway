@@ -15,38 +15,8 @@ input,button{box-sizing:border-box;width:100%;font:inherit;padding:.6rem;margin-
 border-radius:.4rem}button{border-color:transparent;background:#1a5fb4;color:#fff;cursor:pointer}\
 [role=alert]{border-left:.25rem solid #c01c28;padding-left:.75rem}";
 
-/// Asks the browser for a passkey and submits its answer as a normal form.
-///
-/// Why it converts the values itself: some password managers answer with objects that lack the standard `toJSON`.
-const PASSKEY_SCRIPT: &str = r#"
-const form = document.getElementById("passkey"), problem = document.getElementById("problem");
-const bytes = text => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
-const text = buffer => btoa(Array.from(new Uint8Array(buffer), byte => String.fromCharCode(byte)).join(""))
-  .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-const options = JSON.parse(document.getElementById("options").textContent), adding = Boolean(options.user);
-options.challenge = bytes(options.challenge);
-if (adding) options.user.id = bytes(options.user.id);
-for (const known of [...(options.excludeCredentials ?? []), ...(options.allowCredentials ?? [])]) known.id = bytes(known.id);
-form.addEventListener("submit", async event => {
-  event.preventDefault();
-  problem.hidden = true;
-  try {
-    const { credentials } = navigator;
-    const passkey = await (adding ? credentials.create({ publicKey: options }) : credentials.get({ publicKey: options }));
-    const response = { clientDataJSON: text(passkey.response.clientDataJSON) };
-    for (const part of ["attestationObject", "authenticatorData", "signature", "userHandle"])
-      if (passkey.response[part]) response[part] = text(passkey.response[part]);
-    const answer = { id: passkey.id, rawId: text(passkey.rawId), type: passkey.type, extensions: {}, response };
-    form.elements.answer.value = JSON.stringify(answer);
-    form.submit();
-  } catch (error) {
-    problem.textContent = !window.PublicKeyCredential ? "This browser does not support passkeys."
-      : error.name === "InvalidStateError" ? "This device already has a passkey for you here."
-      : "The passkey was not used. Try again.";
-    problem.hidden = false;
-  }
-});
-"#;
+/// Asks the browser for a passkey and submits its answer. `bun run bundle` makes it from `passkey.ts`.
+const PASSKEY_SCRIPT: &str = include_str!("../../dist/passkey.js");
 
 pub(super) fn text(status: StatusCode, text: &str) -> Response<Bytes> {
     respond(status, "text/plain; charset=utf-8", Bytes::copy_from_slice(text.as_bytes()))

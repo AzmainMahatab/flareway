@@ -1,6 +1,6 @@
 // Web requests through the hub. All of them share one WebSocket to the connector, as numbered exchanges.
 // Each exchange has its own window in each direction, so one slow browser holds up nobody else.
-import { offline } from "./shared.js";
+import { offline } from "./shared.ts";
 
 export const WEB_TAG = "web";
 const BROWSER_TAG = "browser";
@@ -20,7 +20,8 @@ const KIND = {
   BINARY: 7,
   /** A WebSocket's end: the code (u16), then the reason. */
   CLOSE: 8,
-};
+} as const;
+type Kind = (typeof KIND)[keyof typeof KIND];
 const HEADER_BYTES = 9;
 // Why: what one direction of an exchange may have under way. The connector uses the same number.
 const WINDOW_BYTES = 1024 * 1024;
@@ -41,36 +42,33 @@ const encoder = new TextEncoder();
 // Why: a byte order mark at the start of a WebSocket message belongs to the message.
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
-/** @typedef {{ status: number, headers: [string, string][] }} AnswerHead */
+interface AnswerHead {
+  status: number;
+  headers: [string, string][];
+}
 
 /** The upload bytes that the connector has not confirmed, of all exchanges together. */
 class Uploads {
-  constructor() {
-    this.free = UPLOAD_BUDGET;
-    /** What exchanges that were given up still have on the way, until the connector answers their RESET.
-     * @type {Map<bigint, number>} */
-    this.leaving = new Map();
-    /** @type {(() => void)[]} */
-    this.waiting = [];
-  }
+  free = UPLOAD_BUDGET;
+  /** What exchanges that were given up still have on the way, until the connector answers their RESET. */
+  readonly leaving = new Map<bigint, number>();
+  private readonly waiting: (() => void)[] = [];
 
-  /** Resolves when something may have changed. @returns {Promise<void>} */
-  changed() {
+  /** Resolves when something may have changed. */
+  changed(): Promise<void> {
     return new Promise((resolve) => this.waiting.push(() => resolve()));
   }
 
-  wake() {
+  wake(): void {
     for (const resume of this.waiting.splice(0)) resume();
   }
 
-  /** @param {number} bytes */
-  release(bytes) {
+  release(bytes: number): void {
     this.free += bytes;
     this.wake();
   }
 
-  /** @param {bigint} id */
-  left(id) {
+  left(id: bigint): void {
     this.release(this.leaving.get(id) ?? 0);
     this.leaving.delete(id);
   }
@@ -78,31 +76,31 @@ class Uploads {
 
 /** A request that a browser waits on, as long as the object stays awake for it. */
 class Exchange {
-  /** @param {bigint} id @param {Uploads} uploads @param {(kind: number, payload?: Uint8Array) => void} send */
-  constructor(id, uploads, send) {
+  readonly id: bigint;
+  readonly head = Promise.withResolvers<AnswerHead>();
+  answer: WritableStreamDefaultWriter<Uint8Array> | undefined;
+  written: Promise<void> = Promise.resolve();
+  private readonly uploads: Uploads;
+  readonly send: (kind: Kind, payload?: Uint8Array) => void;
+  /** Whether the request's body is not sent to its end yet. */
+  private uploading = false;
+  /** Upload bytes that the connector has not confirmed, and how many of them count against the shared budget. */
+  private sent = 0;
+  private shared = 0;
+  private writes = 0;
+  private unconfirmed = 0;
+  private ended = false;
+
+  constructor(id: bigint, uploads: Uploads, send: (kind: Kind, payload?: Uint8Array) => void) {
     this.id = id;
     this.uploads = uploads;
     this.send = send;
-    /** @type {PromiseWithResolvers<AnswerHead>} */
-    this.head = Promise.withResolvers();
     // Why: the request can be given up before anyone waits for its head.
     this.head.promise.catch(() => {});
-    /** Whether the request's body is not sent to its end yet. */
-    this.uploading = false;
-    /** Upload bytes that the connector has not confirmed, and how many of them count against the shared budget. */
-    this.sent = 0;
-    this.shared = 0;
-    /** @type {WritableStreamDefaultWriter<Uint8Array> | undefined} */
-    this.answer = undefined;
-    /** @type {Promise<void>} */
-    this.written = Promise.resolve();
-    this.writes = 0;
-    this.unconfirmed = 0;
-    this.ended = false;
   }
 
-  /** Takes room for a chunk of an upload, if there is any. @param {number} bytes @returns {boolean} */
-  reserve(bytes) {
+  /** Takes room for a chunk of an upload, if there is any. */
+  reserve(bytes: number): boolean {
     if (this.sent + bytes > WINDOW_BYTES) return false;
     const isFirst = this.sent === 0;
     if (!isFirst && this.uploads.free < bytes) return false;
@@ -114,8 +112,7 @@ class Exchange {
     return true;
   }
 
-  /** @param {ReadableStream<Uint8Array>} body */
-  async upload(body) {
+  async upload(body: ReadableStream<Uint8Array>): Promise<void> {
     this.uploading = true;
     const reader = body.getReader();
     for (;;) {
@@ -133,8 +130,7 @@ class Exchange {
     this.send(KIND.END);
   }
 
-  /** @param {number} bytes */
-  credit(bytes) {
+  credit(bytes: number): void {
     const taken = Math.min(bytes, this.sent);
     const shared = Math.min(taken, this.shared);
     this.sent -= taken;
@@ -142,16 +138,14 @@ class Exchange {
     this.uploads.release(shared);
   }
 
-  /** The stream the browser reads. @param {number | undefined} length @returns {ReadableStream} */
-  download(length) {
-    const { readable, writable } =
-      length === undefined ? new IdentityTransformStream() : new FixedLengthStream(length);
+  /** The stream the browser reads. */
+  download(length: number | undefined): ReadableStream {
+    const { readable, writable } = length === undefined ? new IdentityTransformStream() : new FixedLengthStream(length);
     this.answer = writable.getWriter();
     return readable;
   }
 
-  /** @param {Uint8Array} bytes @param {boolean} last */
-  write(bytes, last) {
+  write(bytes: Uint8Array, last: boolean): void {
     const { answer } = this;
     if (!answer) return;
     this.writes += 1;
@@ -169,20 +163,19 @@ class Exchange {
   }
 
   /** Tells the connector what the browser's side has taken. */
-  confirm() {
+  confirm(): void {
     if (this.unconfirmed === 0) return;
     this.send(KIND.CREDIT, u32(this.unconfirmed));
     this.unconfirmed = 0;
   }
 
-  /** Whether the connector must still hear that the rest of the request does not come, or say what has arrived.
-   * @returns {boolean} */
-  isUnsettled() {
+  /** Whether the connector must still hear that the rest of the request does not come, or say what has arrived. */
+  isUnsettled(): boolean {
     return this.uploading || this.sent > UPLOAD_CHUNK_BYTES;
   }
 
   /** Ends the hub's part. An upload that nobody reads any more stops. */
-  finish() {
+  finish(): void {
     if (this.ended) return;
     this.ended = true;
     // Why: what is still on its way takes up memory here until the connector has it.
@@ -197,8 +190,7 @@ class Exchange {
     }
   }
 
-  /** @param {Error} reason */
-  fail(reason) {
+  fail(reason: Error): void {
     this.finish();
     this.head.reject(reason);
     this.answer?.abort(reason).catch(() => {});
@@ -207,25 +199,23 @@ class Exchange {
 
 /** The web side of the hub. */
 export class Web {
-  /** @param {DurableObjectState} ctx */
-  constructor(ctx) {
+  private readonly ctx: DurableObjectState;
+  private readonly exchanges = new Map<bigint, Exchange>();
+  private uploads = new Uploads();
+
+  constructor(ctx: DurableObjectState) {
     this.ctx = ctx;
-    /** @type {Map<bigint, Exchange>} */
-    this.exchanges = new Map();
-    this.uploads = new Uploads();
   }
 
-  /** @returns {WebSocket | undefined} */
-  connector() {
+  connector(): WebSocket | undefined {
     return this.ctx.getWebSockets(WEB_TAG).find((socket) => socket.readyState === WebSocket.OPEN);
   }
 
-  /** @param {Request} request @returns {Promise<Response>} */
-  async fetch(request) {
+  async fetch(request: Request): Promise<Response> {
     const connector = this.connector();
     if (!connector) return offline("no connector is connected to the hub");
     if (this.exchanges.size >= MAX_EXCHANGES) return busy();
-    const id = crypto.getRandomValues(new BigUint64Array(1))[0];
+    const id = randomId();
     const exchange = new Exchange(id, this.uploads, (kind, payload) => {
       if (connector.readyState === WebSocket.OPEN) connector.send(message(kind, id, payload));
     });
@@ -246,8 +236,7 @@ export class Web {
     }
   }
 
-  /** @param {Exchange} exchange @param {AnswerHead} head @returns {Response} */
-  upgraded(exchange, { headers }) {
+  upgraded(exchange: Exchange, { headers }: AnswerHead): Response {
     // Why: from here on the socket's attachment is all there is to know, so the object may sleep.
     this.exchanges.delete(exchange.id);
     const { 0: outer, 1: inner } = new WebSocketPair();
@@ -256,8 +245,7 @@ export class Web {
     return new Response(null, { status: 101, webSocket: outer, headers });
   }
 
-  /** @param {Exchange} exchange @param {AnswerHead} head @param {string} method @returns {Response} */
-  answered(exchange, { status, headers }, method) {
+  answered(exchange: Exchange, { status, headers }: AnswerHead, method: string): Response {
     const answer = new Headers(headers);
     if (method === "HEAD" || NULL_BODY_STATUSES.includes(status)) {
       this.exchanges.delete(exchange.id);
@@ -271,15 +259,13 @@ export class Web {
     return new Response(body, { status, headers: answer, encodeBody: "manual" });
   }
 
-  /** @param {Exchange} exchange */
-  giveUp(exchange) {
+  giveUp(exchange: Exchange): void {
     if (!this.exchanges.delete(exchange.id)) return;
     if (!exchange.isUnsettled()) exchange.send(KIND.RESET);
     exchange.fail(new Error("given up"));
   }
 
-  /** @param {ArrayBuffer} data */
-  fromConnector(data) {
+  fromConnector(data: ArrayBuffer): void {
     const view = new DataView(data);
     const kind = view.getUint8(0);
     const id = view.getBigUint64(1);
@@ -309,12 +295,12 @@ export class Web {
     }
   }
 
-  /** @param {number} kind @param {bigint} id @param {Uint8Array} payload */
-  toBrowser(kind, id, payload) {
+  toBrowser(kind: number, id: bigint, payload: Uint8Array): void {
     // Why the length: a RESET of the connector's own may have crossed ours, and says nothing about what has arrived.
     if (kind === KIND.RESET && payload.length > 0) this.uploads.left(id);
     // Why: the connector waits until the bytes of a body are confirmed, and nobody is left to take these.
-    if ((kind === KIND.DATA || kind === KIND.END) && payload.length > 0) this.connector()?.send(message(KIND.RESET, id));
+    if ((kind === KIND.DATA || kind === KIND.END) && payload.length > 0)
+      this.connector()?.send(message(KIND.RESET, id));
     const browser = this.ctx.getWebSockets(browserTag(id)).find((socket) => socket.readyState === WebSocket.OPEN);
     if (!browser) return;
     if (kind === KIND.TEXT) browser.send(decoder.decode(payload));
@@ -323,15 +309,13 @@ export class Web {
     else if (kind === KIND.RESET) browser.close(CLOSE_CONNECTOR_GONE, "the connector ended the connection");
   }
 
-  /** @param {WebSocket} browser @param {string | ArrayBuffer} data */
-  fromBrowser(browser, data) {
+  fromBrowser(browser: WebSocket, data: string | ArrayBuffer): void {
     const isText = typeof data === "string";
     const payload = isText ? encoder.encode(data) : new Uint8Array(data);
     this.connector()?.send(message(isText ? KIND.TEXT : KIND.BINARY, exchangeOf(browser), payload));
   }
 
-  /** @param {WebSocket} browser @param {number} code @param {string} reason */
-  browserClosed(browser, code, reason) {
+  browserClosed(browser: WebSocket, code: number, reason: string): void {
     const text = encoder.encode(reason);
     const payload = new Uint8Array(2 + text.length);
     new DataView(payload.buffer).setUint16(0, code);
@@ -340,7 +324,7 @@ export class Web {
   }
 
   /** Ends everything that the connector's socket carried. */
-  connectorGone() {
+  connectorGone(): void {
     for (const exchange of this.exchanges.values()) exchange.fail(new Error("the connector's connection is gone"));
     this.exchanges.clear();
     // Why: an upload that still waits holds on to the old one, and has ended.
@@ -351,31 +335,30 @@ export class Web {
   }
 }
 
-/** @param {string[]} tags @returns {boolean} */
-export function isBrowser(tags) {
+export function isBrowser(tags: string[]): boolean {
   return tags[0] === BROWSER_TAG;
 }
 
-/** @param {bigint} id @returns {string} */
-function browserTag(id) {
+function randomId(): bigint {
+  return new DataView(crypto.getRandomValues(new Uint8Array(8)).buffer).getBigUint64(0);
+}
+
+function browserTag(id: bigint): string {
   return `${BROWSER_TAG}:${id}`;
 }
 
-/** @param {WebSocket} browser @returns {bigint} */
-function exchangeOf(browser) {
+function exchangeOf(browser: WebSocket): bigint {
   return browser.deserializeAttachment().exchange;
 }
 
-/** @param {WebSocket} browser @param {Uint8Array} payload */
-function closeWith(browser, payload) {
+function closeWith(browser: WebSocket, payload: Uint8Array) {
   const code = new DataView(payload.buffer, payload.byteOffset).getUint16(0);
   // Why: 1005 stands for a close without a code and may not be sent.
   if (code === CLOSE_NO_CODE) browser.close();
   else browser.close(code, decoder.decode(payload.subarray(2)));
 }
 
-/** @param {number} kind @param {bigint} id @param {Uint8Array} [payload] @returns {Uint8Array} */
-function message(kind, id, payload = new Uint8Array()) {
+function message(kind: number, id: bigint, payload: Uint8Array = new Uint8Array()): Uint8Array {
   const bytes = new Uint8Array(HEADER_BYTES + payload.length);
   const view = new DataView(bytes.buffer);
   view.setUint8(0, kind);
@@ -384,15 +367,13 @@ function message(kind, id, payload = new Uint8Array()) {
   return bytes;
 }
 
-/** @param {number} value @returns {Uint8Array} */
-function u32(value) {
+function u32(value: number): Uint8Array {
   const bytes = new Uint8Array(4);
   new DataView(bytes.buffer).setUint32(0, value);
   return bytes;
 }
 
-/** @returns {Response} */
-function busy() {
+function busy(): Response {
   return new Response("Too many requests at once\n", {
     status: 503,
     headers: { "cache-control": "no-store", "retry-after": "1" },

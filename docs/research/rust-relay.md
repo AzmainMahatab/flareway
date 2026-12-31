@@ -12,7 +12,7 @@ relay until shared Rust logic or another concrete requirement justifies an exper
 ## Current scope
 
 The connector, CLI, SSH carrier and Cloudflare REST client already use Rust. The remaining production JavaScript
-is [`relay.js`](../../crates/flareway-relay/src/relay.js), measured at 3,106 bytes in the reviewed working tree.
+is `relay.js` (now [TypeScript](../adr/023-typescript-with-committed-bundles.md)), measured at 3,106 bytes in the reviewed working tree.
 It forwards requests to the quick tunnel, adds forwarding headers, preserves WebSocket upgrades, rewrites
 redirects and supplies an offline response. It does not implement the tunnel protocol or SSH encryption.
 

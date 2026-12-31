@@ -26,7 +26,7 @@ When E2E is enabled for `--tcp` routes, `flareway forward` (initiator) and `TcpO
 - **Post-handshake framing:** Each plaintext read chunk (up to `32 KiB`, well within Noise's `65,519`-byte limit)
   is encrypted as one binary WebSocket message (`payload + 16`-byte Poly1305 tag) with monotonic Noise nonces. Text
   WebSocket frames are rejected once encrypted mode is active.
-- **No relay Worker changes:** Cloudflare and `relay.js` forward the upgraded `101` WebSocket stream untouched. SSH
+- **No relay Worker changes:** Cloudflare and `relay.ts` forward the upgraded `101` WebSocket stream untouched. SSH
   (`/.flareway/ssh`) remains unencrypted by flareway because SSH provides its own end-to-end cryptography.
 
 ### 2. Fail-closed `Sec-WebSocket-Protocol` negotiation

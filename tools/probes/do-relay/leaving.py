@@ -24,7 +24,7 @@ import httpx
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools/probes/vpc"))
-from cf import Account
+from cf import Account, worker_script
 
 SIGNAL, PASSTHROUGH = "enable_request_signal", "request_signal_passthrough"
 FLAGS = ([], [SIGNAL], [SIGNAL, PASSTHROUGH])
@@ -33,63 +33,6 @@ STAYS = 5
 WATCHED = 25
 KIB = 1024
 UPLOADS = {"unread-little": 16 * KIB, "unread": 4096 * KIB, "read": 4096 * KIB}
-
-SCRIPT = """
-export default {
-  async fetch(request, env, ctx) {
-    const hub = env.HUB.get(env.HUB.idFromName("hub"));
-    const { searchParams } = new URL(request.url);
-    const note = (what) => hub.fetch(`https://hub/note?id=${searchParams.get("id")}&what=${what}`);
-    request.signal?.addEventListener("abort", () => ctx.waitUntil(note("worker-signal")));
-    const upstream = new Request(request.url, request);
-    const response = await hub.fetch(new Request(upstream, { headers: new Headers(request.headers), redirect: "manual" }));
-    return new Response(response.body, response);
-  },
-};
-
-export class Hub {
-  notes = [];
-
-  async fetch(request) {
-    const { pathname, searchParams } = new URL(request.url);
-    const id = searchParams.get("id");
-    if (pathname === "/log") return Response.json(this.notes);
-    if (pathname === "/note") return this.note(id, searchParams.get("what")), new Response();
-    this.note(id, "asked");
-    request.signal?.addEventListener("abort", () => this.note(id, "object-signal"));
-    if (pathname.startsWith("/read")) this.read(id, request.body);
-    if (pathname === "/wait") return new Promise(() => setTimeout(() => {}, 28000));
-    const { readable, writable } = new IdentityTransformStream();
-    const writer = writable.getWriter();
-    writer.closed.catch(() => this.note(id, "stream-closed"));
-    writer.write(new TextEncoder().encode("data: 1\\n\\n")).then(() => this.note(id, "first-write-taken"));
-    setTimeout(() => {
-      const second = writer.write(new TextEncoder().encode("data: 2\\n\\n"));
-      second.then(() => this.note(id, "late-write-taken"), () => this.note(id, "late-write-failed"));
-    }, 20000);
-    return new Response(readable, { headers: { "content-type": "text/event-stream" } });
-  }
-
-  async read(id, body) {
-    const reader = body.getReader();
-    let bytes = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) return this.note(id, `body-ended-${bytes}`);
-        bytes += value.length;
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-    } catch {
-      this.note(id, `body-failed-${bytes}`);
-    }
-  }
-
-  note(id, what) {
-    this.notes.push([id, what, Date.now()]);
-  }
-}
-"""
 
 
 def deploy(account: Account, name: str, flags: list[str]) -> str:
@@ -104,7 +47,11 @@ def deploy(account: Account, name: str, flags: list[str]) -> str:
     }
     files = {
         "metadata": (None, json.dumps(metadata), "application/json"),
-        "probe.js": ("probe.js", SCRIPT, "application/javascript+module"),
+        "probe.js": (
+            "probe.js",
+            worker_script(Path(__file__).with_suffix(".ts")),
+            "application/javascript+module",
+        ),
     }
     _ = account.call("PUT", f"workers/scripts/{name}", files=files).result
     _ = account.call(

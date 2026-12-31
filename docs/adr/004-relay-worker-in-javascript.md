@@ -1,6 +1,7 @@
 # ADR 004: The relay Worker is a small embedded JavaScript module
 
-**Status:** accepted (2026-09-30)
+**Status:** accepted (2026-09-30). Amended by [ADR 023](023-typescript-with-committed-bundles.md): the source is TypeScript, and
+a bundle of it is embedded.
 
 ## Decision
 

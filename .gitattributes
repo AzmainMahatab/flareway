@@ -2,6 +2,9 @@
 # core.autocrlf says. Binary detection is Git's own (a NUL byte in the first 8000).
 * text=auto eol=lf
 
+# Made by `bun run bundle`.
+/crates/*/dist/*.js linguist-generated
+
 # Why: cmd.exe mis-parses an LF-only batch file.
 *.bat  text eol=crlf
 *.cmd  text eol=crlf

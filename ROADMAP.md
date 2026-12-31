@@ -59,6 +59,7 @@ Pre-itemized build history (phases 0–8) lives in [completed phases](docs/roadm
   - [x] R48b HTTP and sign-in — HTTP routes, WebSockets, server-sent events and password and passkey login work through `do-relay` [details](docs/roadmap/R48.md#r48b-http-and-sign-in)
   - [x] R48c Automatic choice — `--backend auto` serves over port 443 when port 7844 cannot be reached, and says so [details](docs/roadmap/R48.md#r48c-automatic-choice)
 - [ ] R50 Gaps an embedding app meets — endpoints for the Worker and zone cleanup calls, a list of `zone` tunnels and records, `tunnel` in every audit event, withdrawing a passkey invitation, telling which backend `auto` chose, a grace period that can be set, and ending a connection when its token ends [details](docs/roadmap/R50.md#r50-gaps-an-embedding-app-meets)
+- [x] R51 Scripts in TypeScript — the relay Worker, the passkey page's script, their tests and the probe Workers are type-checked TypeScript, and Rust builds still need no Bun [details](docs/roadmap/R51.md#r51-scripts-in-typescript)
 
 ## Reliability
 

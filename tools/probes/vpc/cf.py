@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +17,15 @@ LOGGER = logging.getLogger("flareway.probe.vpc")
 API = "https://api.cloudflare.com/client/v4"
 # Why: the slowest healthy account call seen is a few seconds; a stuck call must fail as that call.
 CALL_TIMEOUT_SECONDS = 30
+
+
+def worker_script(source: Path) -> bytes:
+    """The JavaScript of a probe's Worker, which is written in TypeScript."""
+    bun = shutil.which("bun")
+    if not bun:
+        raise RuntimeError("Bun is needed to bundle the probe's Worker")
+    command = [bun, "build", str(source), "--external", "cloudflare:*"]
+    return subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
 
 
 @dataclass(frozen=True)

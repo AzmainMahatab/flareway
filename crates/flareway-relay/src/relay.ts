@@ -1,7 +1,8 @@
 // flareway relay: serves a fixed workers.dev URL by forwarding every request to the current tunnel.
 // Bindings: TARGET, TUNNEL when the tunnel is reached through Workers VPC, and optional RELAY_SECRET / TCP_SECRET / SSH_SECRET / ACCESS_POLICY encrypted text.
-// With HUB instead of TARGET there is no tunnel: a Durable Object joins the client with the connector (hub.js).
-import { askWeb, isReserved, serveHub } from "./hub.js";
+// With HUB instead of TARGET there is no tunnel: a Durable Object joins the client with the connector (hub.ts).
+import { askWeb, isReserved, serveHub } from "./hub.ts";
+import { rehome, upstreamUrl } from "./rewrite.ts";
 import {
   CLIENT_IP_HEADER,
   LINK_HEADER,
@@ -12,10 +13,10 @@ import {
   offline,
   sameSecret,
   textEncoder,
-} from "./shared.js";
+} from "./shared.ts";
 
 // Why: Cloudflare finds the class in the main module, and refuses an upload without it once the Worker has the class.
-export { Hub } from "./hub.js";
+export { Hub } from "./hub.ts";
 
 const CONNECTOR_MARKER = "x-flareway-connector";
 const RELAY_HOST_HEADER = "x-flareway-relay-host";
@@ -62,42 +63,40 @@ const TOKEN_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
-/** @type {string | undefined} */
-let cachedPolicyRaw;
-/** @type {ParsedPolicy | null | undefined} */
-let cachedPolicy;
-/** @type {Map<string, Promise<CryptoKey>>} */
-const keyCache = new Map();
-/** @type {Map<string, number>} */
-const seenNonces = new Map();
+let cachedPolicyRaw: string | undefined;
+let cachedPolicy: ParsedPolicy | null | undefined;
+const keyCache = new Map<string, Promise<CryptoKey>>();
+const seenNonces = new Map<string, number>();
 
-/**
- * @typedef {{
- *   i: Record<string, string>,
- *   k: Record<string, { s: string, p: string, c: string[] }>,
- *   rs: Set<string>,
- *   rj: Set<string>,
- *   nb: Record<string, number>,
- * }} ParsedPolicy
- */
+/** The parts of the policy that are maps hold what the binding held; each use checks the entry it reads. */
+interface ParsedPolicy {
+  i: Record<string, unknown>;
+  k: Record<string, unknown>;
+  rs: Set<string>;
+  rj: Set<string>;
+  nb: Record<string, unknown>;
+}
 
-/**
- * @typedef {{
- *   sub: string,
- *   auth: "shared-secret" | "token" | "pubkey",
- *   jti?: string,
- *   kid?: string,
- *   iat?: string,
- * }} CarrierIdentity
- */
+interface CarrierIdentity {
+  sub: string;
+  auth: "shared-secret" | "token" | "pubkey";
+  jti?: string;
+  kid?: string;
+  iat?: string;
+}
+
+interface Env {
+  TARGET: string;
+  TUNNEL?: Fetcher;
+  HUB?: DurableObjectNamespace;
+  RELAY_SECRET?: string;
+  TCP_SECRET?: string;
+  SSH_SECRET?: string;
+  ACCESS_POLICY?: string;
+}
 
 export default {
-  /**
-   * @param {Request} request
-   * @param {{TARGET: string, TUNNEL?: Fetcher, HUB?: DurableObjectNamespace, RELAY_SECRET?: string, TCP_SECRET?: string, SSH_SECRET?: string, ACCESS_POLICY?: string}} env
-   * @returns {Promise<Response>}
-   */
-  async fetch(request, env) {
+  async fetch(request: Request, env: Env): Promise<Response> {
     const inbound = new URL(request.url);
     const expectedSecret = expectedCarrierSecret(inbound.pathname, env);
     let policy = null;
@@ -108,8 +107,7 @@ export default {
       }
     }
 
-    /** @type {CarrierIdentity | null} */
-    let identity = null;
+    let identity: CarrierIdentity | null = null;
     if (isCarrierPath(inbound.pathname) && (expectedSecret || policy)) {
       const route = carrierRoute(inbound.pathname);
       if (!route) {
@@ -153,7 +151,7 @@ export default {
 
     let response;
     try {
-      const forwarding = [new Request(upstream, request), { headers, redirect: "manual" }];
+      const forwarding: [Request, RequestInit] = [new Request(upstream, request), { headers, redirect: "manual" }];
       if (env.HUB) response = await askWeb(env.HUB, new Request(...forwarding));
       else response = await (env.TUNNEL ? env.TUNNEL.fetch(...forwarding) : fetch(...forwarding));
     } catch (err) {
@@ -174,13 +172,11 @@ export default {
   },
 };
 
-/** @param {string} path @returns {boolean} */
-function isCarrierPath(path) {
+function isCarrierPath(path: string): boolean {
   return matchesPrefix(path, SSH_PATH) || matchesPrefix(path, TCP_PATH_PREFIX);
 }
 
-/** @param {string} path @returns {string | null} */
-function carrierRoute(path) {
+function carrierRoute(path: string): string | null {
   if (matchesPrefix(path, SSH_PATH)) {
     return "ssh";
   }
@@ -193,12 +189,7 @@ function carrierRoute(path) {
   return TCP_NAME_RE.test(name) ? `tcp:${name}` : null;
 }
 
-/**
- * @param {string} path
- * @param {{TCP_SECRET?: string, SSH_SECRET?: string}} env
- * @returns {string | null}
- */
-function expectedCarrierSecret(path, env) {
+function expectedCarrierSecret(path: string, env: { TCP_SECRET?: string; SSH_SECRET?: string }): string | null {
   if (matchesPrefix(path, SSH_PATH)) {
     return env.SSH_SECRET || env.TCP_SECRET || null;
   }
@@ -208,8 +199,7 @@ function expectedCarrierSecret(path, env) {
   return null;
 }
 
-/** @param {string} raw @returns {ParsedPolicy | null} */
-function getPolicy(raw) {
+function getPolicy(raw: string): ParsedPolicy | null {
   if (raw === cachedPolicyRaw) {
     return cachedPolicy ?? null;
   }
@@ -230,20 +220,21 @@ function getPolicy(raw) {
   return parsed;
 }
 
-/** @param {unknown} value @returns {value is Record<string, unknown>} */
-function isPlainObject(value) {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/**
- * @param {Headers} headers
- * @param {URL} inbound
- * @param {string} route
- * @param {string | null} expectedSecret
- * @param {ParsedPolicy | null} policy
- * @returns {Promise<CarrierIdentity | null>}
- */
-async function authorizeCarrier(headers, inbound, route, expectedSecret, policy) {
+function isSafeInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value);
+}
+
+async function authorizeCarrier(
+  headers: Headers,
+  inbound: URL,
+  route: string,
+  expectedSecret: string | null,
+  policy: ParsedPolicy | null,
+): Promise<CarrierIdentity | null> {
   const secretHeader = headers.get(TCP_SECRET_HEADER);
   const tokenHeader = headers.get(CARRIER_TOKEN_HEADER);
   const popHeader = headers.get(CARRIER_POP_HEADER);
@@ -270,23 +261,20 @@ async function authorizeCarrier(headers, inbound, route, expectedSecret, policy)
   return null;
 }
 
-/**
- * @param {string} token
- * @param {string} expectedHost
- * @param {string} route
- * @param {ParsedPolicy} policy
- * @param {number} nowSecs
- * @returns {Promise<CarrierIdentity | null>}
- */
-async function verifyToken(token, expectedHost, route, policy, nowSecs) {
+async function verifyToken(
+  token: string,
+  expectedHost: string,
+  route: string,
+  policy: ParsedPolicy,
+  nowSecs: number,
+): Promise<CarrierIdentity | null> {
   if (token.length === 0 || token.length > MAX_TOKEN_BYTES || token.includes(",")) {
     return null;
   }
-  const parts = token.split(".");
-  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+  const [headerB64, claimsB64, sigB64, ...rest] = token.split(".");
+  if (!headerB64 || !claimsB64 || !sigB64 || rest.length > 0) {
     return null;
   }
-  const [headerB64, claimsB64, sigB64] = parts;
   const header = decodeJsonPart(headerB64);
   if (!isPlainObject(header)) {
     return null;
@@ -320,8 +308,8 @@ async function verifyToken(token, expectedHost, route, policy, nowSecs) {
     !SUBJECT_RE.test(claims.sub) ||
     typeof claims.jti !== "string" ||
     !TOKEN_ID_RE.test(claims.jti) ||
-    !Number.isSafeInteger(claims.iat) ||
-    !Number.isSafeInteger(claims.exp) ||
+    !isSafeInteger(claims.iat) ||
+    !isSafeInteger(claims.exp) ||
     claims.iat < 0 ||
     claims.exp <= claims.iat ||
     claims.exp - claims.iat > MAX_TTL_SECS ||
@@ -340,8 +328,10 @@ async function verifyToken(token, expectedHost, route, policy, nowSecs) {
   if (policy.rs.has(claims.sub) || policy.rj.has(claims.jti)) {
     return null;
   }
-  if (Object.hasOwn(policy.nb, claims.sub) && claims.iat < policy.nb[claims.sub]) {
-    return null;
+  if (Object.hasOwn(policy.nb, claims.sub)) {
+    const notBefore = policy.nb[claims.sub];
+    // Why: a cutoff that cannot be read must not let the tokens it was to revoke pass.
+    if (typeof notBefore !== "number" || claims.iat < notBefore) return null;
   }
 
   const sigBytes = decodeBase64Url(sigB64);
@@ -362,25 +352,19 @@ async function verifyToken(token, expectedHost, route, policy, nowSecs) {
   };
 }
 
-/**
- * @param {string} header
- * @param {string} expectedHost
- * @param {string} pathname
- * @param {string} route
- * @param {ParsedPolicy} policy
- * @param {number} nowSecs
- * @returns {Promise<CarrierIdentity | null>}
- */
-async function verifyPop(header, expectedHost, pathname, route, policy, nowSecs) {
+async function verifyPop(
+  header: string,
+  expectedHost: string,
+  pathname: string,
+  route: string,
+  policy: ParsedPolicy,
+  nowSecs: number,
+): Promise<CarrierIdentity | null> {
   if (header.includes(",")) {
     return null;
   }
-  const parts = header.split(".");
-  if (parts.length !== 5) {
-    return null;
-  }
-  const [version, kid, tsText, nonceB64, sigB64] = parts;
-  if (version !== POP_VERSION || !kid || !UINT_RE.test(tsText)) {
+  const [version, kid, tsText, nonceB64, sigB64, ...rest] = header.split(".");
+  if (version !== POP_VERSION || !kid || !tsText || !nonceB64 || !sigB64 || rest.length > 0 || !UINT_RE.test(tsText)) {
     return null;
   }
   const ts = Number(tsText);
@@ -434,8 +418,7 @@ async function verifyPop(header, expectedHost, pathname, route, policy, nowSecs)
   };
 }
 
-/** @param {number} nowSecs */
-function pruneNonces(nowSecs) {
+function pruneNonces(nowSecs: number) {
   const cutoff = nowSecs - POP_REPLAY_WINDOW_SECS;
   for (const [nonce, seenAt] of seenNonces) {
     if (seenAt < cutoff) {
@@ -446,8 +429,7 @@ function pruneNonces(nowSecs) {
   }
 }
 
-/** @param {string} nonce @param {number} nowSecs */
-function recordNonce(nonce, nowSecs) {
+function recordNonce(nonce: string, nowSecs: number) {
   if (seenNonces.size >= MAX_SEEN_NONCES) {
     const oldest = seenNonces.keys().next().value;
     if (oldest !== undefined) seenNonces.delete(oldest);
@@ -455,16 +437,14 @@ function recordNonce(nonce, nowSecs) {
   seenNonces.set(nonce, nowSecs);
 }
 
-/** @param {string} scope @param {string} route @returns {boolean} */
-function scopeMatchesRoute(scope, route) {
+function scopeMatchesRoute(scope: string, route: string): boolean {
   if (scope === "*" || scope === route) {
     return true;
   }
   return scope === "tcp:*" && route.startsWith("tcp:");
 }
 
-/** @param {string} part @returns {unknown} */
-function decodeJsonPart(part) {
+function decodeJsonPart(part: string): unknown {
   const bytes = decodeBase64Url(part);
   if (!bytes) {
     return null;
@@ -476,13 +456,7 @@ function decodeJsonPart(part) {
   }
 }
 
-/**
- * @param {string} pubB64
- * @param {Uint8Array} sigBytes
- * @param {Uint8Array} message
- * @returns {Promise<boolean>}
- */
-async function verifyEd25519(pubB64, sigBytes, message) {
+async function verifyEd25519(pubB64: string, sigBytes: Uint8Array, message: Uint8Array): Promise<boolean> {
   try {
     const key = await importEd25519Key(pubB64);
     return await crypto.subtle.verify({ name: "Ed25519" }, key, sigBytes, message);
@@ -491,8 +465,7 @@ async function verifyEd25519(pubB64, sigBytes, message) {
   }
 }
 
-/** @param {string} pubB64 @returns {Promise<CryptoKey>} */
-function importEd25519Key(pubB64) {
+function importEd25519Key(pubB64: string): Promise<CryptoKey> {
   let cached = keyCache.get(pubB64);
   if (!cached) {
     const raw = decodeBase64Url(pubB64);
@@ -510,35 +483,4 @@ function importEd25519Key(pubB64) {
     keyCache.set(pubB64, cached);
   }
   return cached;
-}
-
-/**
- * @param {URL} inbound
- * @param {URL} target
- * @returns {URL}
- */
-export function upstreamUrl(inbound, target) {
-  const upstream = new URL(target);
-  // Why: resolving a //-prefixed path as a relative URL would replace the configured tunnel's host.
-  upstream.pathname = inbound.pathname;
-  upstream.search = inbound.search;
-  return upstream;
-}
-
-// Redirects to the tunnel's own host, or over plain HTTP to the relay's, are rewritten onto the fixed relay URL.
-/**
- * @param {string} location
- * @param {URL} upstream
- * @param {URL} target
- * @param {URL} inbound
- * @returns {string}
- */
-function rehome(location, upstream, target, inbound) {
-  // Why: an origin may send a Location that is not a URL; it cannot name either host, so it passes unchanged.
-  if (!URL.canParse(location, upstream)) return location;
-  const moved = new URL(location, upstream);
-  if (moved.host !== target.host && moved.host !== inbound.host) return location;
-  moved.protocol = "https:";
-  moved.host = inbound.host;
-  return moved.toString();
 }

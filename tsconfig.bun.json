@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ESNext"],
+    "types": ["bun"],
+    // A test that reads a missing element fails by itself.
+    "noUncheckedIndexedAccess": false
+  },
+  "include": ["scripts", "crates/flareway-relay/tests/*.ts"]
+}

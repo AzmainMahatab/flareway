@@ -104,7 +104,7 @@ Explicit `4` or `6` restricts discovery to one family.
   stop the tunnel and exit non-zero. The Worker stays deployed after exit
   and serves the offline page.
 
-**Relay Worker contract (`crates/flareway-relay/src/relay.js`):**
+**Relay Worker contract (`crates/flareway-relay/src/relay.ts`):**
 - It forwards the method, path, query, headers and body to `TARGET` with `redirect: "manual"`, through the `TUNNEL`
   binding when it has one.
 - Forwarding keeps `TARGET`'s origin even when the incoming path begins with `//`; path and query are assigned

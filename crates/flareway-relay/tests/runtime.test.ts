@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Miniflare } from "miniflare";
-import { relayWorker, text } from "./worker.js";
+import { relayWorker, testWorker, text } from "./worker.ts";
 
 const TCP_SECRET = "relay-test-tcp-shared-secret-32-bytes";
 const SSH_SECRET = "relay-test-ssh-override-secret-32-byte";
@@ -11,14 +11,17 @@ const RFC8032_PKCS8_HEX =
   "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
 const RFC8032_PUBKEY_HEX = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 
-/**
- * @param {Record<string, string>} protection
- * @param {(request: (path: string, init?: RequestInit) => Promise<Response>, host: string, seen: Headers[]) => Promise<void>} check
- * @param {Record<string, string>} [originHeaders]
- * @param {number} [originStatus]
- */
-async function withWorker(protection, check, originHeaders = {}, originStatus = 200) {
-  const seen = [];
+async function withWorker(
+  protection: Record<string, string>,
+  check: (
+    request: (path: string, init?: RequestInit) => Promise<Response>,
+    host: string,
+    seen: Headers[],
+  ) => Promise<void>,
+  originHeaders: Record<string, string> = {},
+  originStatus: number = 200,
+) {
+  const seen: Headers[] = [];
   const origin = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -31,15 +34,17 @@ async function withWorker(protection, check, originHeaders = {}, originStatus = 
     },
   });
   const env = Object.fromEntries(
-    Object.entries({ TARGET: `http://127.0.0.1:${origin.port}`, ...protection }).map(([key, value]) => [key, text(value)]),
+    Object.entries({ TARGET: `http://127.0.0.1:${origin.port}`, ...protection }).map(([key, value]) => [
+      key,
+      text(value),
+    ]),
   );
   const mf = new Miniflare({ cf: false, workers: [relayWorker(env)] });
   try {
     const baseUrl = await mf.ready;
     // Why: send real HTTP requests directly to workerd's loopback listener instead of Miniflare's
     // undici-specific dispatchFetch wrapper, which ignores custom Dispatchers under Bun's fetch.
-    const request = (/** @type {string} */ path, /** @type {RequestInit} */ init = {}) =>
-      fetch(new URL(path, baseUrl), init);
+    const request = (path: string, init: RequestInit = {}) => fetch(new URL(path, baseUrl), init);
     await check(request, baseUrl.host, seen);
   } finally {
     await mf.dispose();
@@ -47,25 +52,25 @@ async function withWorker(protection, check, originHeaders = {}, originStatus = 
   }
 }
 
-/** @param {Uint8Array} bytes @returns {string} */
-function toBase64Url(bytes) {
+function toBase64Url(bytes: Uint8Array): string {
   return bytes.toBase64({ alphabet: "base64url", omitPadding: true });
 }
 
-/** @param {string} text @returns {string} */
-function encodeJsonB64(value) {
+function encodeJsonB64(value: unknown): string {
   return toBase64Url(new TextEncoder().encode(JSON.stringify(value)));
 }
 
-/** @returns {Promise<{privateKey: CryptoKey, pubB64: string, kid: string}>} */
-async function generateEd25519() {
-  const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+async function generateEd25519(): Promise<{ privateKey: CryptoKey; pubB64: string; kid: string }> {
+  const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  if (!("privateKey" in pair)) throw new Error("Ed25519 keys come in pairs");
   const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
   return await exportKeyMaterial(pair.privateKey, raw);
 }
 
-/** @param {CryptoKey} privateKey @param {Uint8Array} rawPub @returns {Promise<{privateKey: CryptoKey, pubB64: string, kid: string}>} */
-async function exportKeyMaterial(privateKey, rawPub) {
+async function exportKeyMaterial(
+  privateKey: CryptoKey,
+  rawPub: Uint8Array<ArrayBuffer>,
+): Promise<{ privateKey: CryptoKey; pubB64: string; kid: string }> {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", rawPub));
   return {
     privateKey,
@@ -74,27 +79,23 @@ async function exportKeyMaterial(privateKey, rawPub) {
   };
 }
 
-/**
- * @param {CryptoKey} privateKey
- * @param {Record<string, unknown>} header
- * @param {Record<string, unknown>} claims
- * @returns {Promise<string>}
- */
-async function signToken(privateKey, header, claims) {
+async function signToken(
+  privateKey: CryptoKey,
+  header: Record<string, unknown>,
+  claims: Record<string, unknown>,
+): Promise<string> {
   const signingInput = `${encodeJsonB64(header)}.${encodeJsonB64(claims)}`;
   const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", privateKey, new TextEncoder().encode(signingInput)));
   return `${signingInput}.${toBase64Url(sig)}`;
 }
 
-/**
- * @param {{privateKey: CryptoKey, kid: string}} key
- * @param {string} host
- * @param {string} path
- * @param {number} ts
- * @param {Uint8Array} [nonceBytes]
- * @returns {Promise<string>}
- */
-async function signPop(key, host, path, ts, nonceBytes = crypto.getRandomValues(new Uint8Array(16))) {
+async function signPop(
+  key: { privateKey: CryptoKey; kid: string },
+  host: string,
+  path: string,
+  ts: number,
+  nonceBytes: Uint8Array = crypto.getRandomValues(new Uint8Array(16)),
+): Promise<string> {
   const nonceB64 = toBase64Url(nonceBytes);
   const msg = `flareway-pop-v1\nGET\n${host}\n${path}\n${ts}\n${nonceB64}`;
   const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", key.privateKey, new TextEncoder().encode(msg)));
@@ -140,7 +141,7 @@ test("public requests preserve public behavior and remove supplied secret and id
 test("TCP_SECRET gates both SSH and generic TCP routes before forwarding", async () => {
   await withWorker({ RELAY_SECRET: PROOF, TCP_SECRET }, async (request, host, seen) => {
     for (const path of ["/.flareway/ssh", "/.flareway/ssh/child", "/.flareway/tcp/pg", "/.flareway/tcp/pg/sub"]) {
-      for (const headers of [{}, { "x-flareway-tcp-secret": "wrong" }]) {
+      for (const headers of [undefined, { "x-flareway-tcp-secret": "wrong" }]) {
         const response = await request(path, { headers });
         expect(response.status).toBe(403);
         await response.text();
@@ -258,7 +259,9 @@ test("ACCESS_POLICY verifies scoped Ed25519 tokens, revocations and forwarded id
         "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
     ),
   );
-  const emptySig = toBase64Url(new Uint8Array(await crypto.subtle.sign("Ed25519", issuer.privateKey, new Uint8Array(0))));
+  const emptySig = toBase64Url(
+    new Uint8Array(await crypto.subtle.sign("Ed25519", issuer.privateKey, new Uint8Array(0))),
+  );
   expect(emptySig).toBe(expectedSig);
   const unknownIssuer = await generateEd25519();
   const now = Math.floor(Date.now() / 1000);
@@ -355,12 +358,10 @@ test("ACCESS_POLICY verifies scoped Ed25519 tokens, revocations and forwarded id
 
     // Negative cases: tampered signature, non-canonical base64url trailing bits, expired, future iat, wrong aud, unknown kid, wrong typ, revocations, malformed tcp path.
     const dot = goodPg.lastIndexOf(".");
-    const tamperedBit =
-      goodPg.slice(0, dot + 5) + (goodPg[dot + 5] === "A" ? "B" : "A") + goodPg.slice(dot + 6);
-    const lastSigIdx = B64URL_ALPHABET.indexOf(goodPg.at(-1));
+    const tamperedBit = goodPg.slice(0, dot + 5) + (goodPg[dot + 5] === "A" ? "B" : "A") + goodPg.slice(dot + 6);
+    const lastSigIdx = B64URL_ALPHABET.indexOf(goodPg.slice(-1));
     const nonCanonicalSig = goodPg.slice(0, -1) + B64URL_ALPHABET[lastSigIdx ^ 1];
-    /** @type {Array<[string, string]>} */
-    const badTokens = [
+    const badTokens: Array<[string, string]> = [
       ["tampered-bit", tamperedBit],
       ["non-canonical-sig", nonCanonicalSig],
       [
@@ -534,7 +535,7 @@ test("ACCESS_POLICY verifies PoP signatures, enforces nonce replay protection, a
       const wrongPath = await signPop(client, host, "/.flareway/tcp/redis", now);
       const stalePop = await signPop(client, host, "/.flareway/tcp/pg", now - 60);
       const wrongHost = await signPop(client, "other.workers.dev", "/.flareway/tcp/pg", now);
-      const lastPopIdx = B64URL_ALPHABET.indexOf(pop.at(-1));
+      const lastPopIdx = B64URL_ALPHABET.indexOf(pop.slice(-1));
       const nonCanonicalPop = pop.slice(0, -1) + B64URL_ALPHABET[lastPopIdx ^ 1];
       for (const [path, header] of [
         ["/.flareway/tcp/redis", wrongPath],
@@ -579,8 +580,8 @@ test("without a hub the link protocol's addresses and header mean nothing specia
 });
 
 test("tunnel redirects move to the relay host and unparseable locations pass through", async () => {
-  const cases = [
-    ["/next?x=1", (/** @type {string} */ relayHost) => `https://${relayHost}/next?x=1`],
+  const cases: [string, (relayHost: string) => string][] = [
+    ["/next?x=1", (relayHost) => `https://${relayHost}/next?x=1`],
     ["http://[unparseable", () => "http://[unparseable"],
     ["https://elsewhere.example/x", () => "https://elsewhere.example/x"],
   ];
@@ -599,28 +600,8 @@ test("tunnel redirects move to the relay host and unparseable locations pass thr
   }
 });
 
-// A Worker stands in for the tunnel binding: both are called as `env.TUNNEL.fetch`, and either may throw.
-const TUNNEL_WORKER = `export default {
-  fetch(request) {
-    const url = new URL(request.url);
-    if (url.pathname === "/offline") throw new Error("ProxyError: destination_not_found");
-    const host = request.headers.get("x-forwarded-host");
-    if (url.pathname === "/moved") {
-      return new Response(null, { status: 302, headers: { "x-flareway-connector": "1", location: "http://" + host + "/new" } });
-    }
-    return new Response(url.href + " " + host, { headers: { "x-flareway-connector": "1" } });
-  },
-};`;
-
 test("a tunnel binding carries the requests, redirects to the relay's own host and the offline page", async () => {
-  const tunnel = {
-    config: {
-      name: "tunnel",
-      compatibilityDate: "2026-09-01",
-      manifest: { mainModule: "main.js", modules: { "main.js": { type: "esm", contents: TUNNEL_WORKER } } },
-      env: {},
-    },
-  };
+  const tunnel = await testWorker("tunnel");
   const relay = relayWorker({ TARGET: text("http://127.0.0.1"), TUNNEL: { type: "worker", worker: "tunnel" } });
   const mf = new Miniflare({ cf: false, workers: [relay, tunnel] });
   try {

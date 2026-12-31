@@ -15,7 +15,7 @@ API permission (no KV, Durable Objects, D1, Access paid seats, or R2 log storage
 
 ### 1. Single Ed25519 primitive in both Rust and Workers WebCrypto
 Use Ed25519 (via `aws-lc-rs` / `jsonwebtoken` in `flareway-auth`, `#![forbid(unsafe_code)]`, and standard W3C
-WebCrypto `{ name: "Ed25519" }` in `crates/flareway-relay/src/relay.js`) for both carrier authentication flows:
+WebCrypto `{ name: "Ed25519" }` in `crates/flareway-relay/src/relay.ts`) for both carrier authentication flows:
 
 - **Signed capability tokens (`x-flareway-carrier-token`):** compact `EdDSA` JWS (`typ: "flareway-cap+jwt"`,
   `iss: "flareway"`, `aud` = normalized `host[:port]`, `sub`, `jti`, `scopes`, `iat`, `exp` with `<= 365d` TTL and

@@ -31,7 +31,7 @@ from pathlib import Path
 import aiohttp
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "vpc"))
-from cf import Account
+from cf import Account, worker_script
 
 LOGGER = logging.getLogger("flareway.probe.do")
 MIB = 1024 * 1024
@@ -367,7 +367,7 @@ def deploy(account: Account, name: str, key: str) -> str:
         ],
         "migrations": {"new_tag": "v1", "new_sqlite_classes": ["Hub", "Load"]},
     }
-    script = Path(__file__).with_name("worker.js").read_bytes()
+    script = worker_script(Path(__file__).with_name("worker.ts"))
     _ = account.call(
         "PUT",
         f"workers/scripts/{name}",

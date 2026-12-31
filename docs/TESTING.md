@@ -11,9 +11,12 @@ cargo test --locked --workspace
 cargo test --locked -p flareway --no-default-features --features aws-lc-rs
 cargo test --locked -p flareway-auth -p flareway-edge -p flareway-relay -p flareway --no-default-features --features flareway/ring,flareway/relay
 cargo build --locked -p flareway-protocol --target wasm32-unknown-unknown
-bun install --cwd ./crates/flareway-relay --frozen-lockfile
-bun test --cwd ./crates/flareway-relay
+bun install --frozen-lockfile
+bun run verify
 ```
+
+`bun run verify` lints, checks the format and the types, and tests the Worker. After a change to an embedded script, run
+`bun run bundle` first; the Rust crates and the tests use the bundle ([ADR 023](adr/023-typescript-with-committed-bundles.md)).
 
 On Windows, the Rust CLI suite works from both PowerShell (Windows OpenSSH) and Git Bash (MSYS OpenSSH); `tests/cli.rs`
 discovers and verifies every installed Windows OpenSSH and Git for Windows MSYS OpenSSH client alongside `ssh` on `PATH`.

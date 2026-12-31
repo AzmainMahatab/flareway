@@ -28,9 +28,9 @@ updates:
         patterns:
           - "*"
 
-  # Relay worker test dependencies, grouped into one daily PR.
+  # TypeScript types and test dependencies, grouped into one daily PR.
   - package-ecosystem: "bun"
-    directory: "/crates/flareway-relay"
+    directory: "/"
     schedule:
       interval: "daily"
     open-pull-requests-limit: 10
@@ -38,6 +38,6 @@ updates:
       prefix: "deps"
       include: "scope"
     groups:
-      relay-dependencies:
+      typescript-dependencies:
         patterns:
           - "*"

@@ -1,24 +1,28 @@
 import { expect, test } from "bun:test";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { CONNECTOR, OTHER_CONNECTOR, PROOF, withHub } from "./hub.js";
+import { CONNECTOR, OTHER_CONNECTOR, PROOF, type Relay, type Socket, withHub } from "./hub.ts";
 
 const WEB = "/.flareway/connector/web";
 const MIB = 1024 * 1024;
 // The numbers of ADR 022.
 const KINDS = { HEAD: 1, DATA: 2, END: 3, RESET: 4, CREDIT: 5, TEXT: 6, BINARY: 7, CLOSE: 8 };
 
-/** @typedef {{ kind: number, number: string, payload: Buffer }} Packet */
+interface Packet {
+  kind: number;
+  number: string;
+  payload: Buffer;
+}
 
 /** The connector's end of the shared connection. */
 class Connector {
-  /** @param {import("./hub.js").Socket} socket */
-  constructor(socket) {
+  readonly socket: Socket;
+
+  constructor(socket: Socket) {
     this.socket = socket;
   }
 
-  /** @returns {Promise<Packet>} */
-  async next() {
-    const bytes = Buffer.from(/** @type {ArrayBuffer} */ (await this.socket.next()));
+  async next(): Promise<Packet> {
+    const bytes = Buffer.from((await this.socket.next()) as ArrayBuffer);
     return { kind: bytes[0], number: bytes.toString("hex", 1, 9), payload: bytes.subarray(9) };
   }
 
@@ -33,43 +37,53 @@ class Connector {
     return { number, headers: new Headers(headers), ...rest };
   }
 
-  /** @param {number} kind @param {string} number @param {string | Uint8Array} [payload] */
-  send(kind, number, payload = "") {
+  send(kind: number, number: string, payload: string | Uint8Array = "") {
     this.socket.socket.send(Buffer.concat([Buffer.from([kind]), Buffer.from(number, "hex"), Buffer.from(payload)]));
   }
 
-  /** @param {string} number @param {number} status @param {[string, string][]} [headers] */
-  head(number, status, headers = []) {
+  head(number: string, status: number, headers: [string, string][] = []) {
     this.send(KINDS.HEAD, number, JSON.stringify({ status, headers }));
   }
 }
 
-/** @param {(relay: import("./hub.js").Relay, connector: Connector, control: import("./hub.js").Socket) => Promise<void>} check */
-function withConnector(check) {
+function withConnector(check: (relay: Relay, connector: Connector, control: Socket) => Promise<void>) {
   return withHub({ RELAY_SECRET: PROOF }, async (relay) => {
     const control = await relay.dial("/.flareway/connector", CONNECTOR);
     await check(relay, new Connector(await relay.dial(WEB, CONNECTOR)), control);
   });
 }
 
-/** @param {string} code @param {string} reason */
-function closing(code, reason) {
+function closing(code: string, reason: string) {
   return Buffer.concat([Buffer.from(code, "hex"), Buffer.from(reason)]);
 }
 
 test("a request and its answer cross the shared connection", async () => {
   await withConnector(async ({ request }, connector) => {
-    const forged = { "x-flareway-relay-secret": "forged", "x-flareway-client-ip": "192.0.2.1", "x-flareway-client-sub": "root" };
+    const forged = {
+      "x-flareway-relay-secret": "forged",
+      "x-flareway-client-ip": "192.0.2.1",
+      "x-flareway-client-sub": "root",
+    };
     const answered = request("/a/b?c=d&e=%20", { ...forged, "x-own": "kept" }, { method: "POST", body: "ping" });
     const { number, method, path, headers, body, websocket } = await connector.asked();
-    expect({ method, path, body, websocket }).toEqual({ method: "POST", path: "/a/b?c=d&e=%20", body: true, websocket: false });
+    expect({ method, path, body, websocket }).toEqual({
+      method: "POST",
+      path: "/a/b?c=d&e=%20",
+      body: true,
+      websocket: false,
+    });
     expect(headers.get("x-own")).toBe("kept");
     expect(headers.get("x-forwarded-host")).toStartWith("127.0.0.1");
-    for (const name of Object.keys(forged)) expect(headers.get(name)).not.toBe(forged[/** @type {keyof typeof forged} */ (name)]);
+    for (const name of Object.keys(forged)) expect(headers.get(name)).not.toBe(forged[name as keyof typeof forged]);
     expect(await connector.next()).toEqual({ kind: KINDS.DATA, number, payload: Buffer.from("ping") });
     expect((await connector.next()).kind).toBe(KINDS.END);
 
-    connector.head(number, 418, [["set-cookie", "a=1"], ["set-cookie", "b=2"], ["content-length", "6"], ["x-flareway-connector", "1"]]);
+    connector.head(number, 418, [
+      ["set-cookie", "a=1"],
+      ["set-cookie", "b=2"],
+      ["content-length", "6"],
+      ["x-flareway-connector", "1"],
+    ]);
     connector.send(KINDS.DATA, number, "pon");
     connector.send(KINDS.END, number, "g\r\n");
     const response = await answered;
@@ -89,7 +103,11 @@ test("answers keep their own encoding, and some have no body", async () => {
     connector.send(KINDS.END, first.number, page);
     expect(gunzipSync(Buffer.from(await (await zipped).arrayBuffer())).toString()).toBe("compressed by the origin");
 
-    for (const [method, status] of /** @type {[string, number][]} */ ([["GET", 204], ["GET", 304], ["HEAD", 200]])) {
+    for (const [method, status] of [
+      ["GET", 204],
+      ["GET", 304],
+      ["HEAD", 200],
+    ] as const) {
       const empty = request("/", {}, { method });
       const { number } = await connector.asked();
       connector.head(number, status, [["etag", '"1"']]);
@@ -135,12 +153,13 @@ test("an upload waits for the connector to confirm a full window", async () => {
     expect(received).toBeLessThanOrEqual(MIB);
     const more = connector.next();
     expect(await Promise.race([more.then(({ kind }) => kind), Bun.sleep(100).then(() => "waiting")])).toSatisfy(
-      (/** @type {unknown} */ seen) => seen === "waiting" || received < MIB,
+      (seen: unknown) => seen === "waiting" || received < MIB,
     );
     const credit = Buffer.alloc(4);
     credit.writeUInt32BE(received);
     connector.send(KINDS.CREDIT, number, credit);
-    for (let packet = await more; packet.kind !== KINDS.END; packet = await connector.next()) received += packet.payload.length;
+    for (let packet = await more; packet.kind !== KINDS.END; packet = await connector.next())
+      received += packet.payload.length;
     expect(received).toBe(MIB + 1000);
     connector.head(number, 200);
     connector.send(KINDS.END, number, "stored");
@@ -178,7 +197,7 @@ test("a request that the connector gives up fails, and never looks complete", as
     connector.send(KINDS.DATA, number, "half");
     const response = await cut;
     connector.send(KINDS.RESET, number);
-    expect(response.text()).rejects.toThrow();
+    await expect(response.text()).rejects.toThrow();
   });
 });
 
@@ -204,7 +223,7 @@ test("a quiet answer is confirmed at once", async () => {
     const { number } = await connector.asked();
     connector.head(number, 200);
     connector.send(KINDS.DATA, number, "event");
-    const reader = /** @type {ReadableStream} */ ((await reading).body).getReader();
+    const reader = ((await reading).body as ReadableStream).getReader();
     await reader.read();
     expect(await connector.next()).toEqual({ kind: KINDS.CREDIT, number, payload: Buffer.from([0, 0, 0, 5]) });
   });
@@ -215,7 +234,7 @@ test("uploads that nobody takes stay within the hub's memory and do not stop oth
     const uploads = 40;
     const body = new Uint8Array(MIB);
     const answers = Array.from({ length: uploads }, () => request("/", {}, { method: "PUT", body }).catch(() => {}));
-    const stalled = new Set();
+    const stalled = new Set<string>();
     let held = 0;
     // 16 MiB are shared, and each upload may have one chunk of 32 KiB besides.
     const most = 16 * MIB + uploads * 32 * 1024;
@@ -315,7 +334,11 @@ test("a WebSocket carries text, bytes and both ends' closes", async () => {
     const second = await connector.asked();
     connector.head(second.number, 101);
     (await again).socket.close(4002, "done");
-    expect(await connector.next()).toEqual({ kind: KINDS.CLOSE, number: second.number, payload: closing("0fa2", "done") });
+    expect(await connector.next()).toEqual({
+      kind: KINDS.CLOSE,
+      number: second.number,
+      payload: closing("0fa2", "done"),
+    });
   });
 });
 

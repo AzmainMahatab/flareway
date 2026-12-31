@@ -12,14 +12,28 @@
 //                                bytes it took; a sender with a window keeps at most that many bytes unconfirmed.
 import { DurableObject } from "cloudflare:workers";
 
+interface Env {
+  KEY: string;
+  HUB: DurableObjectNamespace;
+  LOAD: DurableObjectNamespace;
+}
+
+/** Joins the parts of a pipe in order: part N waits until part N-1 is done. */
+interface Pipe {
+  readable: ReadableStream;
+  writable: WritableStream;
+  turn: (part: number) => Promise<void>;
+  done: (part: number) => void;
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request: Request, env: Env): Promise<Response> {
     if (request.headers.get("x-probe-key") !== env.KEY) return new Response("no", { status: 403 });
     const url = new URL(request.url);
     const [, kind, session] = url.pathname.split("/");
     if (kind === "sink") {
       let bytes = 0;
-      for await (const chunk of request.body) bytes += chunk.byteLength;
+      for await (const chunk of request.body ?? []) bytes += chunk.byteLength;
       return Response.json({ bytes });
     }
     if (!session) return new Response("ready");
@@ -28,23 +42,25 @@ export default {
   },
 };
 
-export class Load extends DurableObject {
-  async fetch(request) {
+export class Load extends DurableObject<Env> {
+  override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const [, , session, role] = url.pathname.split("/");
-    const [bytes, size, window] = ["bytes", "size", "window"].map((key) => Number(url.searchParams.get(key)));
+    const [, , session = "", role] = url.pathname.split("/");
+    const amount = (key: string) => Number(url.searchParams.get(key));
+    const [bytes, size, window] = [amount("bytes"), amount("size"), amount("window")];
     const hub = this.env.HUB.get(this.env.HUB.idFromName(session));
     const side = role === "send" ? "a" : "b";
     const { webSocket } = await hub.fetch(`https://hub/ws/${session}/${side}`, { headers: { upgrade: "websocket" } });
+    if (!webSocket) throw new Error("the hub opened no WebSocket");
     webSocket.binaryType = "arraybuffer";
     const start = Date.now();
-    const { promise: ended, resolve } = Promise.withResolvers();
+    const { promise: ended, resolve } = Promise.withResolvers<string>();
     webSocket.addEventListener("close", (event) => resolve(`closed ${event.code} ${event.reason}`));
     webSocket.addEventListener("error", (event) => resolve(`error ${event.message}`));
     let moved = 0;
     if (role === "receive") {
       webSocket.addEventListener("message", ({ data }) => {
-        moved += data.byteLength;
+        moved += (data as ArrayBuffer).byteLength;
         if (window) webSocket.send(String(moved));
         if (moved >= bytes) resolve("done");
       });
@@ -73,14 +89,14 @@ export class Load extends DurableObject {
   }
 }
 
-export class Hub extends DurableObject {
-  pipes = new Map();
+export class Hub extends DurableObject<Env> {
+  readonly pipes = new Map<string, Pipe>();
   // Changes when the object was put to sleep or replaced.
-  life = crypto.randomUUID();
+  readonly life = crypto.randomUUID();
 
-  async fetch(request) {
+  override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const [, kind, , name] = url.pathname.split("/");
+    const [, kind, , name = ""] = url.pathname.split("/");
     if (kind === "ws") {
       const { 0: client, 1: server } = new WebSocketPair();
       this.ctx.acceptWebSocket(server, [name]);
@@ -103,7 +119,7 @@ export class Hub extends DurableObject {
     const part = Number(url.searchParams.get("part"));
     await pipe.turn(part);
     try {
-      await request.body.pipeTo(pipe.writable, { preventClose: !url.searchParams.has("last") });
+      await request.body?.pipeTo(pipe.writable, { preventClose: !url.searchParams.has("last") });
     } finally {
       pipe.done(part);
     }
@@ -111,14 +127,15 @@ export class Hub extends DurableObject {
     return new Response("ok");
   }
 
-  pipe(name) {
+  pipe(name: string): Pipe {
     let pipe = this.pipes.get(name);
     if (!pipe) {
       const { readable, writable } = new IdentityTransformStream();
-      const gates = new Map();
-      const gate = (part) => {
-        if (!gates.has(part)) gates.set(part, Promise.withResolvers());
-        return gates.get(part);
+      const gates = new Map<number, PromiseWithResolvers<void>>();
+      const gate = (part: number) => {
+        const known = gates.get(part) ?? Promise.withResolvers<void>();
+        gates.set(part, known);
+        return known;
       };
       gate(0).resolve();
       pipe = {
@@ -132,14 +149,14 @@ export class Hub extends DurableObject {
     return pipe;
   }
 
-  webSocketMessage(socket, message) {
+  override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
     const [side] = this.ctx.getTags(socket);
     for (const other of this.ctx.getWebSockets(side === "a" ? "b" : "a")) {
       if (other.readyState === WebSocket.OPEN) other.send(message);
     }
   }
 
-  webSocketClose(socket, code) {
+  override webSocketClose(socket: WebSocket, code: number): void {
     const [side, link] = this.ctx.getTags(socket);
     if (link) return;
     for (const other of this.ctx.getWebSockets(side === "a" ? "b" : "a")) other.close(1000, "peer closed");

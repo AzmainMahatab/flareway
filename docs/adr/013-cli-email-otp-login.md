@@ -19,7 +19,7 @@ When TCP/SSH Email OTP is active on `flareway serve`, the connector generates an
 alongside any declarative `--access-policy` issuers, keys and revocations (`effective_policy`, bounded by
 Cloudflare Workers' `5000`-byte binding limit).
 
-- No new Worker verification primitive or binding type is required: `relay.js` verifies short-lived CLI OTP
+- No new Worker verification primitive or binding type is required: `relay.ts` verifies short-lived CLI OTP
   tokens identically to manually minted `R29` tokens.
 - Connector restart rotates the ephemeral issuer and invalidates active OTP capability tokens, matching
   HTTP Email OTP session lifetimes.

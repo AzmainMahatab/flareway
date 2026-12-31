@@ -1,8 +1,0 @@
-{
-  "name": "flareway-relay-tests",
-  "private": true,
-  "type": "module",
-  "devDependencies": {
-    "miniflare": "5.20261217.1"
-  }
-}

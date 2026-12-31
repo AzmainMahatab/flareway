@@ -3,14 +3,16 @@
 ## Setup
 
 - Rust: `rust-toolchain.toml` pins the compiler, rustfmt and Clippy; rustup installs them on first use.
-- Bun runs the relay Worker's runtime tests (`crates/flareway-relay`).
+- Bun bundles, checks and tests the TypeScript: the relay Worker (`crates/flareway-relay/src/*.ts`), the passkey page's script
+  (`crates/flareway-edge/src/service/passkey.ts`) and the probe Workers. The bundles are committed, so Rust builds do not need
+  Bun ([ADR 023](docs/adr/023-typescript-with-committed-bundles.md)).
 - OpenSSH is needed by the SSH alias tests (on Windows, the CLI suite exercises `ssh` on `PATH` alongside built-in Windows OpenSSH and Git for Windows MSYS OpenSSH; see [docs/TESTING.md](docs/TESTING.md)).
 - `uv` runs the Python live-test driver in `tools/`.
 
 ## Before committing
 
 Run the ordinary gates in [docs/TESTING.md](docs/TESTING.md): rustfmt, Clippy with warnings denied, the Rust
-workspace tests and the Bun tests. Real-network and account-level tests are opt-in; run the ones a change can
+workspace tests and `bun run verify`. Real-network and account-level tests are opt-in; run the ones a change can
 affect (for example the live edge tests after touching `flareway-edge`) and say which ones ran.
 
 ## Conventions

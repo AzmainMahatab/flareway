@@ -2,8 +2,8 @@
 import { expect } from "bun:test";
 import { Miniflare } from "miniflare";
 import { createHmac } from "node:crypto";
-import { request as httpRequest } from "node:http";
-import { relayWorker, text } from "./worker.js";
+import { type IncomingHttpHeaders, type IncomingMessage, request as httpRequest } from "node:http";
+import { relayWorker, testWorker, text } from "./worker.ts";
 
 export const PROOF = "connector-test-proof-32-bytes-minimum";
 export const TCP_SECRET = "relay-test-tcp-shared-secret-32-bytes";
@@ -19,15 +19,13 @@ const WAIT_MS = 5000;
 
 /** A client WebSocket that keeps what it received until a test asks for it. */
 export class Socket {
-  /** @param {WebSocket} socket */
-  constructor(socket) {
+  readonly socket: WebSocket;
+  readonly received: (string | ArrayBuffer)[] = [];
+  closed: number | undefined;
+  private readonly waiting: (() => void)[] = [];
+
+  constructor(socket: WebSocket) {
     this.socket = socket;
-    /** @type {(string | ArrayBuffer)[]} */
-    this.received = [];
-    /** @type {(() => void)[]} */
-    this.waiting = [];
-    /** @type {number | undefined} */
-    this.closed = undefined;
     socket.binaryType = "arraybuffer";
     const wake = () => this.waiting.splice(0).forEach((resume) => resume());
     socket.addEventListener("message", ({ data }) => {
@@ -40,8 +38,7 @@ export class Socket {
     });
   }
 
-  /** @template T @param {() => T | undefined} read @returns {Promise<T>} */
-  async until(read) {
+  async until<T>(read: () => T | undefined): Promise<T> {
     const deadline = Date.now() + WAIT_MS;
     for (;;) {
       const found = read();
@@ -63,11 +60,11 @@ export class Socket {
   }
 
   async nextBytes() {
-    return [...new Uint8Array(/** @type {ArrayBuffer} */ (await this.next()))];
+    return [...new Uint8Array((await this.next()) as ArrayBuffer)];
   }
 
   async nextOpen() {
-    return JSON.parse(/** @type {string} */ (await this.next()));
+    return JSON.parse((await this.next()) as string);
   }
 
   /** The code the hub closes this socket with. */
@@ -79,57 +76,29 @@ export class Socket {
     return this.until(() => this.closed);
   }
 
-  /** Closes this end and waits until the hub has handled it.
-   * @param {number} code */
-  close(code) {
+  /** Closes this end and waits until the hub has handled it. */
+  close(code: number) {
     this.socket.close(code);
     return this.until(() => this.closed);
   }
 }
 
-/**
- * @typedef {{
- *   dial: (path: string, headers?: Record<string, string>, protocols?: string[]) => Promise<Socket>,
- *   host: string,
- *   request: (path: string, headers?: Record<string, string>, options?: BunFetchRequestInit) => Promise<Response>,
- *   handshake: (path: string, headers?: Record<string, string>) => Promise<{ status: number, headers: Record<string, string> }>,
- *   socketUrl: (path: string) => string,
- *   leave: (path: string) => Promise<void>,
- *   refused: (path: string, headers?: Record<string, string>) => Promise<number>,
- * }} Relay
- */
+export interface Relay {
+  dial: (path: string, headers?: Record<string, string>, protocols?: string[]) => Promise<Socket>;
+  host: string;
+  request: (path: string, headers?: Record<string, string>, options?: BunFetchRequestInit) => Promise<Response>;
+  handshake: (path: string, headers?: Record<string, string>) => Promise<Handshake>;
+  socketUrl: (path: string) => string;
+  leave: (path: string) => Promise<void>;
+  refused: (path: string, headers?: Record<string, string>) => Promise<number>;
+}
 
-// A client that leaves: at the first bytes of an answer, or after a moment without any.
-// Why a Worker: the local runtime does not tell a Worker that a client closed its connection, only that a calling Worker
-// gave up. Cloudflare tells it both (tools/probes/do-relay/leaving.py).
-const LEAVER = {
-  config: {
-    name: "leaver",
-    compatibilityDate: "2026-09-01",
-    env: { RELAY: { type: "worker", worker: "relay" } },
-    manifest: {
-      mainModule: "leaver.js",
-      modules: {
-        "leaver.js": {
-          type: "esm",
-          contents: `export default { async fetch({ url }, env) {
-            const leaving = new AbortController();
-            setTimeout(() => leaving.abort(), 300);
-            try {
-              const answer = await env.RELAY.fetch(url, { signal: leaving.signal });
-              await answer.body.getReader().read();
-              leaving.abort();
-            } catch {}
-            return new Response();
-          } }`,
-        },
-      },
-    },
-  },
-};
+export interface Handshake {
+  status: number;
+  headers: IncomingHttpHeaders;
+}
 
-/** @param {Record<string, string>} secrets @param {(relay: Relay) => Promise<void>} check */
-export async function withHub(secrets, check) {
+export async function withHub(secrets: Record<string, string>, check: (relay: Relay) => Promise<void>) {
   const env = Object.fromEntries(Object.entries(secrets).map(([name, value]) => [name, text(value)]));
   const mf = new Miniflare({
     cf: false,
@@ -138,13 +107,13 @@ export async function withHub(secrets, check) {
         { ...env, HUB: { type: "durable-object", worker: "relay", exportName: "Hub" } },
         { Hub: { type: "durable-object", storage: "sqlite" } },
       ),
-      LEAVER,
+      await testWorker("leaver", { RELAY: { type: "worker", worker: "relay" } }),
     ],
   });
   try {
     const base = await mf.ready;
-    /** @type {Relay["request"]} */
-    const request = (path, headers = {}, options = {}) => fetch(new URL(path, base), { ...options, headers });
+    const request: Relay["request"] = (path, headers = {}, options = {}) =>
+      fetch(new URL(path, base), { ...options, headers });
     await check({
       host: base.host,
       request,
@@ -166,14 +135,12 @@ const UPGRADE = {
   "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
 };
 
-/** Asks for a WebSocket and reads only the answer's head, which Bun's WebSocket does not show.
- * @param {URL} url @param {Record<string, string>} headers
- * @returns {Promise<{ status: number, headers: Record<string, string> }>} */
-export function handshake(url, headers) {
-  const { promise, resolve, reject } = Promise.withResolvers();
+/** Asks for a WebSocket and reads only the answer's head, which Bun's WebSocket does not show. */
+export function handshake(url: URL, headers: Record<string, string>): Promise<Handshake> {
+  const { promise, resolve, reject } = Promise.withResolvers<Handshake>();
   const asking = httpRequest(url, { headers: { ...UPGRADE, ...headers } });
-  const answered = (/** @type {any} */ response) => {
-    resolve({ status: response.statusCode, headers: response.headers });
+  const answered = (response: IncomingMessage) => {
+    resolve({ status: response.statusCode ?? 0, headers: response.headers });
     asking.destroy();
   };
   asking.on("upgrade", answered).on("response", answered).on("error", reject);
@@ -181,15 +148,13 @@ export function handshake(url, headers) {
   return promise;
 }
 
-/** @param {URL} url @returns {URL} */
-function webSocketUrl(url) {
+function webSocketUrl(url: URL): URL {
   url.protocol = "ws:";
   return url;
 }
 
-/** @param {URL} url @param {Record<string, string>} headers @param {string[]} protocols @returns {Promise<Socket>} */
-export function dial(url, headers, protocols) {
-  const { promise, resolve, reject } = Promise.withResolvers();
+export function dial(url: URL, headers: Record<string, string>, protocols: string[]): Promise<Socket> {
+  const { promise, resolve, reject } = Promise.withResolvers<Socket>();
   const socket = new WebSocket(webSocketUrl(url), { headers, protocols });
   const opened = new Socket(socket);
   socket.addEventListener("open", () => resolve(opened));
@@ -197,14 +162,12 @@ export function dial(url, headers, protocols) {
   return promise;
 }
 
-/** @param {string} session @param {string} [secret] */
-export function ticketFor(session, secret = PROOF) {
+export function ticketFor(session: string, secret: string = PROOF) {
   return `${session}.${createHmac("sha256", secret).update(`flareway-link-v1:${session}`).digest("base64url")}`;
 }
 
-/** Opens a link from both ends.
- * @param {Relay} relay */
-export async function openLink(relay) {
+/** Opens a link from both ends. */
+export async function openLink(relay: Relay) {
   const control = await relay.dial("/.flareway/connector", CONNECTOR);
   const client = await relay.dial("/.flareway/ssh", { [LINK]: "new" });
   const { open: session } = await control.nextOpen();
@@ -212,8 +175,7 @@ export async function openLink(relay) {
   return { control, client, connector, session, resume: { [LINK]: ticketFor(session) } };
 }
 
-/** @param {Socket} from @param {Socket} to @param {number[]} bytes */
-export async function expectPassed(from, to, bytes) {
+export async function expectPassed(from: Socket, to: Socket, bytes: number[]) {
   from.socket.send(new Uint8Array(bytes));
   expect(await to.nextBytes()).toEqual(bytes);
 }

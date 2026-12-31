@@ -38,8 +38,7 @@ from live_password import check, echo, reaches_echo, read_credentials, running
 LOGGER = logging.getLogger("flareway.live.do_relay")
 ANNOUNCED = re.compile(r"^SSH: .*<user>@(\S+)")
 MIB = 1024 * 1024
-SCRIPTS = Path(__file__).resolve().parents[1] / "crates/flareway-relay/src"
-MODULES = ("relay.js", "hub.js", "web.js", "shared.js")
+SCRIPT = Path(__file__).resolve().parents[1] / "crates/flareway-relay/dist/relay.js"
 COMPATIBILITY_DATE = "2026-09-01"
 # Why: the new version reached the test location within a few seconds; a minute covers a slow one.
 KILL_DEADLINE = 60
@@ -354,41 +353,40 @@ class Killer:
         self.url = base + self.path
         self.ready = f"{base}/.flareway/ready"
 
-    def modules(self) -> dict[str, str]:
+    def script(self) -> str:
         """The relay's script with the path that kills the object."""
-        modules = {
-            name: (SCRIPTS / name).read_text(encoding="utf-8") for name in MODULES
-        }
+        script = SCRIPT.read_text(encoding="utf-8")
         additions = {
-            "  if (isCarrier) return openLink": f'  if (path === "{self.path}") return askHub(hub, "/kill", {{}});\n',
+            "  if (isCarrier)\n    return openLink": f'  if (path === "{self.path}") return askHub(hub, "/kill", {{}});\n',
             "    if (pathname === HUB_WEB)": '    if (pathname === "/kill") this.ctx.abort("live check");\n',
         }
         for before, addition in additions.items():
-            if modules["hub.js"].count(before) != 1:
-                raise RuntimeError(f"hub.js has changed: {before.strip()} not found")
-            modules["hub.js"] = modules["hub.js"].replace(before, addition + before)
-        return modules
+            if script.count(before) != 1:
+                raise RuntimeError(f"relay.js has changed: {before.strip()} not found")
+            script = script.replace(before, addition + before)
+        return script
 
     async def install(self, account: str, name: str) -> None:
-        script = f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/{name}"
+        worker = f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/{name}"
         metadata = {
-            "main_module": MODULES[0],
+            "main_module": SCRIPT.name,
             "compatibility_date": COMPATIBILITY_DATE,
             "compatibility_flags": ["enable_request_signal"],
             "keep_bindings": ["secret_text", "durable_object_namespace"],
             "tags": ["flareway"],
         }
-        files = {"metadata": (None, json.dumps(metadata), "application/json")}
-        for module, source in self.modules().items():
-            files[module] = (module, source, "application/javascript+module")
-        uploaded = await self.http.post(f"{script}/versions", files=files)
+        files = {
+            "metadata": (None, json.dumps(metadata), "application/json"),
+            SCRIPT.name: (SCRIPT.name, self.script(), "application/javascript+module"),
+        }
+        uploaded = await self.http.post(f"{worker}/versions", files=files)
         uploaded.raise_for_status()
         version = {
             "version_id": uploaded.json()["result"]["id"],
             "percentage": 100,
         }
         deployment = {"strategy": "percentage", "versions": [version]}
-        deployed = await self.http.post(f"{script}/deployments", json=deployment)
+        deployed = await self.http.post(f"{worker}/deployments", json=deployment)
         deployed.raise_for_status()
         async with asyncio.timeout(KILL_DEADLINE):
             while not await self.kill():

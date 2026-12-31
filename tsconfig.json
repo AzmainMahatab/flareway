@@ -1,0 +1,9 @@
+{
+  // One project for each runtime, because their global types contradict each other.
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.workers.json" },
+    { "path": "./tsconfig.browser.json" },
+    { "path": "./tsconfig.bun.json" }
+  ]
+}

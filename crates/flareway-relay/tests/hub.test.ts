@@ -6,12 +6,13 @@ import {
   OTHER_CONNECTOR,
   PROOF,
   SESSION,
+  type Socket,
   TCP_SECRET,
   expectPassed,
   openLink,
   ticketFor,
   withHub,
-} from "./hub.js";
+} from "./hub.ts";
 
 test("connector addresses accept only the relay secret", async () => {
   await withHub({ RELAY_SECRET: PROOF }, async ({ refused, dial }) => {
@@ -55,7 +56,7 @@ test("requests that are not a link dial answer 426, and names that no route can 
       ["/.flareway/connector", CONNECTOR],
       [`/.flareway/connector/${SESSION}`, CONNECTOR],
     ];
-    for (const [path, headers] of /** @type {[string, Record<string, string>][]} */ (plain)) {
+    for (const [path, headers] of plain as [string, Record<string, string>][]) {
       const response = await request(path, headers);
       expect({ path, status: response.status }).toEqual({ path, status: 426 });
       await response.text();
@@ -174,7 +175,7 @@ test("messages pass both ways unchanged and stay within their session", async ()
     const large = new Uint8Array(256 * 1024 + 9);
     for (let at = 0; at < large.length; at += block.length) large.set(block.subarray(0, large.length - at), at);
     one.client.socket.send(large);
-    const arrived = new Uint8Array(/** @type {ArrayBuffer} */ (await one.connector.next()));
+    const arrived = new Uint8Array((await one.connector.next()) as ArrayBuffer);
     expect(Bun.hash(arrived)).toBe(Bun.hash(large));
   });
 });
@@ -209,24 +210,10 @@ test("a new socket for the same end replaces the old one and the link goes on", 
   });
 });
 
-// Why: a thread that never yields does not see that its socket was replaced, and so keeps sending on it, as an end
-// behind a slow line does. It sleeps between messages to leave room for the others.
-const DEAF_CLIENT = `onmessage = ({ data: { url, headers } }) => {
-  const socket = new WebSocket(url, { headers });
-  socket.onopen = () => {
-    for (let sent = 0; sent < 300; sent++) {
-      socket.send(new Uint8Array([1]));
-      Bun.sleepSync(1);
-    }
-    postMessage("done");
-  };
-};`;
-
 test("messages from a replaced socket never reach the other end", async () => {
   await withHub({ RELAY_SECRET: PROOF }, async (relay) => {
     const { connector, resume } = await openLink(relay);
-    const script = URL.createObjectURL(new Blob([DEAF_CLIENT], { type: "application/javascript" }));
-    const deaf = new Worker(script);
+    const deaf = new Worker(new URL("deaf-client.ts", import.meta.url));
     try {
       const done = new Promise((resolve) => deaf.addEventListener("message", resolve, { once: true }));
       deaf.postMessage({ url: relay.socketUrl("/.flareway/link"), headers: resume });
@@ -239,13 +226,12 @@ test("messages from a replaced socket never reach the other end", async () => {
     } finally {
       deaf.terminate();
     }
-    const bytes = connector.received.map((message) => new Uint8Array(/** @type {ArrayBuffer} */ (message))[0]);
+    const bytes = connector.received.map((message) => new Uint8Array(message as ArrayBuffer)[0]);
     expect(bytes.slice(bytes.indexOf(2))).toEqual([2, 3]);
   });
 });
 
-/** @param {Socket} socket */
-function lastByte(socket) {
+function lastByte(socket: Socket) {
   const last = socket.received.at(-1);
   return last instanceof ArrayBuffer ? new Uint8Array(last)[0] : undefined;
 }

@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "lib": ["ESNext"], "types": ["@cloudflare/workers-types"] },
+  "include": ["crates/flareway-relay/src", "crates/flareway-relay/tests/workers", "tools/probes"]
+}

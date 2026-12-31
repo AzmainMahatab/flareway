@@ -30,7 +30,7 @@ from typing import Any
 
 import aiohttp
 from aiohttp import web
-from cf import LOGGER, Account
+from cf import LOGGER, Account, worker_script
 
 # Why: the edge accepts a fresh tunnel and a fresh workers.dev route within seconds; two minutes bounds a broken run.
 READY_DEADLINE = 120
@@ -173,7 +173,7 @@ def deploy(
             {"type": "vpc_network", "name": "NETWORK", "tunnel_id": tunnel["id"]},
         ],
     }
-    script = Path(__file__).with_name("worker.js").read_bytes()
+    script = worker_script(Path(__file__).with_name("worker.ts"))
     _ = account.call(
         "PUT",
         f"workers/scripts/{name}",

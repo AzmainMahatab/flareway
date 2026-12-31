@@ -16,13 +16,8 @@ use crate::api::{ApiError, CloudflareApi, Page, Refusal};
 use crate::zone::ZoneDns;
 
 const MAIN_MODULE: &str = "relay.js";
-/// The Worker's script, by module name. Every target gets all of them.
-const MODULES: [(&str, &str); 4] = [
-    (MAIN_MODULE, include_str!("relay.js")),
-    ("hub.js", include_str!("hub.js")),
-    ("web.js", include_str!("web.js")),
-    ("shared.js", include_str!("shared.js")),
-];
+/// The Worker's script, which `bun run bundle` makes from `relay.ts`. Every target gets the same one.
+const SCRIPT: &str = include_str!("../dist/relay.js");
 /// The Worker's binding to its tunnel; only a relay that uses Workers VPC has it.
 const TUNNEL_BINDING: &str = "TUNNEL";
 /// The Worker's binding to its Durable Object, and the class behind it.
@@ -79,10 +74,7 @@ impl RelaySettings {
     #[must_use]
     pub fn fingerprint(&self) -> String {
         let mut hash = Sha256::new();
-        for (name, script) in MODULES {
-            hash.update(name);
-            hash.update(script);
-        }
+        hash.update(SCRIPT);
         hash.update(COMPATIBILITY_DATE);
         hash.update(REQUEST_SIGNAL);
         hash.update(serde_json::to_vec(self).expect("invariant: relay settings contain serializable secrets"));
@@ -204,12 +196,8 @@ impl RelaySettings {
     fn upload_form(&self, migrations: Option<Migration<'static>>) -> Result<Form, ApiError> {
         let metadata =
             serde_json::to_string(&self.metadata(migrations)).expect("invariant: metadata is plain serializable data");
-        let mut form = Form::new().part("metadata", Part::text(metadata).mime_str("application/json")?);
-        for (name, script) in MODULES {
-            let module = Part::text(script).file_name(name).mime_str("application/javascript+module")?;
-            form = form.part(name, module);
-        }
-        Ok(form)
+        let script = Part::text(SCRIPT).file_name(MAIN_MODULE).mime_str("application/javascript+module")?;
+        Ok(Form::new().part("metadata", Part::text(metadata).mime_str("application/json")?).part(MAIN_MODULE, script))
     }
 }
 
@@ -578,15 +566,5 @@ mod tests {
         let updating = serde_json::to_value(settings.metadata(None)).expect("serializable");
         assert_eq!(updating.get("migrations"), None);
         assert_eq!(updating["bindings"], creating["bindings"]);
-    }
-
-    #[test]
-    fn uploads_every_module_the_script_imports() {
-        for (importer, script) in MODULES {
-            for line in script.lines().filter(|line| line.contains(" from \"")) {
-                let imported = line.split('"').nth(1).and_then(|path| path.strip_prefix("./"));
-                assert!(MODULES.iter().any(|(name, _)| Some(*name) == imported), "{importer}: {line}");
-            }
-        }
     }
 }
